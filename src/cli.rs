@@ -292,10 +292,16 @@ pub async fn run(cli: &Cli) -> Result<()> {
     );
     let extractor = HybridExtractor::new(Vec::new(), ytdlp);
 
+    // Configure the existing engine with the CLI-derived options.
+    let engine = DownloadEngine::default().with_ytdlp_options(options);
+
     // Resolve a title for the output filename (best-effort; playlists skip this
-    // and let yt-dlp name each entry via the output template).
+    // and let yt-dlp name each entry via the output template). A direct file
+    // is named from its URL: starting yt-dlp only to learn that costs seconds.
     let title = if cli.playlist {
         "playlist".to_string()
+    } else if let Some(title) = engine.direct_download_title(&url).await {
+        title
     } else {
         match extractor.extract_info(&url).await {
             Ok(info) => info.title,
@@ -306,9 +312,6 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
     };
     let output_path = cli.output_path(&title);
-
-    // Configure the existing engine with the CLI-derived options and run it.
-    let engine = DownloadEngine::default().with_ytdlp_options(options);
 
     // Heads-up rather than silent no-op: -q/-f/--subs/section flags only affect
     // the yt-dlp (streaming-site) path; a direct media-file URL is downloaded
