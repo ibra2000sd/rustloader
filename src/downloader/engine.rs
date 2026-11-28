@@ -7,7 +7,9 @@
     unused_assignments
 )]
 
-use crate::downloader::merger::{cleanup_segments, merge_segments, MergeProgress};
+use crate::downloader::merger::{
+    cleanup_segments, merge_segments, merging_temp_path, MergeProgress,
+};
 // progress types already imported above
 use crate::downloader::progress::{
     DownloadProgress, DownloadStatus, StallDetector, STALL_ABORT_TIMEOUT, STALL_DETECTION_SECONDS,
@@ -422,6 +424,52 @@ fn simple_temp_path(output_path: &Path) -> PathBuf {
         _ => PathBuf::from(name),
     }
 }
+
+/// The first free name at or after `desired`: `clip.bin`, then
+/// `clip (1).bin`, `clip (2).bin`, …
+///
+/// Only ever applied to a *content-derived* name — one taken from
+/// `Content-Disposition` or the URL basename rather than chosen by the caller.
+/// Hosts hand out the same suggested name routinely (`export.bin` for every
+/// export, `/download?id=N` all resolving to one basename), and `rename`
+/// replaces the destination silently on unix, so publishing straight onto it
+/// destroys an earlier completed download with no error anywhere.
+async fn non_colliding_path(desired: &Path) -> PathBuf {
+    if !tokio::fs::try_exists(desired).await.unwrap_or(false) {
+        return desired.to_path_buf();
+    }
+
+    let parent = desired.parent();
+    let stem = desired.file_stem().unwrap_or_default().to_os_string();
+    let extension = desired.extension().map(|ext| ext.to_os_string());
+
+    for suffix in 1..=MAX_NAME_COLLISION_SUFFIX {
+        let mut name = stem.clone();
+        name.push(format!(" ({suffix})"));
+        if let Some(extension) = &extension {
+            name.push(".");
+            name.push(extension);
+        }
+        let candidate = match parent {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(&name),
+            _ => PathBuf::from(&name),
+        };
+        if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+            return candidate;
+        }
+    }
+
+    // Every candidate taken: fall back to the caller's name rather than
+    // failing a finished transfer.
+    warn!(
+        "No free name near {:?} after {} attempts; publishing over it",
+        desired, MAX_NAME_COLLISION_SUFFIX
+    );
+    desired.to_path_buf()
+}
+
+/// How many `name (N).ext` candidates to try before giving up.
+const MAX_NAME_COLLISION_SUFFIX: u32 = 999;
 
 impl DownloadEngine {
     /// Create new download engine with configuration
@@ -888,34 +936,39 @@ impl DownloadEngine {
         // Create channel for merge progress
         let (merge_progress_tx, mut merge_progress_rx) = mpsc::channel::<MergeProgress>(10);
 
-        // Spawn merge task
         let segments_paths: Vec<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
-        let segments_paths_clone = segments_paths.clone();
-        let output_path_clone = output_path.to_path_buf();
-        let merge_task = tokio::spawn(async move {
-            merge_segments(
-                &segments_paths_clone,
-                &output_path_clone,
-                Some(merge_progress_tx),
-            )
-            .await
-        });
 
-        // Process merge progress
-        while let Some(merge_progress) = merge_progress_rx.recv().await {
-            // Update progress
-            progress.downloaded_bytes = merge_progress.total_bytes;
-            progress.segments_completed = merge_progress.segment_index + 1;
+        // Merge into a temp beside the output and publish with a rename, so an
+        // interrupted merge can never leave a truncated file under the real
+        // name — the same shape `download_simple` uses (B-DL-005). Merging in
+        // place meant a cancel mid-merge left a plausible-looking, corrupt
+        // media file that no cleanup removes.
+        let merge_target = merging_temp_path(output_path);
 
-            if let Err(e) = progress_tx.send(progress.clone()).await {
-                warn!("Failed to send merge progress: {}", e);
-                break;
+        // Deliberately NOT a `tokio::spawn`: the merge must not outlive this
+        // future. Pause/cancel abort the task awaiting it, and a detached
+        // merge would keep writing — racing the queue's artifact cleanup, and
+        // letting a prompt resume start a second merge over the first.
+        let merge_fut = merge_segments(&segments_paths, &merge_target, Some(merge_progress_tx));
+        tokio::pin!(merge_fut);
+
+        let merge_result = loop {
+            tokio::select! {
+                result = &mut merge_fut => break result,
+                Some(merge_progress) = merge_progress_rx.recv() => {
+                    progress.downloaded_bytes = merge_progress.total_bytes;
+                    progress.segments_completed = merge_progress.segment_index + 1;
+
+                    if let Err(e) = progress_tx.send(progress.clone()).await {
+                        warn!("Failed to send merge progress: {}", e);
+                    }
+                }
             }
-        }
+        };
 
-        // Wait for merge to complete
-        if let Err(e) = merge_task.await? {
+        if let Err(e) = merge_result {
             error!("Merge failed: {}", e);
+            let _ = tokio::fs::remove_file(&merge_target).await;
 
             let mut failed_progress = progress.clone();
             failed_progress.failed(e.to_string());
@@ -925,6 +978,20 @@ impl DownloadEngine {
             }
 
             return Err(e);
+        }
+
+        if let Err(e) = tokio::fs::rename(&merge_target, output_path).await {
+            error!("Failed to publish the merged file: {}", e);
+            let _ = tokio::fs::remove_file(&merge_target).await;
+
+            let mut failed_progress = progress.clone();
+            failed_progress.failed(e.to_string());
+
+            if let Err(e) = progress_tx.send(failed_progress).await {
+                warn!("Failed to send merge failed progress: {}", e);
+            }
+
+            return Err(e.into());
         }
 
         // Clean up segment files
@@ -938,6 +1005,7 @@ impl DownloadEngine {
         // caller's provisional name, so degrade to that rather than failing
         // a finished transfer.
         let final_path = if final_path != output_path {
+            let final_path = non_colliding_path(&final_path).await;
             match tokio::fs::rename(output_path, &final_path).await {
                 Ok(()) => final_path,
                 Err(e) => {
@@ -1376,6 +1444,11 @@ impl DownloadEngine {
         // Atomically publish the completed file under the final
         // (content-derived) name — the #37 temp→rename is exactly where the
         // corrected extension takes effect.
+        let final_path = &if final_path != output_path {
+            non_colliding_path(final_path).await
+        } else {
+            final_path.to_path_buf()
+        };
         tokio::fs::rename(&temp_path, final_path).await?;
 
         // Final progress update
@@ -3520,6 +3593,205 @@ mod tests {
         assert!(
             detail.contains("Requested format is not available"),
             "terminal Failed progress must carry the ERROR line, got: {detail}"
+        );
+    }
+
+    // ============================================================
+    // CONTENT-DERIVED NAME COLLISIONS
+    // The final name can come from Content-Disposition or the URL
+    // basename — names the caller never chose, which different
+    // downloads from one host land on routinely. `rename` replaces
+    // the destination silently, so publishing destroyed whatever
+    // completed download was already there.
+    // ============================================================
+
+    #[tokio::test]
+    async fn test_simple_download_does_not_clobber_an_existing_file() {
+        let body: Vec<u8> = (0..64 * 1024_u32).map(|i| (i % 256) as u8).collect();
+        let (base_url, _server) = spawn_trickle_no_range_server(
+            body.clone(),
+            16 * 1024,
+            Duration::from_millis(1),
+            "application/octet-stream",
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output_path = tmp.path().join("7z2408.mp4");
+
+        // An earlier download already published under the content-derived name.
+        let existing = tmp.path().join("7z2408.exe");
+        tokio::fs::write(&existing, b"an earlier completed download")
+            .await
+            .expect("plant existing file");
+
+        let engine = DownloadEngine::default();
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        let saved = engine
+            .download(&format!("{base_url}/7z2408-x64.exe"), &output_path, tx)
+            .await
+            .expect("download should succeed");
+
+        let preserved = tokio::fs::read(&existing).await.expect("read existing");
+        assert!(
+            preserved == b"an earlier completed download",
+            "the earlier download must survive untouched, found {} bytes",
+            preserved.len()
+        );
+        assert_eq!(
+            saved,
+            tmp.path().join("7z2408 (1).exe"),
+            "a taken content-derived name must be sidestepped, not overwritten"
+        );
+        assert_eq!(
+            tokio::fs::read(&saved).await.expect("read output"),
+            body,
+            "output must be byte-correct"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_segmented_download_does_not_clobber_an_existing_file() {
+        let body: Vec<u8> = (0..(12 * 1024 * 1024) as u32)
+            .map(|i| (i % 256) as u8)
+            .collect();
+        let (base_url, _served, _server) = spawn_ranged_media_server(body.clone()).await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output_path = tmp.path().join("out.mp4");
+
+        let existing = tmp.path().join("out.mp3");
+        tokio::fs::write(&existing, b"an earlier completed download")
+            .await
+            .expect("plant existing file");
+
+        let engine = DownloadEngine::new(DownloadConfig {
+            segments: 4,
+            retry_attempts: 2,
+            retry_delay: Duration::from_millis(5),
+            request_delay: Duration::from_millis(1),
+            ..Default::default()
+        });
+
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        let saved = engine
+            .download(&format!("{base_url}/track.mp3"), &output_path, tx)
+            .await
+            .expect("download should succeed");
+
+        let preserved = tokio::fs::read(&existing).await.expect("read existing");
+        assert!(
+            preserved == b"an earlier completed download",
+            "the earlier download must survive untouched, found {} bytes",
+            preserved.len()
+        );
+        assert_eq!(
+            saved,
+            tmp.path().join("out (1).mp3"),
+            "a taken content-derived name must be sidestepped, not overwritten"
+        );
+        assert_eq!(
+            tokio::fs::read(&saved).await.expect("read output").len(),
+            body.len(),
+            "output must be complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_colliding_path_walks_past_taken_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let desired = tmp.path().join("clip.bin");
+
+        // Free name is returned unchanged.
+        assert_eq!(non_colliding_path(&desired).await, desired);
+
+        tokio::fs::write(&desired, b"x").await.expect("write");
+        assert_eq!(
+            non_colliding_path(&desired).await,
+            tmp.path().join("clip (1).bin")
+        );
+
+        tokio::fs::write(tmp.path().join("clip (1).bin"), b"x")
+            .await
+            .expect("write");
+        assert_eq!(
+            non_colliding_path(&desired).await,
+            tmp.path().join("clip (2).bin")
+        );
+
+        // Extensionless names keep their shape.
+        let bare = tmp.path().join("clip");
+        tokio::fs::write(&bare, b"x").await.expect("write");
+        assert_eq!(non_colliding_path(&bare).await, tmp.path().join("clip (1)"));
+    }
+
+    // ============================================================
+    // MERGE ATOMICITY
+    // The merge ran in a detached `tokio::spawn` writing straight
+    // into the output path, so a pause/cancel mid-merge left a
+    // truncated file under the real name — and the detached writer
+    // raced the queue's artifact cleanup and any prompt resume.
+    // ============================================================
+
+    /// Pause and cancel stop a download by aborting the task awaiting it, so
+    /// nothing may survive that abort and publish a file for a download the
+    /// user cancelled.
+    #[tokio::test]
+    async fn test_abort_during_merge_leaves_no_file_under_the_output_name() {
+        let body: Vec<u8> = (0..(24 * 1024 * 1024) as u32)
+            .map(|i| (i % 256) as u8)
+            .collect();
+        let (base_url, _served, _server) = spawn_ranged_media_server(body).await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output_path = tmp.path().join("out.mp4");
+        let merge_temp = merging_temp_path(&output_path);
+
+        let engine = DownloadEngine::new(DownloadConfig {
+            segments: 4,
+            retry_attempts: 2,
+            retry_delay: Duration::from_millis(5),
+            request_delay: Duration::from_millis(1),
+            ..Default::default()
+        });
+
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        let handle = tokio::spawn({
+            let output_path = output_path.clone();
+            let url = format!("{base_url}/movie.mp4");
+            async move { engine.download(&url, &output_path, tx).await }
+        });
+
+        // The merge is the only thing that creates either path, so their
+        // appearance marks it as genuinely under way — in this build (temp)
+        // and in the pre-fix one (straight to the output).
+        let started = tokio::time::timeout(Duration::from_secs(60), async {
+            while !merge_temp.exists() && !output_path.exists() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert!(started.is_ok(), "the merge never started");
+
+        // What pause/cancel do to a running download.
+        handle.abort();
+
+        // Outlive any writer that survived the abort.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        assert!(
+            !output_path.exists(),
+            "a download aborted during the merge must not publish a file under \
+             the output name — found {} bytes there",
+            std::fs::metadata(&output_path)
+                .map(|m| m.len())
+                .unwrap_or(0)
         );
     }
 
