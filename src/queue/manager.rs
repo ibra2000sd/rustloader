@@ -703,6 +703,72 @@ impl QueueManager {
         }
     }
 
+    /// Spawn the task that folds engine progress into the queue — the only
+    /// thing the monitor reads — and, while the download is still live, into
+    /// its active-downloads snapshot.
+    fn spawn_progress_handler(
+        &self,
+        task_id: String,
+        mut progress_rx: mpsc::Receiver<DownloadProgress>,
+    ) -> JoinHandle<()> {
+        let queue = Arc::clone(&self.queue);
+        let active_downloads = Arc::clone(&self.active_downloads);
+        debug!("📡 [PROGRESS] Spawning progress receiver for: {}", task_id);
+        tokio::spawn(async move {
+            debug!("📡 [PROGRESS] Progress receiver started for: {}", task_id);
+            loop {
+                match progress_rx.recv().await {
+                    Some(progress) => {
+                        debug!(
+                            "🔁 [PROGRESS] Received for {}: {:.2}%",
+                            task_id,
+                            progress.percentage() as f32
+                        );
+
+                        // Update task progress in the queued snapshot
+                        // LOCKING: We need to update the Master List (Queue) with progress
+                        let mut queue = queue.lock().await;
+                        if let Some(t) = queue.iter_mut().find(|t| t.id == task_id) {
+                            t.progress = Some(progress.clone());
+                        }
+                        drop(queue); // release queue lock immediately
+
+                        // CRITICAL: Also update the active_downloads snapshot so the monitor
+                        // (which reads active downloads) will see progress updates.
+                        let mut active = active_downloads.lock().await;
+                        if let Some(handle) = active.get_mut(&task_id) {
+                            handle.task.progress = Some(progress.clone());
+                            debug!("✅ [PROGRESS] Updated active_downloads for: {}", task_id);
+                        } else {
+                            // No entry: the task has been cancelled or removed,
+                            // or its completion already tidied up. Inserting a
+                            // placeholder here — as this used to — resurrects a
+                            // handle with dummy tasks and a stale `Downloading`
+                            // snapshot that nothing can ever clear
+                            // (`clear_completed` retains on Completed), leaking
+                            // it for the process lifetime and keeping
+                            // `start()`'s has_work permanently true.
+                            //
+                            // Nothing needs it: the monitor reads the QUEUE via
+                            // `get_all_tasks`, which the branch above already
+                            // updated, and never looks at active_downloads.
+                            debug!(
+                                "📡 [PROGRESS] No active entry for {} (cancelled, removed, or already finished)",
+                                task_id
+                            );
+                        }
+                        // active lock dropped at end of scope
+                    }
+                    None => {
+                        debug!("📡 [PROGRESS] progress_rx closed (None) for: {}", task_id);
+                        break;
+                    }
+                }
+            }
+            debug!("📡 [PROGRESS] Progress receiver ended for: {}", task_id);
+        })
+    }
+
     /// Start downloading a task
     async fn start_download(&self, mut task: DownloadTask) {
         debug!("\n🎬 [QUEUE] ========== start_download CALLED ==========");
@@ -777,88 +843,7 @@ impl QueueManager {
 
         // Handle progress updates - spawn the receiver FIRST so the channel is ready
         // before the engine attempts to send progress messages.
-        let queue_clone_for_progress = Arc::clone(&self.queue);
-        let task_id_for_progress = task_id.clone();
-        // snapshot of the task to use when inserting a placeholder into active_downloads
-        let task_snapshot_for_progress = task_for_handle.clone();
-        // Clone the active_downloads Arc into the progress handler so it can update
-        // the active snapshot when progress arrives.
-        let active_downloads_clone_for_progress = Arc::clone(&active_downloads_clone);
-        debug!(
-            "📡 [PROGRESS] Spawning progress receiver for: {}",
-            task_id_for_progress
-        );
-        let progress_handler = tokio::spawn(async move {
-            debug!(
-                "📡 [PROGRESS] Progress receiver started for: {}",
-                task_id_for_progress
-            );
-            loop {
-                match progress_rx.recv().await {
-                    Some(progress) => {
-                        debug!(
-                            "🔁 [PROGRESS] Received for {}: {:.2}%",
-                            task_id_for_progress,
-                            progress.percentage() as f32
-                        );
-
-                        // Update task progress in the queued snapshot
-                        // LOCKING: We need to update the Master List (Queue) with progress
-                        let mut queue = queue_clone_for_progress.lock().await;
-                        if let Some(t) = queue.iter_mut().find(|t| t.id == task_id_for_progress) {
-                            t.progress = Some(progress.clone());
-                        }
-                        drop(queue); // release queue lock immediately
-
-                        // CRITICAL: Also update the active_downloads snapshot so the monitor
-                        // (which reads active downloads) will see progress updates.
-                        let mut active = active_downloads_clone_for_progress.lock().await;
-                        if let Some(handle) = active.get_mut(&task_id_for_progress) {
-                            handle.task.progress = Some(progress.clone());
-                            debug!(
-                                "✅ [PROGRESS] Updated active_downloads for: {}",
-                                task_id_for_progress
-                            );
-                        } else {
-                            // If no active handle exists yet (race), insert a placeholder
-                            // so the monitor can see the task snapshot with progress.
-                            let (dummy_cancel_tx, _dummy_cancel_rx) = mpsc::channel::<()>(1);
-                            let dummy_join = tokio::spawn(async {});
-                            let dummy_progress_handle = tokio::spawn(async {});
-                            active.insert(
-                                task_id_for_progress.clone(),
-                                DownloadHandle {
-                                    task_id: task_id_for_progress.clone(),
-                                    join_handle: dummy_join,
-                                    progress_handle: dummy_progress_handle,
-                                    cancel_tx: dummy_cancel_tx,
-                                    task: task_snapshot_for_progress.clone(),
-                                },
-                            );
-                            if let Some(h) = active.get_mut(&task_id_for_progress) {
-                                h.task.progress = Some(progress.clone());
-                            }
-                            debug!(
-                                "✅ [PROGRESS] Inserted placeholder active_downloads for: {}",
-                                task_id_for_progress
-                            );
-                        }
-                        // active lock dropped at end of scope
-                    }
-                    None => {
-                        debug!(
-                            "📡 [PROGRESS] progress_rx closed (None) for: {}",
-                            task_id_for_progress
-                        );
-                        break;
-                    }
-                }
-            }
-            debug!(
-                "📡 [PROGRESS] Progress receiver ended for: {}",
-                task_id_for_progress
-            );
-        });
+        let progress_handler = self.spawn_progress_handler(task_id.clone(), progress_rx);
 
         debug!("   - Progress receiver spawned and waiting");
 
@@ -1282,13 +1267,12 @@ impl DownloadTask {
 }
 
 #[cfg(test)]
-mod remove_task_tests {
+mod phantom_entry_tests {
     use super::*;
     use crate::downloader::DownloadConfig;
     use crate::utils::OrganizationSettings;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    async fn make_manager(base_dir: &Path) -> QueueManager {
+    async fn make_manager(base_dir: &Path) -> Arc<QueueManager> {
         let event_log = Arc::new(EventLog::new(base_dir).await.expect("event log"));
         let engine = DownloadEngine::new(DownloadConfig {
             segments: 1,
@@ -1298,14 +1282,14 @@ mod remove_task_tests {
             .await
             .expect("file organizer");
         let metadata = MetadataManager::new(base_dir);
-        QueueManager::new(1, engine, organizer, metadata, event_log)
+        Arc::new(QueueManager::new(1, engine, organizer, metadata, event_log))
     }
 
     fn task(id: &str, output_path: PathBuf) -> DownloadTask {
         DownloadTask {
             id: id.to_string(),
             video_info: VideoInfo {
-                title: "t".to_string(),
+                title: "probe".to_string(),
                 ..Default::default()
             },
             format: Format::default(),
@@ -1318,74 +1302,48 @@ mod remove_task_tests {
         }
     }
 
-    /// A handle whose two tasks tick a counter forever, standing in for the
-    /// real download and progress-handler tasks: if they are still ticking
-    /// after the removal, they were never aborted.
-    fn ticking(counter: Arc<AtomicUsize>) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            loop {
-                counter.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-    }
-
-    /// `remove_task` used to drop the handle without aborting anything, unlike
-    /// its `cancel_task` sibling. The download only stopped as a side effect of
-    /// `cancel_tx` dropping, while the progress handler kept running — and its
-    /// placeholder-insert branch then resurrected a permanent phantom entry.
+    /// The progress handler's "no active entry yet (race)" branch inserted a
+    /// placeholder holding dummy tasks and a stale Downloading snapshot.
+    /// Nothing could ever remove it — `clear_completed` retains on Completed —
+    /// so it leaked for the process lifetime and kept `start()`'s has_work
+    /// permanently true. It is reached on an ordinary completion race and on
+    /// every cancel/remove, not just at startup.
     #[tokio::test]
-    async fn remove_stops_the_download_and_progress_tasks() {
+    async fn a_late_progress_event_does_not_resurrect_a_finished_task() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let manager = make_manager(tmp.path()).await;
-        let removed = task("remove-me", tmp.path().join("video.mp4"));
+        let finished = task("gone", tmp.path().join("out.mp4"));
 
-        manager.queue.lock().await.push_back(removed.clone());
+        manager.queue.lock().await.push_back(finished.clone());
 
-        let download_ticks = Arc::new(AtomicUsize::new(0));
-        let progress_ticks = Arc::new(AtomicUsize::new(0));
-        let (cancel_tx, _cancel_rx) = mpsc::channel::<()>(1);
-        manager.active_downloads.lock().await.insert(
-            "remove-me".to_string(),
-            DownloadHandle {
-                task_id: "remove-me".to_string(),
-                join_handle: ticking(Arc::clone(&download_ticks)),
-                progress_handle: ticking(Arc::clone(&progress_ticks)),
-                cancel_tx,
-                task: removed,
-            },
-        );
+        let (progress_tx, progress_rx) = mpsc::channel::<DownloadProgress>(8);
+        let handler = manager.spawn_progress_handler("gone".to_string(), progress_rx);
 
-        // Let both tasks actually get going, so a later freeze means "aborted"
-        // rather than "never started".
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            download_ticks.load(Ordering::SeqCst) > 0 && progress_ticks.load(Ordering::SeqCst) > 0,
-            "both stand-in tasks must be running before the removal"
-        );
+        // The engine emits one last update after the task left active_downloads.
+        progress_tx
+            .send(DownloadProgress::new(1_000, 1))
+            .await
+            .expect("send progress");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        manager.remove_task("remove-me").await.expect("remove task");
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let download_at_removal = download_ticks.load(Ordering::SeqCst);
-        let progress_at_removal = progress_ticks.load(Ordering::SeqCst);
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
-
-        assert_eq!(
-            download_ticks.load(Ordering::SeqCst),
-            download_at_removal,
-            "removing a task must stop its download"
-        );
-        assert_eq!(
-            progress_ticks.load(Ordering::SeqCst),
-            progress_at_removal,
-            "removing a task must stop its progress handler, or it re-inserts a phantom entry"
-        );
         assert!(
             manager.active_downloads.lock().await.is_empty(),
-            "the removed task must leave no active entry behind"
+            "a late progress event must not put a finished task back into active_downloads"
         );
+
+        // The queue — what the monitor actually reads — still got the update.
+        let queue = manager.queue.lock().await;
+        assert!(
+            queue
+                .iter()
+                .find(|t| t.id == "gone")
+                .expect("task still queued")
+                .progress
+                .is_some(),
+            "the progress itself must still reach the queue"
+        );
+        drop(queue);
+        handler.abort();
     }
 }
 
@@ -1494,6 +1452,114 @@ mod tests {
                 Some(TaskStatus::Failed(_)) | Some(TaskStatus::Cancelled)
             ),
             "rollback must leave the task in a terminal state, got {status:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod remove_task_tests {
+    use super::*;
+    use crate::downloader::DownloadConfig;
+    use crate::utils::OrganizationSettings;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn make_manager(base_dir: &Path) -> QueueManager {
+        let event_log = Arc::new(EventLog::new(base_dir).await.expect("event log"));
+        let engine = DownloadEngine::new(DownloadConfig {
+            segments: 1,
+            ..Default::default()
+        });
+        let organizer = FileOrganizer::new(OrganizationSettings::default())
+            .await
+            .expect("file organizer");
+        let metadata = MetadataManager::new(base_dir);
+        QueueManager::new(1, engine, organizer, metadata, event_log)
+    }
+
+    fn task(id: &str, output_path: PathBuf) -> DownloadTask {
+        DownloadTask {
+            id: id.to_string(),
+            video_info: VideoInfo {
+                title: "t".to_string(),
+                ..Default::default()
+            },
+            format: Format::default(),
+            output_path,
+            status: TaskStatus::Downloading,
+            progress: None,
+            added_at: Utc::now(),
+            output_format: OutputFormat::Best,
+            insecure_tls: false,
+        }
+    }
+
+    /// A handle whose two tasks tick a counter forever, standing in for the
+    /// real download and progress-handler tasks: if they are still ticking
+    /// after the removal, they were never aborted.
+    fn ticking(counter: Arc<AtomicUsize>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    }
+
+    /// `remove_task` used to drop the handle without aborting anything, unlike
+    /// its `cancel_task` sibling. The download only stopped as a side effect of
+    /// `cancel_tx` dropping, while the progress handler kept running — and its
+    /// placeholder-insert branch then resurrected a permanent phantom entry.
+    #[tokio::test]
+    async fn remove_stops_the_download_and_progress_tasks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = make_manager(tmp.path()).await;
+        let removed = task("remove-me", tmp.path().join("video.mp4"));
+
+        manager.queue.lock().await.push_back(removed.clone());
+
+        let download_ticks = Arc::new(AtomicUsize::new(0));
+        let progress_ticks = Arc::new(AtomicUsize::new(0));
+        let (cancel_tx, _cancel_rx) = mpsc::channel::<()>(1);
+        manager.active_downloads.lock().await.insert(
+            "remove-me".to_string(),
+            DownloadHandle {
+                task_id: "remove-me".to_string(),
+                join_handle: ticking(Arc::clone(&download_ticks)),
+                progress_handle: ticking(Arc::clone(&progress_ticks)),
+                cancel_tx,
+                task: removed,
+            },
+        );
+
+        // Let both tasks actually get going, so a later freeze means "aborted"
+        // rather than "never started".
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            download_ticks.load(Ordering::SeqCst) > 0 && progress_ticks.load(Ordering::SeqCst) > 0,
+            "both stand-in tasks must be running before the removal"
+        );
+
+        manager.remove_task("remove-me").await.expect("remove task");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let download_at_removal = download_ticks.load(Ordering::SeqCst);
+        let progress_at_removal = progress_ticks.load(Ordering::SeqCst);
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(
+            download_ticks.load(Ordering::SeqCst),
+            download_at_removal,
+            "removing a task must stop its download"
+        );
+        assert_eq!(
+            progress_ticks.load(Ordering::SeqCst),
+            progress_at_removal,
+            "removing a task must stop its progress handler, or it re-inserts a phantom entry"
+        );
+        assert!(
+            manager.active_downloads.lock().await.is_empty(),
+            "the removed task must leave no active entry behind"
         );
     }
 }
