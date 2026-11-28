@@ -18,12 +18,30 @@
 ## Status at handoff (2026-11-28)
 
 **Open PRs from this program (none merged, by DEC-1):**
-- #104 — AUD-26, lockfile; CI green.
-- #105 — AUD-01, resume validators; CI green.
-- #106 — these records; CI green.
-- #107 — PERF-1, CLI.
+- #104 — AUD-26, lockfile.
+- #105 — AUD-01, resume validators.
+- #106 — these records.
+- #107 — PERF-1, CLI direct files.
+- #108 — PERF-3, merge progress.
 
-**Next executable task:** PERF-3. Coalesce progress events at the source, at most every 100 ms per task, in segment transfer and merge, always sending the final 100%. Acceptance: fewer than 200 events for a 200 MiB file (25,601 today), I-3 contract tests still passing, identical output. It touches `downloader/merger.rs` and `progress.rs`, which no other open work touches.
+Local gates pass for all of them. #104–#106 are CI-green on 3 OSes; check #107 and #108 with `gh pr checks`.
+
+**Next executable tasks, in order.** The first three need no maintainer action and avoid files the pending release-baseline work touches:
+1. **AUD-07:** CLI `-f mp4` saves `.webm`; map it to `--remux-video mp4` in `Cli::to_ytdlp_options`. Small.
+2. **M5 groundwork:** inventory every visible control into `UI_CONTROL_FUNCTIONAL_MATRIX.md`, from `on_press`/`on_input`/`on_toggle`/`on_select` in `src/gui/views` and `src/gui/components`, mapping each to its `Message` and handler. Read-only.
+3. **M3 PoC prep:** measure librqbit 9.x compile footprint and licence in a scratch crate outside the repo. Check `df -h /` first; about 2.3 GB free.
+
+**After #105 merges:** AUD-03 (`429`/`Retry-After`, per-host cap) in `segment.rs`; PERF-2 (positional writes).
+
+**After BLK-1 clears:**
+- rebase all open PRs;
+- AUD-14;
+- PERF-1b (skip the startup `--version` probe in CLI mode, `main.rs`);
+- PERF-1c (GUI direct files);
+- AUD-09;
+- AUD-16.
+
+**Build rule:** worktrees with the same `Cargo.toml`/`Cargo.lock` that share a target dir reuse each other's binary. Clear `target/*/deps/rustloader-*` and `target/*/.fingerprint/rustloader-*` before building another checkout; see `PERFORMANCE_BASELINES.md`.
 
 **After BLK-1 clears:**
 1. Rebase open PRs onto the new `main`.

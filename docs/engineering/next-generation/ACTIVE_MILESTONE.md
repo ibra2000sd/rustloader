@@ -12,6 +12,6 @@
 | No yt-dlp probe for direct files (CLI) | PERF-1 | **PR OPEN**; measured median 4.73 s → 2.50 s, yt-dlp calls 2 → 1, identical output | #107 |
 | Skip the startup `--version` probe in CLI mode | PERF-1b | NEXT (small) | — |
 | GUI: no extraction for direct files | PERF-1c | NEXT (touches the actor/GUI flow) | — |
-| Coalesce progress events | PERF-3 | NEXT | — |
+| Coalesce merge progress events | PERF-3 | **PR OPEN**; 6,404 → 22–25 progress lines per 50 MiB download, identical output, wall time within noise; the new test fails on `main` | #108 |
 
 Acceptance criteria are defined per item in its PR before implementation (see `ROADMAP.md`).

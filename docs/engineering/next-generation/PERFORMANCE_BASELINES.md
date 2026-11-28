@@ -23,6 +23,10 @@ Release builds, local Range server, unthrottled, 50 MiB, 3 alternating runs; yt-
 | `main` `46228a2` | 4.73 s | 2 | identical |
 | #107 | 2.50 s | 1 | identical |
 
+## PERF-3 (#108), measured 2026-11-28
+
+Same setup as PERF-1. Progress lines per download: `main` 6,404; #108 22–25. Output identical. Wall time 6.13 / 6.75 / 4.85 s against 6.60 / 4.81 / 5.05 s, which is within noise, so no speed-up is claimed.
+
 ## Measurement rule (learned 2026-11-28)
 
 Checkouts with identical `Cargo.toml`/`Cargo.lock` that share a target directory can reuse each other's binary (Cargo reports `Fresh`). Before an A/B build, remove `target/<profile>/deps/rustloader-*` and `target/<profile>/.fingerprint/rustloader-*`. Then confirm `Compiling rustloader` for each checkout and that the binary hashes differ.
