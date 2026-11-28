@@ -87,3 +87,32 @@ async fn create_tables(pool: &Pool<Sqlite>) -> Result<()> {
     debug!("Database tables created successfully");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RUSTSEC-2026-0459 / CVE-2026-119375: SQLite before 3.54.0 can return
+    /// uninitialized page-cache memory for a database opened beside a crafted
+    /// `-wal` file. This asks the library actually linked into the binary, so
+    /// a dependency change that brings back an older bundled SQLite fails here.
+    #[tokio::test]
+    async fn linked_sqlite_is_patched_for_rustsec_2026_0459() {
+        let pool = initialize_database("sqlite::memory:")
+            .await
+            .expect("open in-memory database");
+        let (version,): (String,) = sqlx::query_as("SELECT sqlite_version()")
+            .fetch_one(&pool)
+            .await
+            .expect("query sqlite_version()");
+
+        let parts: Vec<u32> = version
+            .split('.')
+            .map(|p| p.parse().expect("numeric version part"))
+            .collect();
+        assert!(
+            parts[..] >= [3, 54, 0][..],
+            "linked SQLite {version} is older than 3.54.0 (RUSTSEC-2026-0459)"
+        );
+    }
+}
