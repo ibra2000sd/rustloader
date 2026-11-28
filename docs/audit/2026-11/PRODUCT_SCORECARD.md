@@ -16,7 +16,7 @@ Scored against the competitors in `COMPETITOR_GAP_ANALYSIS.md`, on `main` at `0e
 | HTTP performance | **2** | Segmentation beats one stream 2.4× under caps, but it is 4.3× slower than aria2c with about 9× the CPU. Three causes measured (AUD-08). |
 | Media extraction | **3** | yt-dlp breadth; YouTube and HLS verified today; quality and format choice. Missing in the GUI: subtitles and playlists. No yt-dlp updater (AUD-21). |
 | Queue, state and crash recovery | **3** | Event sourcing fixed this cycle (#87, #94, #97, #89, #84). Gaps: resume after restart only on the segmented path, a panic on database failure (AUD-14), no migrations (AUD-15), no `fsync` (AUD-11). |
-| Security | **3** | TLS stack patched (#100); token leak, cookie exposure and overlay hijack fixed (#86, #93, #95); no shell anywhere. Open: SQLite advisory (AUD-05), unsigned releases (AUD-18), the bridge does not authenticate the app (AUD-12). |
+| Security | **3** | TLS stack patched (#100); token leak, cookie exposure and overlay hijack fixed (#86, #93, #95); no shell anywhere. Open: SQLite advisory (AUD-05, fix in #103), unsigned releases (AUD-18), the bridge does not authenticate the app (AUD-12). |
 | BitTorrent | **0** | Not implemented and not planned in the repo. |
 | GUI / UX | **2** | Functional, honest errors since this cycle. No tray, shortcuts, i18n/RTL, drag-and-drop or notifications; settings that need a restart are unlabelled. *Low confidence: the GUI was not exercised by hand today.* |
 | Cross-platform | **3** | CI and real-download smoke tests on all three OSes. Only macOS gets bundled tools and an installer; nothing is signed. |

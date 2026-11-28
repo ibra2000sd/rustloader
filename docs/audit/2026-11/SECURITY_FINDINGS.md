@@ -15,12 +15,15 @@ Assessment date 2026-11-28. Only owned code and local fixtures were tested; no t
 
 ## Open
 
-**AUD-05 — RUSTSEC-2026-0459, bundled SQLite < 3.54 (CVSS 6.8).** *Confirmed present; low exploitability.*
-- **Trigger** (per the advisory): the process opens an attacker-crafted database together with a sibling `-wal` file.
-- **Why reach is low here:** rustloader opens only its own DB in Application Support. sqlx-sqlite 0.8.6 sets no `journal_mode` ("Don't set `journal_mode` unless the user requested it"), so the DB runs in rollback-journal mode. SQLite does not read a `-wal` for a non-WAL database, so the attacker would need write access to the DB file itself.
-- **Why it is still open:** the fix needs sqlx 0.9.1, which pulls whoami 2 → `web-sys ≥0.3.77`. wgpu 0.19, via **iced 0.12**, pins `web-sys` 0.3.67.
+**AUD-05 — RUSTSEC-2026-0459, bundled SQLite < 3.54 (CVSS 6.8).** *Confirmed affected; fix in #103.*
+- **Trigger** (per the advisory): the process opens a database together with a crafted sibling `-wal` file.
+- **Correction.** An earlier version of this section said the advisory was out of reach: Rustloader's database runs in rollback-journal mode, and it claimed SQLite ignores a `-wal` for such a database. **That was wrong.** The bundled SQLite opens a sibling `-wal` whenever one exists next to a non-empty database, whatever journal mode the database records (`pagerOpenWalIfPresent` in `sqlite3.c`). The journal-mode argument gives no protection, so the advisory is treated as affecting Rustloader.
+- **Fix (#103):** bundle SQLite **3.54.1**, through sqlx 0.9.1 and libsqlite3-sys 0.40.0, **without upgrading iced**.
+  - **The obstacle:** sqlx 0.9.1's unused Postgres backend pulls whoami 2 → `web-sys ≥0.3.77`, while iced 0.12 pins `web-sys` 0.3.67.
+  - **The workaround:** a never-compiled stub for that backend.
+  - No audit exception is used.
 
-So **the pinned GUI framework now blocks a security update.** It also blocks Arabic text input shaping and is behind most of the 20 "unmaintained/unsound" audit warnings. Recommendation: plan the iced upgrade (see the roadmap). Until then, either accept a documented audit ignore or live with a red Security Audit job; that decision is the maintainer's.
+The iced 0.12 pin no longer blocks this security fix. It still blocks Arabic text-input shaping and is behind most of the 20 "unmaintained/unsound" audit warnings; plan the iced upgrade (see the roadmap) and remove the stub with it.
 
 **AUD-10 — `--experimental-aria2c` routes HTTPS through aria2 1.37.0.** *Confirmed from NVD.*
 - aria2 has had no release since 2023-11-15.

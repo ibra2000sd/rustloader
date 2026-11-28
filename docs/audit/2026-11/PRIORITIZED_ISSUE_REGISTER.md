@@ -37,10 +37,10 @@ Open issues on `main` after the 2026-11-28 integration (`0e3d23c`). Each entry w
 - Other settings carry an "Applies on next launch" note (`settings_view.rs:167`); these two sliders do not.
 - **Fix:** add a `BackendCommand::UpdateSettings` that resizes the queue and changes the segment count for new tasks. At minimum, label both sliders.
 
-**AUD-05 — RUSTSEC-2026-0459, bundled SQLite older than 3.54.** *Confirmed present; low exploitability.* Blocked by AUD-06. See `SECURITY_FINDINGS.md`.
+**AUD-05 — RUSTSEC-2026-0459, bundled SQLite older than 3.54.** *Confirmed affected; fix in #103* (SQLite 3.54.1, no iced upgrade). An earlier "low exploitability" assessment was wrong; see `SECURITY_FINDINGS.md`.
 
 **AUD-06 — the GUI framework is pinned to iced 0.12.0** (2024-02-15). The current release is **0.14.0** (2025-12-07, from crates.io today). *Confirmed.* L.
-- The pin blocks the SQLite security fix: wgpu 0.19 pins `web-sys` 0.3.67.
+- The pin blocked a plain sqlx 0.9 upgrade (wgpu 0.19 pins `web-sys` 0.3.67). #103 works around it with a stub for sqlx's unused Postgres backend, which the upgrade should remove.
 - It accounts for most of the 20 unmaintained/unsound audit warnings.
 - `TextInput` cannot shape Arabic or CJK text (B-GUI-002).
 - **Hypothesis to test first:** that iced 0.14 resolves the `web-sys` conflict with sqlx 0.9.1.

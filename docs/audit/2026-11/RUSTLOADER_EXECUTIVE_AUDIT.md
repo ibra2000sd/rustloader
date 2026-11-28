@@ -13,7 +13,7 @@
 - **HEAD:** `0e3d23c` (the #98 merge).
 - **CI at `0e3d23c`, run 46108123223:**
   - `Test` and `Runtime smoke` pass on ubuntu, macOS and Windows.
-  - `Security Audit` fails on exactly one advisory, RUSTSEC-2026-0459 (bundled SQLite). It cannot be fixed without the GUI-framework upgrade (AUD-05, AUD-06).
+  - `Security Audit` fails on exactly one advisory, RUSTSEC-2026-0459 (bundled SQLite, AUD-05). #103 fixes it by bundling SQLite 3.54.1 without the GUI-framework upgrade.
 - **Locally**, on `main` plus the test-only change in #101: 339 tests pass, clippy (`-D warnings`) and fmt are clean.
 
 ## What was merged (24 PRs)
@@ -56,7 +56,7 @@ The #85 + #89 combination broke compilation.
 
 1. **AUD-01 (P1):** resume cannot detect that the server's file changed. A same-size replacement produces a silently corrupt output.
 2. **AUD-14 (P1):** a database that cannot be opened crashes the app before any window appears.
-3. **AUD-06:** iced 0.12 blocks the SQLite security fix, Arabic text input, and the memmap2 and lru unsound-advisory fixes.
+3. **AUD-06:** iced 0.12 blocks Arabic text input and the memmap2 and lru unsound-advisory fixes. It complicated the SQLite fix, which #103 works around.
 4. **Performance:** 4.3× slower than aria2c under per-connection caps, with about 9× its CPU. All three causes are measured (`PERFORMANCE_BASELINE.md`).
 5. **Distribution:**
    - unsigned binaries;

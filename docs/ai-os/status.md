@@ -8,7 +8,7 @@
 **main HEAD:** `0e3d23c` (the #98 merge)
 **CI on main:** `Test` and `Runtime smoke` green on ubuntu/macOS/Windows at
 `0e3d23c` (run 46108123223). `Security Audit` fails on one advisory only,
-RUSTSEC-2026-0459 (bundled SQLite; blocked by the iced 0.12 pin — AUD-05/06).
+RUSTSEC-2026-0459 (bundled SQLite, AUD-05); #103 fixes it without upgrading iced.
 **Open PRs:** #101 (test-only Linux flake fix), #75 (extension per-tab pause,
 maintainer decision), #1 (empty bot draft; recommend close)
 

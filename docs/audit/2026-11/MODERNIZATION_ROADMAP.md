@@ -31,7 +31,7 @@ The order is chosen so each milestone makes the next one cheaper or safer. The e
 
 ## M3 — Platform and framework · 3–4 weeks
 
-- **iced 0.12 → 0.14** (AUD-06). First prove, or disprove, that it unblocks sqlx 0.9.1, which carries the SQLite fix (AUD-05).
+- **iced 0.12 → 0.14** (AUD-06). Remove the sqlx-postgres stub that #103 needs while iced pins `web-sys` 0.3.67.
 - **Then, on the new framework:**
   - Tray / background mode (AUD-19).
   - Keyboard shortcuts (AUD-22).

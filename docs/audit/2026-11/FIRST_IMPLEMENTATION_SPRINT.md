@@ -13,10 +13,7 @@
 ## Day 0 — maintainer actions (no code)
 
 1. **Require branches to be up to date before merging on `main`**, or enable a merge queue. This is the only thing that prevents a repeat of the #85 + #89 breakage.
-2. **Decide what to do about RUSTSEC-2026-0459 until M3:**
-   - (a) a documented ignore in `.cargo/audit.toml`, linking AUD-05 and AUD-06; or
-   - (b) accept a red Security Audit job.
-   This audit recommends (a), so that a *new* advisory is not hidden behind a job that is always red.
+2. **RUSTSEC-2026-0459 is fixed in #103** (SQLite 3.54.1 without the iced upgrade). No audit exception is needed, so a red Security Audit once again means a new advisory.
 
 ## Items
 

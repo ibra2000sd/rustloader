@@ -32,7 +32,7 @@ Browser extension ─HTTP(loopback, token)─▶ Bridge └──▶ SQLite (his
 2. **Configuration is read once.** The backend is built from launch settings and cannot be reconfigured (AUD-04). A settings change should be a command like every other action.
 3. **Two persistence mechanisms with no migrations.** Neither the JSONL log nor the SQLite schema is versioned (AUD-15), and the log does not `fsync` (AUD-11).
 4. **The merge-based segment design** costs 2× disk I/O and a separate assembly phase (PERF-2), and resume identity is weak (AUD-01). Positional writes into a pre-allocated file would remove the merge, its temp file and its cancel window.
-5. **GUI framework debt** (AUD-06). iced 0.12 pins old wgpu/web-sys, blocks a security fix, cannot shape text input, and accounts for most audit warnings.
+5. **GUI framework debt** (AUD-06). iced 0.12 pins old wgpu/web-sys (the SQLite security fix in #103 needs a stub to work around it), cannot shape text input, and accounts for most audit warnings.
 
 ## Process findings from this cycle
 
