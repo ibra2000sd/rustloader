@@ -1,0 +1,15 @@
+# Performance baselines
+
+**Baseline 2026-11-28** (pre-#103 tree; #103 does not touch the transfer path). Method and scripts: #102 `docs/audit/2026-11/PERFORMANCE_BASELINE.md` and `bench/`. Setup: 200 MiB file, loopback server, 3 runs, medians, macOS 13.7.8 on an i7-7700HQ.
+
+| Scenario | curl | aria2c -x16 | rustloader |
+|---|---:|---:|---:|
+| Unthrottled | 1.96 s | 1.90 s | 8.21 s |
+| Each connection capped at 10 MB/s | 20.07 s | 1.96 s | 8.49 s |
+
+**Measured costs:**
+- PERF-1: yt-dlp probe, 2.27 s.
+- PERF-2: merge, 1.91 s.
+- PERF-3: 25,601 progress events.
+
+Every performance PR must re-run this harness and show identical output hashes.
