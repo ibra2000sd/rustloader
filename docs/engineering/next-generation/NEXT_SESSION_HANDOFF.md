@@ -18,11 +18,12 @@
 ## Status at handoff (2026-11-28)
 
 **Open PRs from this program (none merged, by DEC-1):**
-- #104 — AUD-26, lockfile.
-- #105 — AUD-01, resume validators.
-- This docs PR.
+- #104 — AUD-26, lockfile; CI green.
+- #105 — AUD-01, resume validators; CI green.
+- #106 — these records; CI green.
+- #107 — PERF-1, CLI.
 
-**Next executable task:** PERF-1 for the CLI. When the URL is a direct file per the engine's probe, skip `extract_info` and take the title from the URL basename. Measure with #102's `bench/` (release build, Scenario A, 3 runs) before and after, with an identical output hash.
+**Next executable task:** PERF-3. Coalesce progress events at the source, at most every 100 ms per task, in segment transfer and merge, always sending the final 100%. Acceptance: fewer than 200 events for a 200 MiB file (25,601 today), I-3 contract tests still passing, identical output. It touches `downloader/merger.rs` and `progress.rs`, which no other open work touches.
 
 **After BLK-1 clears:**
 1. Rebase open PRs onto the new `main`.

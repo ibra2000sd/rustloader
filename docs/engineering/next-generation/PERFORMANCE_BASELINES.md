@@ -13,3 +13,16 @@
 - PERF-3: 25,601 progress events.
 
 Every performance PR must re-run this harness and show identical output hashes.
+
+## PERF-1 (#107), measured 2026-11-28
+
+Release builds, local Range server, unthrottled, 50 MiB, 3 alternating runs; yt-dlp calls counted by a `PATH` wrapper.
+
+| Build | Median | yt-dlp calls | Output |
+|---|---:|---:|---|
+| `main` `46228a2` | 4.73 s | 2 | identical |
+| #107 | 2.50 s | 1 | identical |
+
+## Measurement rule (learned 2026-11-28)
+
+Checkouts with identical `Cargo.toml`/`Cargo.lock` that share a target directory can reuse each other's binary (Cargo reports `Fresh`). Before an A/B build, remove `target/<profile>/deps/rustloader-*` and `target/<profile>/.fingerprint/rustloader-*`. Then confirm `Compiling rustloader` for each checkout and that the binary hashes differ.

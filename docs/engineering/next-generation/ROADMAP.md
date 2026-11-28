@@ -21,7 +21,7 @@ The detailed per-item plan follows #102's `MODERNIZATION_ROADMAP.md` and `FIRST_
 | Security | 20% | 3 | 3 | #100, #103 |
 | Download correctness and integrity | 15% | 3 | 3 | #102 HTTP edge matrix; AUD-01 open |
 | Reliability and recovery | 15% | 3 | 3 | AUD-14 open |
-| Performance | 15% | 2 | 2 | 4.3× slower than aria2c under per-connection caps (#102 `PERFORMANCE_BASELINE.md`) |
+| Performance | 15% | 2 | 2 | 4.3× slower than aria2c under per-connection caps (#102); PERF-1 (#107, not merged) saves about 2.2 s per CLI direct download |
 | Media capabilities | 10% | 3 | 3 | YouTube/HLS verified; no GUI subtitles or playlists |
 | Torrent capabilities | 10% | 0 | 0 | not implemented |
 | UX/UI and accessibility | 10% | 2 | 2 | AUD-17/19/22/27 |
