@@ -3,15 +3,29 @@
 > Update at the end of any session that lands work. This file — not `ROADMAP.md`
 > or `README.md` — is the live source of truth for "where are we".
 
-**As of:** 2026-07-03
-**Released version:** v0.8.1 (first published release, 2026-06-29); **v0.9.0
-staged** — version bump + docs merged to main (#41), tag/release execution
-still pending (maintainer action)
-**main HEAD:** `6ba62e8` (the #48 merge, B-GUI-001 native-stub/`get_direct_url`
-fix; #47 extraction-failure logging and #46 wordmark/titlebar just before it)
-**CI on main:** green at `6ba62e8` (run 28663551210, 2026-07-03)
-**Open PRs:** #1 (draft, untouched), plus the F-GUI-002 design-system
-foundation PR this entry describes
+**As of:** 2026-11-28
+**Released version:** v0.11.0 (tagged 2026-07-06)
+**main HEAD:** `0e3d23c` (the #98 merge)
+**CI on main:** `Test` and `Runtime smoke` green on ubuntu/macOS/Windows at
+`0e3d23c` (run 46108123223). `Security Audit` fails on one advisory only,
+RUSTSEC-2026-0459 (bundled SQLite; blocked by the iced 0.12 pin — AUD-05/06).
+**Open PRs:** #101 (test-only Linux flake fix), #75 (extension per-tab pause,
+maintainer decision), #1 (empty bot draft; recommend close)
+
+## 2026-11-28 — recovery and full audit
+
+`main` had not compiled since 2026-08-06: #85 and #89 each passed CI alone but
+conflicted semantically (E0063). #99 restored the build. Then 13 outstanding
+fix PRs were re-verified on their exact merged trees and merged (#100, #95,
+#82, #83, #87, #97, #94, #92, #88, #90, #96, #98, plus #99), on top of the 11
+merged on 2026-08-06 (#77–#81, #84–#86, #89, #91, #93).
+
+A full product audit followed: [`docs/audit/2026-11/`](../audit/2026-11/RUSTLOADER_EXECUTIVE_AUDIT.md).
+Headline: overall 2.4/5, beta as a macOS media downloader, alpha as a general
+download manager. Open P1s: AUD-01 (resume cannot detect a changed file) and
+AUD-14 (a database open failure panics at launch). Next: the first sprint in
+`FIRST_IMPLEMENTATION_SPRINT.md`. Maintainer action: require up-to-date
+branches (or a merge queue) on `main`.
 
 ## Where the project is
 
