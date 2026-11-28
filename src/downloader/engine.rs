@@ -729,7 +729,8 @@ impl DownloadEngine {
         // segment loop below starts clean instead of corrupting silently.
         let resume_sidecar = sidecar_path(output_path);
         if self.config.enable_resume {
-            let current_identity = ResumeIdentity::new(url, file_size, self.config.segments);
+            let current_identity = ResumeIdentity::new(url, file_size, self.config.segments)
+                .with_validators(probe.etag.clone(), probe.last_modified.clone());
             let trusted = read_sidecar(&resume_sidecar).await.as_ref() == Some(&current_identity);
             if !trusted {
                 let stale_paths: Vec<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
@@ -760,6 +761,7 @@ impl DownloadEngine {
         let retry_delay = self.config.retry_delay;
         let request_delay = self.config.request_delay;
         let segment_progress_clone = Arc::clone(&segment_progress);
+        let if_range = probe.if_range().map(str::to_string);
 
         // Download all segments in parallel
         let segments_for_tasks = segments.clone();
@@ -768,6 +770,7 @@ impl DownloadEngine {
                 let client = client.clone();
                 let segment_progress_tx = segment_progress_tx.clone();
                 let segment_progress = Arc::clone(&segment_progress_clone);
+                let if_range = if_range.clone();
 
                 async move {
                     // Add delay between segment requests to avoid server throttling
@@ -784,6 +787,7 @@ impl DownloadEngine {
                         segment_progress_tx,
                         retry_attempts,
                         retry_delay,
+                        if_range.as_deref(),
                     )
                     .await;
 
@@ -1511,6 +1515,16 @@ impl DownloadEngine {
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_disposition_filename);
 
+        // Validators identify this version of the file across requests.
+        let header_string = |name| {
+            headers
+                .get(name)
+                .and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let etag = header_string(reqwest::header::ETAG);
+        let last_modified = header_string(reqwest::header::LAST_MODIFIED);
+
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
             // 206: ranges supported. Parse the total from `bytes 0-0/<total>`.
             let total = headers
@@ -1529,6 +1543,8 @@ impl DownloadEngine {
                 content_type,
                 final_url,
                 content_disposition,
+                etag,
+                last_modified,
             })
         } else if status.is_success() {
             // 200: server ignored Range. Read the header directly.
@@ -1547,6 +1563,8 @@ impl DownloadEngine {
                 content_type,
                 final_url,
                 content_disposition,
+                etag,
+                last_modified,
             })
         } else {
             Err(anyhow::anyhow!("probe got unexpected status {}", status))
@@ -1569,6 +1587,20 @@ struct ProbeResult {
     /// generic `application/octet-stream` response this is the best source of a
     /// correct name + extension (better than the mode-default provisional name).
     content_disposition: Option<String>,
+    /// `ETag` and `Last-Modified` of the probed response.
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl ProbeResult {
+    /// The validator for `If-Range`: a strong `ETag` (RFC 9110 forbids weak
+    /// ones there), otherwise the `Last-Modified` date.
+    fn if_range(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|tag| !tag.starts_with("W/"))
+            .or(self.last_modified.as_deref())
+    }
 }
 
 /// Decide whether a `Content-Type` denotes a directly-downloadable media stream
@@ -3869,6 +3901,231 @@ mod tests {
             !finished.exists(),
             "yt-dlp kept running after the download task was aborted — \
              pause/cancel does not stop the transfer"
+        );
+    }
+}
+
+// ============================================================
+// RESUME VALIDATORS (AUD-01)
+// The same URL and size is not the same file. A file replaced on the server
+// with one of equal length used to resume onto the old parts, or have later
+// segments fetched from the new version, and merge into a silent mix.
+// ============================================================
+
+#[cfg(test)]
+mod resume_validator_tests {
+    use super::*;
+    use crate::downloader::resume_guard::{sidecar_path, write_sidecar, ResumeIdentity};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// What the server serves from request number `switch_after` on.
+    struct Versions {
+        first: (Vec<u8>, String),
+        second: (Vec<u8>, String),
+        switch_after: usize,
+        weak_etag: bool,
+    }
+
+    /// Ranged server with `ETag`/`Last-Modified` that honors `If-Range` like
+    /// RFC 9110: a validator that doesn't match the current version gets the
+    /// whole new file with `200`. Records every `If-Range` it receives.
+    async fn spawn_versioned_server(versions: Versions) -> (String, Arc<StdMutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let versions = Arc::new(versions);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let if_ranges = Arc::new(StdMutex::new(Vec::new()));
+        let seen = Arc::clone(&if_ranges);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let versions = Arc::clone(&versions);
+                let n = requests.fetch_add(1, Ordering::SeqCst);
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(k) => req.extend_from_slice(&buf[..k]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req).to_string();
+                    let header = |name: &str| {
+                        req.lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with(name))
+                            .and_then(|l| l.split_once(':'))
+                            .map(|(_, v)| v.trim().to_string())
+                    };
+                    let (body, tag) = if n < versions.switch_after {
+                        &versions.first
+                    } else {
+                        &versions.second
+                    };
+                    let etag = if versions.weak_etag {
+                        format!("W/\"{tag}\"")
+                    } else {
+                        format!("\"{tag}\"")
+                    };
+                    let last_modified = format!("Mon, 0{} Jan 2026 00:00:00 GMT", tag.len() % 9);
+                    let if_range = header("if-range:");
+                    if let Some(v) = &if_range {
+                        seen.lock().expect("lock").push(v.clone());
+                    }
+                    let current = if_range
+                        .as_deref()
+                        .is_none_or(|v| v == etag || v == last_modified);
+                    let range = header("range:").and_then(|r| {
+                        let spec = r.strip_prefix("bytes=")?;
+                        let (a, b) = spec.split_once('-')?;
+                        let a: usize = a.parse().ok()?;
+                        let b: usize = b.parse().unwrap_or(body.len() - 1);
+                        Some((a, b.min(body.len() - 1)))
+                    });
+                    let (status, slice, extra) = match range {
+                        Some((a, b)) if current => (
+                            "206 Partial Content",
+                            &body[a..=b],
+                            format!("Content-Range: bytes {a}-{b}/{}\r\n", body.len()),
+                        ),
+                        _ => ("200 OK", &body[..], String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n\
+                         Accept-Ranges: bytes\r\nETag: {etag}\r\nLast-Modified: {last_modified}\r\n\
+                         {extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(slice).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/file"), if_ranges)
+    }
+
+    fn body(seed: u8) -> Vec<u8> {
+        (0..(12 * 1024 * 1024u32))
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    fn engine() -> DownloadEngine {
+        DownloadEngine::new(DownloadConfig {
+            segments: 4,
+            retry_attempts: 2,
+            retry_delay: Duration::from_millis(5),
+            request_delay: Duration::from_millis(1),
+            ..Default::default()
+        })
+    }
+
+    async fn download(engine: &DownloadEngine, url: &str, out: &Path) -> Result<PathBuf> {
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        engine.download(url, out, tx).await
+    }
+
+    /// Between sessions the server replaced the file with one of the same
+    /// size. The parts and sidecar from the earlier session must not be
+    /// trusted: the result is the new file, not a mix.
+    #[tokio::test]
+    async fn a_file_replaced_between_sessions_is_downloaded_fresh() {
+        let (old, new) = (body(1), body(2));
+        let (url, _) = spawn_versioned_server(Versions {
+            first: (new.clone(), "v2".into()),
+            second: (new.clone(), "v2".into()),
+            switch_after: usize::MAX,
+            weak_etag: false,
+        })
+        .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("file.bin");
+
+        // The earlier session: half of every part of the OLD file, and the
+        // identity those parts were written under (no validators known).
+        let segments = calculate_segments(old.len() as u64, 4, &out);
+        for s in &segments {
+            let half = (s.size / 2) as usize;
+            let start = s.start as usize;
+            std::fs::write(&s.path, &old[start..start + half]).expect("part");
+        }
+        write_sidecar(
+            &sidecar_path(&out),
+            &ResumeIdentity::new(&url, old.len() as u64, 4),
+        )
+        .await
+        .expect("sidecar");
+
+        let saved = download(&engine(), &url, &out).await.expect("download");
+
+        assert!(
+            std::fs::read(&saved).expect("read") == new,
+            "the output must be exactly the new file"
+        );
+    }
+
+    /// The server switches to a new version of the same size after the probe
+    /// and the first segment request. Later segments must not take bytes of
+    /// the new version: the download fails clearly instead of merging both.
+    #[tokio::test]
+    async fn a_file_replaced_mid_download_fails_instead_of_mixing() {
+        let (url, if_ranges) = spawn_versioned_server(Versions {
+            first: (body(1), "v1".into()),
+            second: (body(2), "v2".into()),
+            switch_after: 2,
+            weak_etag: false,
+        })
+        .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("file.bin");
+
+        let result = download(&engine(), &url, &out).await;
+
+        let err = result.expect_err("a mixed file must never be produced");
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "the reason must be clear: {err:#}"
+        );
+        assert!(
+            if_ranges
+                .lock()
+                .expect("lock")
+                .iter()
+                .all(|v| v == "\"v1\""),
+            "every segment request validates against the probed version"
+        );
+    }
+
+    /// A weak `ETag` can't be used for `If-Range` (RFC 9110 §13.1.5); the
+    /// `Last-Modified` date is sent instead.
+    #[tokio::test]
+    async fn a_weak_etag_is_never_sent_as_if_range() {
+        let file = body(3);
+        let (url, if_ranges) = spawn_versioned_server(Versions {
+            first: (file.clone(), "w".into()),
+            second: (file.clone(), "w".into()),
+            switch_after: usize::MAX,
+            weak_etag: true,
+        })
+        .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let saved = download(&engine(), &url, &tmp.path().join("file.bin"))
+            .await
+            .expect("download");
+
+        assert!(std::fs::read(&saved).expect("read") == file);
+        let sent = if_ranges.lock().expect("lock").clone();
+        assert!(!sent.is_empty(), "If-Range is sent on segment requests");
+        assert!(
+            sent.iter()
+                .all(|v| !v.starts_with("W/") && v.ends_with("GMT")),
+            "{sent:?}"
         );
     }
 }

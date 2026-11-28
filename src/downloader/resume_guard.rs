@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// Bumped whenever the sidecar format changes; a version mismatch compares
 /// unequal like any other field mismatch, so it's handled by the same
 /// safe-restart path as every other kind of mismatch, never as a parse error.
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 /// Identity of the download a set of `.partN` files were written for.
 /// Compared against the sidecar on disk before any cross-session resume is
@@ -29,6 +29,11 @@ pub struct ResumeIdentity {
     url_hash: u64,
     file_size: u64,
     segment_count: usize,
+    /// The server's `ETag` and `Last-Modified` when the parts were written.
+    /// Same URL and size is not the same file: a replaced file of equal
+    /// length would otherwise resume onto the old parts.
+    etag: Option<String>,
+    last_modified: Option<String>,
 }
 
 impl ResumeIdentity {
@@ -38,7 +43,16 @@ impl ResumeIdentity {
             url_hash: hash_url(url),
             file_size,
             segment_count,
+            etag: None,
+            last_modified: None,
         }
+    }
+
+    /// Record the validators the server sent for this file.
+    pub fn with_validators(mut self, etag: Option<String>, last_modified: Option<String>) -> Self {
+        self.etag = etag;
+        self.last_modified = last_modified;
+        self
     }
 }
 
@@ -113,6 +127,18 @@ mod tests {
         let different_segments = ResumeIdentity::new("https://example.com/a.mp4", 1000, 8);
 
         assert_eq!(a, b);
+        assert_ne!(
+            a.clone().with_validators(Some("\"v1\"".into()), None),
+            a.clone().with_validators(Some("\"v2\"".into()), None),
+            "a new ETag is a different file"
+        );
+        assert_ne!(
+            a.clone()
+                .with_validators(None, Some("Mon, 01 Jan 2026 00:00:00 GMT".into())),
+            a.clone()
+                .with_validators(None, Some("Tue, 02 Jan 2026 00:00:00 GMT".into())),
+            "a new Last-Modified is a different file"
+        );
         assert_ne!(a, different_url);
         assert_ne!(a, different_size);
         assert_ne!(a, different_segments);
