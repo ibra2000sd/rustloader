@@ -98,6 +98,11 @@ Open issues on `main` after the 2026-11-28 integration (`0e3d23c`). Each entry w
 
 **AUD-22 — no keyboard shortcuts.** *Confirmed.* S. `grep` finds no keyboard handling in `src/gui`.
 
+**AUD-27 — the status line is never drawn, so status messages are invisible.** *Confirmed.* S.
+- `main_view` takes the message as `_status_message` and ignores it (`src/gui/views/main_view.rs:15`), and `settings_view` doesn't receive it.
+- So "Settings saved", "Failed to save settings: …" and the startup dependency warnings (stale yt-dlp, no JS runtime) never reach the user.
+- **Fix:** draw it, for example as a status bar or banner in the main view.
+
 **AUD-23 — `cargo deny` is installed but has no `deny.toml`.** *Confirmed.* S. Add licence and source policy, since ADR 0002 makes licences load-bearing.
 
 **AUD-24 — filenames are not checked against Windows reserved device names.** *Confirmed missing; effect on Windows untested.* S.

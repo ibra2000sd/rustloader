@@ -27,6 +27,7 @@
 | AUD-19 | No tray; closing the window ends downloads and the bridge | Users must keep the window open |
 | AUD-22 | No keyboard shortcuts, not even paste-and-download or Delete | Slower power use; weaker accessibility |
 | AUD-25 | Open File / Open Folder fail silently | A dead button when the file was moved |
+| AUD-27 | The status line is never drawn; the main view ignores the status message | "Settings saved", save failures and startup dependency warnings are invisible |
 | — | No drag-and-drop of a URL or link onto the window | Table stakes in IDM and FDM |
 | — | Dark theme only; no light or system-follow mode | Minor |
 | — | No subtitles or playlist selection in the GUI (CLI only) | Users must drop to the CLI |
