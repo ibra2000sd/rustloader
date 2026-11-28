@@ -6,10 +6,10 @@
 
 | Item | Issue | Status | Branch / PR |
 |---|---|---|---|
-| Resume must detect a changed remote file (ETag / Last-Modified / If-Range) | AUD-01 (P1, silent corruption) | IN PROGRESS | `fix/resume-validators` |
-| Lockfile-only fix for three unsound dependency advisories | AUD-26 | IN PROGRESS | `fix/unsound-deps-lockfile` |
-| A database open failure must not panic at launch | AUD-14 (P1) | NEXT | — |
-| No yt-dlp probe for direct files | PERF-1 | NEXT | — |
+| Resume must detect a changed remote file (ETag / Last-Modified / If-Range) | AUD-01 (P1, silent corruption) | **PR OPEN**, local gates pass; the 3 new tests fail on `main` | #105 |
+| Lockfile-only fix for three unsound dependency advisories | AUD-26 | **PR OPEN**, local gates pass | #104 |
+| A database open failure must not panic at launch | AUD-14 (P1) | DEFERRED until BLK-1 clears (it builds on startup handling that lands with the release baseline) | — |
+| No yt-dlp probe for direct files (CLI first) | PERF-1 | NEXT | — |
 | Coalesce progress events | PERF-3 | NEXT | — |
 
 Acceptance criteria are defined per item in its PR before implementation (see `ROADMAP.md`).

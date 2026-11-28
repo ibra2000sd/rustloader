@@ -15,4 +15,18 @@
 - No releases or advisories without owner approval.
 - Gates per PR: `cargo test --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo fmt --all -- --check`, `cargo audit`.
 
-STATUS_UPDATES_BELOW
+## Status at handoff (2026-11-28)
+
+**Open PRs from this program (none merged, by DEC-1):**
+- #104 — AUD-26, lockfile.
+- #105 — AUD-01, resume validators.
+- This docs PR.
+
+**Next executable task:** PERF-1 for the CLI. When the URL is a direct file per the engine's probe, skip `extract_info` and take the title from the URL basename. Measure with #102's `bench/` (release build, Scenario A, 3 runs) before and after, with an identical output hash.
+
+**After BLK-1 clears:**
+1. Rebase open PRs onto the new `main`.
+2. AUD-14.
+3. The lib-test ETXTBSY flake (AUD-16).
+
+**Disk:** about 3 GB free after cleanup. Remove `target/debug/deps` artifacts of this crate between branch builds.
