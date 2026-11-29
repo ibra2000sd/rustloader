@@ -23,7 +23,7 @@ serde_json = "1.0"
 
 # Database - ONLY enable sqlite feature to avoid pulling in MySQL/Postgres (RSA vulnerability RUSTSEC-2023-0071)
 # default-features = false prevents automatic inclusion of all database backends
-sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio-rustls", "chrono"], default-features = false }
+sqlx = { version = "0.9.1", features = ["sqlite-bundled", "sqlite-unlock-notify", "runtime-tokio", "chrono"], default-features = false }
 
 # Async utilities
 futures = "0.3"
@@ -96,3 +96,11 @@ harness = false
 [[bench]]
 name = "organizer_benchmarks"
 harness = false
+
+# sqlx 0.9 lists every database backend in Cargo.lock even when its feature is
+# off, and sqlx-postgres 0.9.1 needs whoami 2 -> web-sys >= 0.3.77, which
+# iced 0.12 (web-sys = 0.3.67) cannot share. Rustloader uses SQLite only, so
+# the never-compiled postgres backend is replaced by an empty crate that fails
+# the build if anything ever enables it. Remove this with the iced upgrade.
+[patch.crates-io]
+sqlx-postgres = { path = "patches/sqlx-postgres-unused" }
