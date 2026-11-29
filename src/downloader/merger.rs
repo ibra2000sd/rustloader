@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, warn};
@@ -20,7 +21,19 @@ pub fn merging_temp_path(output_path: &Path) -> PathBuf {
     }
 }
 
+/// The longest a merge goes without reporting progress. Reporting more often
+/// than this only adds channel sends and GUI or terminal updates nobody can
+/// see; a progress event per 8 KiB was about 25,600 per 200 MiB.
+const MERGE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Copy buffer for the merge (heap-allocated; fewer read/write system calls
+/// than the former 8 KiB).
+const MERGE_BUFFER_BYTES: usize = 1 << 20;
+
 /// Merge segments into a single file
+///
+/// Progress is reported at most every [`MERGE_PROGRESS_INTERVAL`], and always
+/// once at the end of each segment, so the last event carries the full total.
 pub async fn merge_segments(
     segments: &[PathBuf],
     output_path: &Path,
@@ -45,6 +58,8 @@ pub async fn merge_segments(
         .await?;
 
     let mut total_bytes = 0u64;
+    let mut buffer = vec![0u8; MERGE_BUFFER_BYTES];
+    let mut last_report = Instant::now();
 
     // Process each segment
     for (i, segment_path) in segments.iter().enumerate() {
@@ -52,7 +67,6 @@ pub async fn merge_segments(
         let mut segment_file = File::open(segment_path).await?;
 
         // Copy segment to output file
-        let mut buffer = [0; 8192];
         let mut bytes_copied = 0u64;
 
         loop {
@@ -65,16 +79,12 @@ pub async fn merge_segments(
             bytes_copied += bytes_read as u64;
             total_bytes += bytes_read as u64;
 
-            // Send progress update if channel is provided
-            if let Some(ref tx) = progress_tx {
-                let _ = tx
-                    .send(MergeProgress {
-                        segment_index: i,
-                        total_bytes,
-                    })
-                    .await;
+            if last_report.elapsed() >= MERGE_PROGRESS_INTERVAL {
+                last_report = Instant::now();
+                report(&progress_tx, i, total_bytes).await;
             }
         }
+        report(&progress_tx, i, total_bytes).await;
 
         debug!("Merged segment {} ({} bytes)", i, bytes_copied);
     }
@@ -89,6 +99,21 @@ pub async fn merge_segments(
     );
 
     Ok(())
+}
+
+async fn report(
+    progress_tx: &Option<tokio::sync::mpsc::Sender<MergeProgress>>,
+    segment_index: usize,
+    total_bytes: u64,
+) {
+    if let Some(tx) = progress_tx {
+        let _ = tx
+            .send(MergeProgress {
+                segment_index,
+                total_bytes,
+            })
+            .await;
+    }
 }
 
 /// Clean up temporary segment files
@@ -173,6 +198,52 @@ mod tests {
             output_data, expected,
             "Segments should be concatenated in order"
         );
+    }
+
+    /// A 16 MiB merge used to send one event per 8 KiB (2,048). Now it is
+    /// bounded by time plus one per segment, and the last event is complete.
+    #[tokio::test]
+    async fn merge_progress_is_coalesced_and_ends_complete() {
+        let temp_dir = TempDir::new().unwrap();
+        let segment_paths: Vec<_> = (0..4)
+            .map(|i| temp_dir.path().join(format!("segment_{i}.tmp")))
+            .collect();
+        let mut expected = Vec::new();
+        for (i, path) in segment_paths.iter().enumerate() {
+            let data: Vec<u8> = (0..4 * 1024 * 1024u32)
+                .map(|b| (b as u8).wrapping_add(i as u8))
+                .collect();
+            std::fs::write(path, &data).unwrap();
+            expected.extend_from_slice(&data);
+        }
+        let output_path = temp_dir.path().join("output.bin");
+
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(16);
+        let started = std::time::Instant::now();
+        let (paths, out) = (segment_paths.clone(), output_path.clone());
+        let merge =
+            tokio::spawn(async move { merge_segments(&paths, &out, Some(progress_tx)).await });
+        // Read while the merge runs, as the engine does.
+        let mut updates = Vec::new();
+        while let Some(update) = progress_rx.recv().await {
+            updates.push(update);
+        }
+        merge.await.expect("join").expect("merge");
+        let elapsed = started.elapsed();
+
+        let bound = segment_paths.len()
+            + (elapsed.as_millis() / MERGE_PROGRESS_INTERVAL.as_millis()) as usize
+            + 1;
+        assert!(
+            updates.len() <= bound,
+            "{} progress events for a {elapsed:?} merge (bound {bound})",
+            updates.len()
+        );
+        assert_eq!(
+            updates.last().map(|u| u.total_bytes),
+            Some(expected.len() as u64)
+        );
+        assert!(std::fs::read(&output_path).unwrap() == expected);
     }
 
     #[tokio::test]
