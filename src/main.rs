@@ -209,6 +209,18 @@ fn check_ytdlp_installed() -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Every test here takes this for its whole run. On Linux, a test that
+    /// forks while another is still writing its stub leaks the stub's write
+    /// fd into the child, and exec then fails with ETXTBSY
+    /// (rust-lang/rust#114554) — the probe sees that as "not installed".
+    static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+        SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Write an executable stub script and return its path.
     #[cfg(unix)]
     fn stub(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
@@ -224,6 +236,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_returns_the_reported_version() {
+        let _guard = spawn_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = stub(tmp.path(), "ok-yt-dlp.sh", "echo 2026.07.04");
 
@@ -235,6 +248,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_returns_none_for_a_failing_binary() {
+        let _guard = spawn_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = stub(tmp.path(), "broken-yt-dlp.sh", "exit 1");
 
@@ -249,6 +263,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_gives_up_on_a_binary_that_never_answers() {
+        let _guard = spawn_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = stub(tmp.path(), "hanging-yt-dlp.sh", "sleep 60");
 
@@ -266,6 +281,7 @@ mod tests {
 
     #[test]
     fn probe_returns_none_when_the_binary_does_not_exist() {
+        let _guard = spawn_lock();
         assert_eq!(
             probe_version_bounded("definitely-not-a-real-yt-dlp-binary", PROBE_TIMEOUT),
             None
