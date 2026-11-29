@@ -68,6 +68,11 @@ pub struct Segment {
 }
 
 /// Download a single segment
+///
+/// `if_range` is the validator the probe saw (a strong `ETag` or the
+/// `Last-Modified` date). It is sent as `If-Range`, so a file replaced on the
+/// server mid-download answers `200` instead of a range of the new bytes, and
+/// the segment stops with [`RemoteChanged`] instead of splicing two versions.
 pub async fn download_segment(
     client: &Client,
     url: &str,
@@ -75,14 +80,17 @@ pub async fn download_segment(
     progress_tx: mpsc::Sender<SegmentProgress>,
     retry_attempts: usize,
     retry_delay: Duration,
+    if_range: Option<&str>,
 ) -> Result<()> {
     let mut attempts = 0usize;
     let overall_start = Instant::now();
     let mut last_bytes = part_file_len(&segment.path).await;
 
     loop {
-        match download_segment_attempt(client, url, segment, &progress_tx).await {
+        match download_segment_attempt(client, url, segment, &progress_tx, if_range).await {
             Ok(()) => return Ok(()),
+            // Retrying fetches the same new version again.
+            Err(e) if e.is::<RemoteChanged>() => return Err(e),
             Err(e) => {
                 let bytes_now = part_file_len(&segment.path).await;
                 let made_progress = bytes_now > last_bytes;
@@ -133,12 +141,42 @@ pub async fn download_segment(
     }
 }
 
+/// The file on the server is no longer the one this download started on.
+#[derive(Debug)]
+pub struct RemoteChanged;
+
+impl std::fmt::Display for RemoteChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the file on the server changed while it was downloading; start the download again",
+        )
+    }
+}
+
+impl std::error::Error for RemoteChanged {}
+
+/// Whether a `200` reply carries the same validator the range was made for
+/// (a server that ignored `Range` but still serves the same file).
+fn same_version(response: &reqwest::Response, validator: &str) -> bool {
+    let header = if validator.starts_with('"') {
+        reqwest::header::ETAG
+    } else {
+        reqwest::header::LAST_MODIFIED
+    };
+    response
+        .headers()
+        .get(header)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == validator)
+}
+
 /// Single attempt to download a segment
 async fn download_segment_attempt(
     client: &Client,
     url: &str,
     segment: &Segment,
     progress_tx: &mpsc::Sender<SegmentProgress>,
+    if_range: Option<&str>,
 ) -> Result<()> {
     let total_size = segment.end - segment.start + 1;
 
@@ -189,18 +227,27 @@ async fn download_segment_attempt(
     // peer that accepts the connection but never answers can't hang the
     // segment forever (I-1's bound-the-wait rule; the client deliberately has
     // no total request timeout — see `STALL_ABORT_TIMEOUT`).
-    let response = tokio::time::timeout(
-        STALL_ABORT_TIMEOUT,
-        client.get(url).header("Range", range).send(),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "segment {}: no response headers within {}s; aborting attempt",
-            segment.id,
-            STALL_ABORT_TIMEOUT.as_secs()
-        )
-    })??;
+    let mut request = client.get(url).header("Range", range);
+    if let Some(validator) = if_range {
+        request = request.header("If-Range", validator);
+    }
+    let response = tokio::time::timeout(STALL_ABORT_TIMEOUT, request.send())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "segment {}: no response headers within {}s; aborting attempt",
+                segment.id,
+                STALL_ABORT_TIMEOUT.as_secs()
+            )
+        })??;
+
+    if let Some(validator) = if_range {
+        if response.status() == reqwest::StatusCode::OK && !same_version(&response, validator) {
+            // Nothing of the old version may be completed with the new one.
+            File::create(&segment.path).await?;
+            return Err(RemoteChanged.into());
+        }
+    }
 
     if existing_bytes > 0 {
         // Resuming a partial download is only safe if the server actually
@@ -668,6 +715,7 @@ mod resume_tests {
             tx,
             3,
             Duration::from_millis(10),
+            None,
         )
         .await;
 
@@ -728,6 +776,7 @@ mod resume_tests {
             tx,
             3,
             Duration::from_millis(10),
+            None,
         )
         .await;
         assert!(result.is_ok());
@@ -775,6 +824,7 @@ mod resume_tests {
             tx,
             2,
             Duration::from_millis(5),
+            None,
         )
         .await;
 
@@ -819,6 +869,7 @@ mod resume_tests {
             tx,
             3,
             Duration::from_millis(10),
+            None,
         )
         .await;
 
@@ -918,6 +969,7 @@ mod resume_tests {
             tx,
             0,
             Duration::from_millis(5),
+            None,
         )
         .await;
         let elapsed = started.elapsed();
@@ -1096,6 +1148,7 @@ mod resume_tests {
             tx,
             2,
             Duration::from_millis(10),
+            None,
         )
         .await;
 
@@ -1143,7 +1196,7 @@ mod resume_tests {
         let (tx, mut rx) = mpsc::channel(100);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
-        download_segment_attempt(&client, &base_url, &segment, &tx)
+        download_segment_attempt(&client, &base_url, &segment, &tx, None)
             .await
             .expect("the last byte must be fetchable");
 
