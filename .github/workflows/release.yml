@@ -121,7 +121,11 @@ jobs:
 
       - name: Generate checksums
         run: |
-          sha256sum */rustloader-*.tar.gz */rustloader-*.zip rustloader-chrome-extension-*.zip > SHA256SUMS.txt
+          # Plain file names, as people download them, so
+          # `sha256sum -c SHA256SUMS.txt` works on the downloaded files.
+          for f in */rustloader-*.tar.gz */rustloader-*.zip rustloader-chrome-extension-*.zip; do
+            (cd "$(dirname "$f")" && sha256sum "$(basename "$f")")
+          done > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
