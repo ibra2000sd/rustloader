@@ -32,8 +32,10 @@
 # (or `xattr -dr com.apple.quarantine Rustloader.app`). For the signing +
 # notarization procedure (Developer ID required), see SIGNING.md.
 #
-# Dependency binaries are cached in target/bundle-deps/. Pre-place the final
-# universal files under target/bundle-deps/universal/ to skip downloads.
+# Every bundled tool is a pinned, reviewed version checked against its
+# publisher's checksum (and Apple signature, where the publisher signs)
+# before use; nothing is fetched as "latest". Downloads are cached in
+# target/bundle-deps/ (or $DEPS) and reused only for the same pin.
 #
 # yt-dlp is the onedir build, NOT the onefile yt-dlp_macos binary: onefile
 # re-extracts itself on every run, and on macOS each freshly extracted library
@@ -55,7 +57,7 @@ cd "$(dirname "$0")/.."
 
 APP_NAME="Rustloader"
 VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
-DEPS="target/bundle-deps"
+DEPS="${DEPS:-target/bundle-deps}"
 UNI="$DEPS/universal"
 APP="dist/$APP_NAME.app"
 DMG="dist/$APP_NAME-$VERSION.dmg"
@@ -82,33 +84,69 @@ lipo -create -output target/universal/rustloader \
 assert_universal target/universal/rustloader
 
 echo "[2/7] fetching bundled dependencies (cache: $DEPS)"
+# The pins, each with its publisher's checksum:
+#   yt-dlp          the zip's line in the release's SHA2-256SUMS, which is
+#                   signed with yt-dlp's key;
+#   deno            the release's .sha256sum files (binaries signed by Deno);
+#   ffmpeg/ffprobe  the builder's .sha256 files (binaries signed by the builder).
+YTDLP_VERSION="2026.11.23"
+YTDLP_SHA256="43fc87fc581f64b48c366ce20b9cacb9c2949cc1ac4b9eca56fe25ac52dbb63b"
+DENO_VERSION="2.9.8"
+DENO_SHA256_x86_64="4b2f5edd2639b7470f034238b321d7002d8dfb4726d8558f52c17afac370eb2c"
+DENO_SHA256_aarch64="9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e"
+FFMPEG_VERSION="9.1"
+FFMPEG_BUILD_amd64="1795212433_9.1"
+FFMPEG_BUILD_arm64="1795207104_9.1"
+FFMPEG_SHA256_ffmpeg_amd64="35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e"
+FFMPEG_SHA256_ffmpeg_arm64="1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1"
+FFMPEG_SHA256_ffprobe_amd64="41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad"
+FFMPEG_SHA256_ffprobe_arm64="6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd"
+
+# fetch_verified URL FILE SHA256: download, or stop if it isn't that file.
+fetch_verified() {
+    curl -fsSL -o "$2" "$1"
+    echo "$3  $2" | shasum -a 256 -c - >/dev/null \
+        || { echo "ERROR: $2 does not match its pinned SHA-256 ($1)"; rm -f "$2"; exit 1; }
+}
+
 mkdir -p "$DEPS" "$UNI"
-if [ ! -d "$DEPS/ytdlp_onedir" ]; then
-    curl -fsSL -o "$DEPS/yt-dlp_macos.zip" \
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos.zip"
+if [ "$(cat "$DEPS/ytdlp_onedir.version" 2>/dev/null)" != "$YTDLP_VERSION" ]; then
+    rm -rf "${DEPS:?}/ytdlp_onedir"
+    fetch_verified "https://github.com/yt-dlp/yt-dlp/releases/download/$YTDLP_VERSION/yt-dlp_macos.zip" \
+        "$DEPS/yt-dlp_macos.zip" "$YTDLP_SHA256"
     unzip -o -q "$DEPS/yt-dlp_macos.zip" -d "$DEPS/ytdlp_onedir"
     rm "$DEPS/yt-dlp_macos.zip"
+    echo "$YTDLP_VERSION" > "$DEPS/ytdlp_onedir.version"
 fi
-if [ ! -f "$UNI/deno" ]; then
+[ "$("$DEPS/ytdlp_onedir/yt-dlp_macos" --version)" = "$YTDLP_VERSION" ] \
+    || { echo "ERROR: bundled yt-dlp is not $YTDLP_VERSION"; exit 1; }
+if [ "$(cat "$UNI/deno.version" 2>/dev/null)" != "$DENO_VERSION" ]; then
     for arch in x86_64 aarch64; do
-        curl -fsSL -o "$DEPS/deno-$arch.zip" \
-            "https://github.com/denoland/deno/releases/latest/download/deno-$arch-apple-darwin.zip"
-        mkdir -p "$DEPS/deno-$arch"
+        sha_var="DENO_SHA256_$arch"
+        fetch_verified "https://github.com/denoland/deno/releases/download/v$DENO_VERSION/deno-$arch-apple-darwin.zip" \
+            "$DEPS/deno-$arch.zip" "${!sha_var}"
+        rm -rf "${DEPS:?}/deno-$arch"
         unzip -o -q "$DEPS/deno-$arch.zip" -d "$DEPS/deno-$arch"
         rm "$DEPS/deno-$arch.zip"
+        codesign --verify --strict "$DEPS/deno-$arch/deno"
     done
     lipo -create -output "$UNI/deno" "$DEPS/deno-x86_64/deno" "$DEPS/deno-aarch64/deno"
+    echo "$DENO_VERSION" > "$UNI/deno.version"
 fi
 for tool in ffmpeg ffprobe; do
-    if [ ! -f "$UNI/$tool" ]; then
+    if [ "$(cat "$UNI/$tool.version" 2>/dev/null)" != "$FFMPEG_VERSION" ]; then
         for arch in amd64 arm64; do
-            curl -fsSL -o "$DEPS/$tool-$arch.zip" \
-                "https://ffmpeg.martin-riedl.de/redirect/latest/macos/$arch/release/$tool.zip"
-            mkdir -p "$DEPS/$tool-$arch"
+            build_var="FFMPEG_BUILD_$arch"
+            sha_var="FFMPEG_SHA256_${tool}_$arch"
+            fetch_verified "https://ffmpeg.martin-riedl.de/download/macos/$arch/${!build_var}/$tool.zip" \
+                "$DEPS/$tool-$arch.zip" "${!sha_var}"
+            rm -rf "${DEPS:?}/$tool-$arch"
             unzip -o -q "$DEPS/$tool-$arch.zip" -d "$DEPS/$tool-$arch"
             rm "$DEPS/$tool-$arch.zip"
+            codesign --verify --strict "$DEPS/$tool-$arch/$tool"
         done
         lipo -create -output "$UNI/$tool" "$DEPS/$tool-amd64/$tool" "$DEPS/$tool-arm64/$tool"
+        echo "$FFMPEG_VERSION" > "$UNI/$tool.version"
     fi
 done
 chmod +x "$DEPS/ytdlp_onedir/yt-dlp_macos" "$UNI/deno" "$UNI/ffmpeg" "$UNI/ffprobe"
@@ -170,6 +208,8 @@ echo "[5/7] verifying bundle layout (native slice)"
 "$APP/Contents/MacOS/Rustloader" --version
 test -x "$APP/Contents/Resources/bin/yt-dlp"
 
+(cd "$APP/Contents/Resources/bin" \
+    && shasum -a 256 yt-dlp_dir/yt-dlp_macos deno ffmpeg ffprobe) > "dist/bundled-tools-$VERSION.sha256"
 echo "[6/7] creating $DMG"
 STAGE="$(mktemp -d)"
 cp -R "$APP" "$STAGE/"
