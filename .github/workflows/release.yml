@@ -133,6 +133,9 @@ jobs:
             rustloader-chrome-extension-*.zip
             SHA256SUMS.txt
           generate_release_notes: true
+          # A tag makes a draft, never a public release: the maintainer adds the
+          # macOS .dmg and its checksum, reviews the notes, and publishes it.
+          draft: true
           # Hyphenated tags (v0.9.0-rc.1, v1.0.0-beta) publish as pre-releases,
           # which GitHub never marks "Latest"; clean tags publish as full releases.
           prerelease: ${{ contains(github.ref_name, '-') }}
