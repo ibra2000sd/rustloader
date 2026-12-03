@@ -536,6 +536,26 @@ impl DownloadEngine {
         self
     }
 
+    /// A provisional title for a URL the native engine downloads directly
+    /// (the probe's `Content-Type` is media or a generic binary): the URL's
+    /// own file name, which is also what yt-dlp's generic extractor reports.
+    /// Callers use it to skip yt-dlp extraction (seconds of start-up) for
+    /// plain files. `None` when the probe fails or the content needs yt-dlp.
+    pub async fn direct_download_title(&self, url: &str) -> Option<String> {
+        let probe = self.probe(url).await.ok()?;
+        if !is_direct_media(probe.content_type.as_deref()) {
+            return None;
+        }
+        let name = probe.final_url.as_deref().and_then(url_basename);
+        let stem = name
+            .as_deref()
+            .and_then(|n| Path::new(n).file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some(stem.unwrap_or_else(|| "download".to_string()))
+    }
+
     /// Test-only: guard a temporary directory instead of the real data
     /// directory, so tests never write next to the user's database.
     #[cfg(test)]
@@ -2148,6 +2168,66 @@ mod tests {
     // ============================================================
     // CONTENT-TYPE ROUTING CLASSIFIER TESTS
     // ============================================================
+
+    /// A direct file is named from its URL without starting yt-dlp; a page
+    /// (anything the engine hands to yt-dlp) gets no title, so the caller
+    /// still extracts.
+    #[tokio::test]
+    async fn direct_download_title_names_direct_files_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve(content_type: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\n\
+                         Content-Range: bytes 0-0/2048\r\nContent-Length: 1\r\n\
+                         Connection: close\r\n\r\nx"
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+        let engine = DownloadEngine::new(DownloadConfig::default());
+
+        let video = serve("video/mp4").await;
+        assert_eq!(
+            engine
+                .direct_download_title(&format!("{video}/clips/My%20Clip.mp4"))
+                .await
+                .as_deref(),
+            Some("My Clip")
+        );
+        let binary = serve("application/octet-stream").await;
+        assert_eq!(
+            engine
+                .direct_download_title(&format!("{binary}/"))
+                .await
+                .as_deref(),
+            Some("download")
+        );
+        for needs_ytdlp in ["text/html; charset=utf-8", "application/vnd.apple.mpegurl"] {
+            let page = serve(needs_ytdlp).await;
+            assert_eq!(
+                engine.direct_download_title(&format!("{page}/watch")).await,
+                None,
+                "{needs_ytdlp}"
+            );
+        }
+        assert_eq!(
+            engine
+                .direct_download_title("http://127.0.0.1:9/unreachable")
+                .await,
+            None
+        );
+    }
 
     #[test]
     fn test_is_direct_media_accepts_media_types() {
