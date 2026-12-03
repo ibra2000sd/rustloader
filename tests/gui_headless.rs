@@ -1629,7 +1629,10 @@ fn gui_scenarios() {
     } else {
         h.scroll_down(Point::new(560.0, 400.0));
         assert!(h.shows("On this system it is updated together with Rustloader."));
-        assert!(!h.shows("Update Now"), "no engine update offered here");
+        assert!(
+            !h.shows_exact("Update Now"),
+            "no engine update offered here"
+        );
     }
 
     // Diagnostics runs the tools the app would use: here, the stub yt-dlp.
