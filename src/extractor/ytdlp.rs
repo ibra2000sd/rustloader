@@ -55,6 +55,8 @@ impl WorkDir {
         getrandom::getrandom(&mut nonce).ok()?;
         let name: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let path = std::env::temp_dir().join(format!("rustloader-yt-dlp-{name}"));
+        // Only Unix sets a mode on it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
