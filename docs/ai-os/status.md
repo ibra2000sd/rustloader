@@ -4,11 +4,14 @@
 > or `README.md` — is the live source of truth for "where are we".
 
 **As of:** 2026-12-03
-**Released version:** v0.11.1 (security release, published 2026-12-03 from
-`main` `d86a172`; advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and
-GHSA-q7xh-gc3c-6v45). **v0.12.0** (the redesigned app from
-`dev/next-generation`) is the release candidate proposed to `main`; see
-`CHANGELOG.md`.
+**Released version:** v0.12.0, GitHub's Latest release (the redesigned app,
+published 2026-12-03; tag `v0.12.0` at `main` `2246530`, #111; see
+`CHANGELOG.md`). The macOS DMG is unsigned and not notarized. It includes every
+fix of v0.11.1 (security release, published 2026-12-03 from `main` `d86a172`;
+advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and GHSA-q7xh-gc3c-6v45).
+**Verified:** tests, clippy, fmt and the runtime smoke test green on ubuntu,
+macOS and Windows at `2246530`; the macOS app checked by hand on an Intel Mac.
+Not verified: Apple Silicon, and Linux or Windows beyond CI.
 **Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
 
 The sections below are earlier status, kept as history: the 2026-11-28 audit,
