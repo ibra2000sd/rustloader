@@ -1,257 +1,273 @@
-//! Download item component
+//! One Queue row: picture, title, state, progress and the actions that apply.
 
-use crate::gui::app::{DownloadTaskUI, FailureCategory, Message};
+use crate::gui::app::{breakable, error_detail, DownloadTaskUI, Message};
 use crate::gui::components::progress_bar;
-use iced::widget::{button, column, container, row, text, Space};
-use iced::{Alignment, Color, Element, Length};
-use std::time::Duration;
+use crate::gui::components::ui::{self, small_action, Kind};
+use crate::gui::icons::{icon, Icon};
+use crate::utils::classify_error;
+use iced::widget::{column, container, image, row, text};
+use iced::{Alignment, Element, Length};
 
-/// Stall detection threshold (30 seconds without progress)
-const STALL_THRESHOLD_SECS: u64 = 30;
+/// The row's picture, 16:9.
+const FRAME: (f32, f32) = (96.0, 54.0);
 
-/// Create a download item widget
-pub fn download_item(task: &DownloadTaskUI) -> Element<'static, Message> {
+/// One Queue row. `show_advanced` adds Start Over to a failed row.
+pub fn download_item(
+    task: &DownloadTaskUI,
+    show_advanced: bool,
+    thumbnail: Option<image::Handle>,
+) -> Element<'static, Message> {
     use crate::gui::theme;
-    use iced::Theme;
 
-    // v0.6.0: Stall detection - Downloading with no progress for STALL_THRESHOLD_SECS
-    let is_stalled = task.status == "Downloading"
-        && task.last_progress_at.elapsed() > Duration::from_secs(STALL_THRESHOLD_SECS);
+    let is_stalled = task.is_stalled();
+    let id = || task.id.clone();
 
-    // Determine display status (may differ from backend status)
-    let display_status = if is_stalled {
-        "⚠ Stalled".to_string()
+    let status = if is_stalled {
+        "Stalled".to_string()
     } else if task.was_resumed_after_failure && task.status == "Downloading" {
-        "Retrying...".to_string()
+        "Retrying…".to_string()
     } else {
-        task.status.clone()
+        task.status.replace("...", "…")
+    };
+    let tone = match task.status.as_str() {
+        "Downloading" if is_stalled => theme::warning(),
+        "Downloading" => theme::accent(),
+        "Paused" | "Pausing..." | "Resuming..." => theme::warning(),
+        "Completed" => theme::success(),
+        "Failed" => theme::danger_400(),
+        _ => theme::fg_2(),
     };
 
-    let status_color = match task.status.as_str() {
-        "Downloading" if is_stalled => theme::WARNING,
-        "Downloading" => theme::ACCENT,
-        "Paused" | "Pausing..." | "Resuming..." => theme::WARNING,
-        "Completed" => theme::SUCCESS,
-        "Failed" => theme::DANGER,
-        _ => theme::TEXT_SECONDARY,
-    };
-
-    // v0.7.0: Stalled task controls
-    let control_buttons = if is_stalled {
-        row![
-            button(text("Restart").size(12))
-                .on_press(Message::RestartStalled(task.id.clone()))
-                .padding([6, 12])
-                .style(iced::theme::Button::Custom(Box::new(theme::PrimaryButton))),
-            button(text("Cancel").size(12))
-                .on_press(Message::CancelDownload(task.id.clone()))
-                .padding([6, 12])
-                .style(iced::theme::Button::Custom(Box::new(
-                    theme::DestructiveButton
-                ))),
-        ]
+    let mut actions = row![].spacing(6).align_items(Alignment::Center);
+    if is_stalled {
+        actions = actions
+            .push(small_action(
+                Icon::Retry,
+                "Restart",
+                Kind::Primary,
+                Some(Message::RestartStalled(id())),
+            ))
+            .push(small_action(
+                Icon::Clear,
+                "Cancel",
+                Kind::Ghost,
+                Some(Message::CancelDownload(id())),
+            ));
     } else {
         match task.status.as_str() {
-            "Downloading" => row![
-                button(text("Pause").size(12))
-                    .on_press(Message::PauseDownload(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(
-                        theme::SecondaryButton
-                    ))),
-                button(text("Cancel").size(12))
-                    .on_press(Message::CancelDownload(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(
-                        theme::DestructiveButton
-                    ))),
-            ],
-
-            "Pausing..." | "Paused" | "Resuming..." => row![
-                button(text("Resume").size(12))
-                    .on_press(Message::ResumeDownload(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(theme::PrimaryButton))),
-                button(text("Cancel").size(12))
-                    .on_press(Message::CancelDownload(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(
-                        theme::DestructiveButton
-                    ))),
-            ],
-
-            "Completed" => row![
-                button(text("Open File").size(12))
-                    .on_press(Message::OpenFile(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(theme::PrimaryButton))),
-                button(text("Show in Folder").size(12))
-                    .on_press(Message::OpenDownloadFolder(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(
-                        theme::SecondaryButton
-                    ))),
-                button(text("Remove").size(12))
-                    .on_press(Message::RemoveCompleted(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(theme::IconButton))),
-            ],
-
-            // v0.7.0: Enhanced Failed controls with Reset
-            "Failed" => row![
-                button(text("Retry").size(12))
-                    .on_press(Message::RetryDownload(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(theme::PrimaryButton))),
-                button(text("Reset").size(12))
-                    .on_press(Message::ResetTask(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(
-                        theme::SecondaryButton
-                    ))),
-                button(text("Remove").size(12))
-                    .on_press(Message::RemoveCompleted(task.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(theme::IconButton))),
-            ],
-
-            "Cancelling..." => row![text("Cancelling...")
-                .size(12)
-                .style(iced::theme::Text::Color(theme::TEXT_SECONDARY)),],
-
-            // Default for any unknown states
-            _ => row![button(text("Cancel").size(12))
-                .on_press(Message::CancelDownload(task.id.clone()))
-                .padding([6, 12])
-                .style(iced::theme::Button::Custom(Box::new(
-                    theme::DestructiveButton
-                ))),],
+            "Downloading" => {
+                actions = actions
+                    .push(small_action(
+                        Icon::Pause,
+                        "Pause",
+                        Kind::Secondary,
+                        Some(Message::PauseDownload(id())),
+                    ))
+                    .push(small_action(
+                        Icon::Clear,
+                        "Cancel",
+                        Kind::Ghost,
+                        Some(Message::CancelDownload(id())),
+                    ));
+            }
+            "Pausing..." | "Paused" | "Resuming..." => {
+                actions = actions
+                    .push(small_action(
+                        Icon::Play,
+                        "Resume",
+                        Kind::Primary,
+                        Some(Message::ResumeDownload(id())),
+                    ))
+                    .push(small_action(
+                        Icon::Clear,
+                        "Cancel",
+                        Kind::Ghost,
+                        Some(Message::CancelDownload(id())),
+                    ));
+            }
+            "Completed" => {
+                actions = actions
+                    .push(small_action(
+                        Icon::OpenFile,
+                        "Open File",
+                        Kind::Primary,
+                        Some(Message::OpenFile(id())),
+                    ))
+                    .push(small_action(
+                        Icon::OpenFolder,
+                        "Show in Folder",
+                        Kind::Secondary,
+                        Some(Message::OpenDownloadFolder(id())),
+                    ))
+                    .push(small_action(
+                        Icon::Remove,
+                        "Remove",
+                        Kind::Ghost,
+                        Some(Message::RemoveCompleted(id())),
+                    ));
+            }
+            // One action for the cause, then Remove.
+            "Failed" => {
+                let kind = classify_error(task.error_message.as_deref().unwrap_or(""));
+                if kind.needs_sign_in() {
+                    actions = actions.push(small_action(
+                        Icon::Privacy,
+                        "Sign-in settings",
+                        Kind::Primary,
+                        Some(Message::OpenSignInSettings),
+                    ));
+                } else if kind.retry_helps() {
+                    actions = actions.push(small_action(
+                        Icon::Retry,
+                        "Retry",
+                        Kind::Primary,
+                        Some(Message::RetryDownload(id())),
+                    ));
+                }
+                if show_advanced {
+                    // Removes the task and checks its link again.
+                    actions = actions.push(small_action(
+                        Icon::StartOver,
+                        "Start Over",
+                        Kind::Secondary,
+                        Some(Message::ResetTask(id())),
+                    ));
+                }
+                actions = actions.push(small_action(
+                    Icon::Remove,
+                    "Remove",
+                    Kind::Ghost,
+                    Some(Message::RemoveCompleted(id())),
+                ));
+            }
+            "Cancelling..." => {}
+            _ => {
+                actions = actions.push(small_action(
+                    Icon::Clear,
+                    "Cancel",
+                    Kind::Ghost,
+                    Some(Message::CancelDownload(id())),
+                ));
+            }
         }
-    };
+    }
 
-    let speed_text = if task.status == "Completed" {
-        // Don't repeat "Complete"/"Completed" here — the status label already
-        // shows it. Leave the speed slot blank; the size is shown on the right.
-        String::new()
-    } else if is_stalled {
-        "0.0 MB/s (stalled)".to_string()
-    } else if task.speed > 0.0 {
-        format!("{:.1} MB/s", task.speed / 1024.0 / 1024.0)
-    } else {
-        "0.0 MB/s".to_string()
-    };
-
-    let size_text = if task.status == "Completed" && task.total_mb > 0.0 {
+    let size = if task.status == "Completed" && task.total_mb > 0.0 {
         format!("{:.1} MB", task.total_mb)
     } else if task.total_mb > 0.0 {
-        format!("{:.1} MB / {:.1} MB", task.downloaded_mb, task.total_mb)
-    } else {
+        format!("{:.1} of {:.1} MB", task.downloaded_mb, task.total_mb)
+    } else if task.downloaded_mb > 0.0 || task.status == "Completed" {
         format!("{:.1} MB", task.downloaded_mb)
+    } else {
+        String::new()
     };
-
-    let title_row = row![
-        text(&task.title)
-            .size(16)
-            .shaping(theme::SHAPING_CONTENT)
-            .width(Length::Fill)
-            .style(theme::TEXT_PRIMARY),
-        text(&display_status).size(12).style(status_color),
-    ]
-    .spacing(10)
-    .align_items(Alignment::Center);
-
-    let mut content = column![title_row,];
-
-    // v0.7.0: Stall warning with guidance
-    if is_stalled {
-        content = content.push(
-            text("⚠ Download appears stalled. Try restarting or canceling.")
-                .size(11)
-                .shaping(theme::SHAPING_CONTENT)
-                .style(iced::theme::Text::Color(theme::WARNING)),
+    // The size sits beside the title, so the pill and the buttons share the
+    // line under it even at the narrowest window.
+    let mut title = row![text(breakable(&task.title))
+        .size(14)
+        .font(theme::FONT_UI_SEMIBOLD)
+        .shaping(theme::SHAPING_CONTENT)
+        .style(theme::fg_1())
+        .width(Length::Fill)]
+    .spacing(10);
+    if !size.is_empty() && task.status != "Failed" {
+        title = title.push(
+            text(size)
+                .size(12)
+                .font(theme::FONT_MONO)
+                .style(theme::fg_2()),
         );
     }
 
-    // v0.7.0: Enhanced error display with failure classification and recovery hint
-    if task.status == "Failed" && !task.error_dismissed {
-        let error_msg = task.error_message.as_deref().unwrap_or("Unknown error");
-        let category = FailureCategory::from_error(error_msg);
-        let recovery_hint = category.recovery_hint();
+    let mut body = column![
+        title,
+        row![
+            container(ui::pill(&status, tone)).width(Length::Fill),
+            actions
+        ]
+        .spacing(10)
+        .align_items(Alignment::Center),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
 
-        let retry_note = if task.was_resumed_after_failure {
-            " (Previously retried)"
+    let is_active = task.status == "Downloading" && !is_stalled;
+    // Finished and failed rows have no progress worth showing.
+    if task.status != "Failed" && task.status != "Completed" {
+        let speed = format!("{:.1} MB/s", task.speed / 1024.0 / 1024.0);
+        let idle = if task.status == "Queued" {
+            "waiting to start"
         } else {
             ""
         };
-
-        // Error message
-        content = content.push(
-            text(format!("✕ Error: {}{}", error_msg, retry_note))
-                .size(12)
-                .shaping(theme::SHAPING_CONTENT)
-                .style(iced::theme::Text::Color(theme::DANGER)),
-        );
-
-        // Recovery hint
-        content = content.push(
-            row![
-                text(format!("💡 {}", recovery_hint))
-                    .size(11)
-                    .shaping(theme::SHAPING_CONTENT)
-                    .style(iced::theme::Text::Color(theme::TEXT_SECONDARY)),
-                Space::with_width(Length::Fill),
-                button(text("Dismiss").size(10))
-                    .on_press(Message::DismissError(task.id.clone()))
-                    .padding([4, 8])
-                    .style(iced::theme::Button::Custom(Box::new(theme::IconButton))),
-            ]
-            .spacing(8)
-            .align_items(Alignment::Center),
-        );
-    }
-
-    let is_active = task.status == "Downloading" && !is_stalled;
-
-    content = content
-        .push(progress_bar(
+        body = body.push(progress_bar(
             task.progress,
             task.eta_seconds,
             is_active,
             is_stalled,
-        ))
-        .push(
-            row![
-                // Live data renders in Geist Mono, speeds in the amber
-                // "data-hot" tone the design system reserves for them.
-                text(speed_text)
-                    .size(12)
-                    .font(theme::FONT_MONO)
-                    .style(if is_active {
-                        theme::AMBER_400
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-                Space::with_width(Length::Fill),
-                text(size_text)
-                    .size(12)
-                    .font(theme::FONT_MONO)
-                    .style(theme::TEXT_SECONDARY),
-            ]
-            .spacing(10)
-            .align_items(Alignment::Center),
-        )
-        .push(row![
-            Space::with_width(Length::Fill),
-            control_buttons.spacing(8),
-        ])
-        .spacing(12)
-        .width(Length::Fill);
+            idle,
+            &speed,
+        ));
+    }
 
-    container(content)
-        .padding(16)
-        .width(Length::Fill)
-        .style(iced::theme::Container::Custom(Box::new(
-            theme::GlassContainer,
-        )))
-        .into()
+    if is_stalled {
+        body = body.push(
+            row![
+                icon(Icon::Warning, 13.0, theme::warning()),
+                text("No progress for a while. Restart it, or cancel it.")
+                    .size(12)
+                    .style(theme::warning()),
+            ]
+            .spacing(6)
+            .align_items(Alignment::Center),
+        );
+    }
+
+    // A short cause; the raw error only on request.
+    if task.status == "Failed" {
+        let raw = task.error_message.as_deref().unwrap_or("");
+        body = body.push(
+            row![
+                text(classify_error(raw).message())
+                    .size(12)
+                    .shaping(theme::SHAPING_CONTENT)
+                    .width(Length::Fill)
+                    .style(theme::danger_400()),
+                small_action(
+                    Icon::Info,
+                    if task.details_open {
+                        "Hide details"
+                    } else {
+                        "Details"
+                    },
+                    Kind::Ghost,
+                    Some(Message::ToggleTaskDetails(id())),
+                ),
+            ]
+            .spacing(8)
+            .align_items(Alignment::Center),
+        );
+        if task.details_open && !raw.is_empty() {
+            body = body.push(
+                text(breakable(&error_detail(raw)))
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .shaping(theme::SHAPING_CONTENT)
+                    .style(theme::fg_3()),
+            );
+        }
+    }
+
+    let picture = ui::media_frame(thumbnail, ui::kind_icon(&task.url), FRAME.0, FRAME.1);
+    container(
+        row![picture, body]
+            .spacing(14)
+            .align_items(Alignment::Start),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(iced::theme::Container::Custom(Box::new(
+        theme::GlassContainer,
+    )))
+    .into()
 }

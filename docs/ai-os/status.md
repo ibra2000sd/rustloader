@@ -3,15 +3,15 @@
 > Update at the end of any session that lands work. This file — not `ROADMAP.md`
 > or `README.md` — is the live source of truth for "where are we".
 
-**As of:** 2026-07-03
-**Released version:** v0.8.1 (first published release, 2026-06-29); **v0.9.0
-staged** — version bump + docs merged to main (#41), tag/release execution
-still pending (maintainer action)
-**main HEAD:** `6ba62e8` (the #48 merge, B-GUI-001 native-stub/`get_direct_url`
-fix; #47 extraction-failure logging and #46 wordmark/titlebar just before it)
-**CI on main:** green at `6ba62e8` (run 28663551210, 2026-07-03)
-**Open PRs:** #1 (draft, untouched), plus the F-GUI-002 design-system
-foundation PR this entry describes
+**As of:** 2026-12-03
+**Released version:** v0.11.1 (security release, published 2026-12-03 from
+`main` `d86a172`; advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and
+GHSA-q7xh-gc3c-6v45). **v0.12.0** (the redesigned app from
+`dev/next-generation`) is the release candidate proposed to `main`; see
+`CHANGELOG.md`.
+**Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
+
+The sections below are the 2026-07-03 status, kept as history.
 
 ## Where the project is
 
@@ -36,6 +36,10 @@ closed:
 `F-DL-001` (Shape A: opt-in aria2c for the yt-dlp download path) also landed,
 shipped default-off after live-testing found a real progress-contract
 regression for the one case it would have changed anything (see "Done" below).
+Since AUD-10 (2026-11-30) `--experimental-aria2c` is accepted but ignored with a
+warning: every released aria2c (1.37.0 and earlier) accepts TLS certificates
+with the wrong Extended Key Usage (CVE-2026-8367). The `use_aria2c` plumbing is
+kept for when a fixed aria2 release exists.
 
 ## Done (recent)
 

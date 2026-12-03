@@ -12,6 +12,8 @@ use anyhow::Result;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -26,14 +28,127 @@ use tracing::{debug, error, info, warn};
 /// progress-resets-the-budget retry loop run indefinitely. This bounds it.
 const MAX_SEGMENT_RETRY_WALL_CLOCK: Duration = Duration::from_secs(300);
 
-/// Bytes already written to a segment's part file, or 0 if the file doesn't
-/// exist yet. Used to resume a retry from where the previous attempt left
-/// off instead of re-downloading the segment from `start`.
-async fn part_file_len(path: &Path) -> u64 {
-    tokio::fs::metadata(path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0)
+/// The longest server-requested wait honoured before a retry (AUD-03). A
+/// longer `Retry-After` fails the segment instead of retrying early.
+pub(crate) const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(60);
+
+/// The server is limiting requests (`429 Too Many Requests` or `503 Service
+/// Unavailable`), perhaps saying when to come back. The bytes already written
+/// are fine, so the part file is kept.
+#[derive(Debug)]
+pub struct Throttled {
+    status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: the server is limiting requests", self.status)
+    }
+}
+
+impl std::error::Error for Throttled {}
+
+impl Throttled {
+    /// How long to wait before retry number `attempt`: what the server asked,
+    /// but at least `base`; when it didn't say, `base` doubled per attempt.
+    /// Never more than `cap`; `None` when the server asks for longer.
+    pub(crate) fn wait(&self, attempt: usize, base: Duration, cap: Duration) -> Option<Duration> {
+        match self.retry_after {
+            Some(wait) if wait > cap => None,
+            Some(wait) => Some(wait.max(base)),
+            None => Some(base.saturating_mul(1u32 << attempt.min(5)).min(cap)),
+        }
+    }
+}
+
+/// `Throttled` for a `429 Too Many Requests` or `503 Service Unavailable`.
+pub(crate) fn throttled(response: &reqwest::Response) -> Option<Throttled> {
+    let status = response.status();
+    (status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        .then(|| Throttled {
+            status,
+            retry_after: retry_after(response.headers()),
+        })
+}
+
+/// `delay` plus up to a quarter more, so connections that failed together
+/// don't all retry at the same instant.
+pub(crate) fn jittered(delay: Duration) -> Duration {
+    use std::hash::BuildHasher;
+    // shortcut: RandomState is a keyed hasher, not an RNG; it is random
+    // enough to spread retries. Use a real RNG if anything needs more.
+    let random = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    delay + (delay / 4).mul_f64((random % 1024) as f64 / 1024.0)
+}
+
+/// `Retry-After` as a wait (RFC 9110 section 10.2.3): delay-seconds or an
+/// HTTP-date, which chrono's RFC 2822 parser reads ("GMT" is +0000).
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO),
+    )
+}
+
+/// Where a segment's bytes go (PERF-2): its own range of one download file,
+/// which is already as long as the whole download, starting at the
+/// segment's `start`.
+#[derive(Debug, Clone)]
+pub struct SegmentTarget {
+    pub file: PathBuf,
+    /// Bytes of this segment already in `file`. Raised only after they are
+    /// written, so a resume never trusts bytes that never arrived.
+    pub written: Arc<AtomicU64>,
+}
+
+impl SegmentTarget {
+    fn written(&self) -> u64 {
+        self.written.load(Ordering::SeqCst)
+    }
+}
+
+/// Bytes gathered before one write to the download file: few system calls,
+/// and at most this much per segment in memory.
+const WRITE_BATCH: usize = 256 * 1024;
+
+/// Write all of `buf` at `offset` of `file`, off the async threads, and hand
+/// the buffer back for reuse.
+async fn write_at(file: &Arc<std::fs::File>, buf: Vec<u8>, offset: u64) -> Result<Vec<u8>> {
+    let file = Arc::clone(file);
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::write_all_at(&*file, &buf, offset)?;
+        #[cfg(windows)]
+        {
+            let mut done = 0;
+            while done < buf.len() {
+                let n = std::os::windows::fs::FileExt::seek_write(
+                    &*file,
+                    &buf[done..],
+                    offset + done as u64,
+                )?;
+                if n == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                }
+                done += n;
+            }
+        }
+        Ok::<_, std::io::Error>(buf)
+    })
+    .await?
+    .map_err(Into::into)
 }
 
 /// If a `206` response carries a `Content-Range` header, confirm its start
@@ -73,10 +188,12 @@ pub struct Segment {
 /// `Last-Modified` date). It is sent as `If-Range`, so a file replaced on the
 /// server mid-download answers `200` instead of a range of the new bytes, and
 /// the segment stops with [`RemoteChanged`] instead of splicing two versions.
+#[allow(clippy::too_many_arguments)] // one per-segment setting each, all from the engine
 pub async fn download_segment(
     client: &Client,
     url: &str,
     segment: &Segment,
+    target: &SegmentTarget,
     progress_tx: mpsc::Sender<SegmentProgress>,
     retry_attempts: usize,
     retry_delay: Duration,
@@ -84,15 +201,15 @@ pub async fn download_segment(
 ) -> Result<()> {
     let mut attempts = 0usize;
     let overall_start = Instant::now();
-    let mut last_bytes = part_file_len(&segment.path).await;
+    let mut last_bytes = target.written();
 
     loop {
-        match download_segment_attempt(client, url, segment, &progress_tx, if_range).await {
+        match download_segment_attempt(client, url, segment, target, &progress_tx, if_range).await {
             Ok(()) => return Ok(()),
             // Retrying fetches the same new version again.
             Err(e) if e.is::<RemoteChanged>() => return Err(e),
             Err(e) => {
-                let bytes_now = part_file_len(&segment.path).await;
+                let bytes_now = target.written();
                 let made_progress = bytes_now > last_bytes;
                 last_bytes = bytes_now;
 
@@ -127,15 +244,38 @@ pub async fn download_segment(
                     attempts += 1;
                 }
 
+                // Throttling waits as long as the server asks, or backs off
+                // exponentially when it doesn't say.
+                let delay = match e.downcast_ref::<Throttled>() {
+                    Some(throttled) => {
+                        match throttled.wait(attempts, retry_delay, MAX_THROTTLE_WAIT) {
+                            Some(wait) => wait,
+                            None => {
+                                let context = format!(
+                                    "HTTP {}: the server asked to wait {} s before retrying",
+                                    throttled.status,
+                                    throttled.retry_after.unwrap_or_default().as_secs()
+                                );
+                                return Err(e.context(context));
+                            }
+                        }
+                    }
+                    None => retry_delay,
+                };
+                // Never sleep past the segment's overall ceiling.
+                let delay = jittered(delay)
+                    .min(MAX_SEGMENT_RETRY_WALL_CLOCK.saturating_sub(overall_start.elapsed()));
+
                 warn!(
-                    "Segment {} download failed (attempt {}, {} bytes written so far, progress={}): {}",
+                    "Segment {} download failed (attempt {}, {} bytes written so far, progress={}), retrying in {:?}: {}",
                     segment.id,
                     attempts,
                     bytes_now,
                     made_progress,
+                    delay,
                     e
                 );
-                sleep(retry_delay).await;
+                sleep(delay).await;
             }
         }
     }
@@ -175,20 +315,20 @@ async fn download_segment_attempt(
     client: &Client,
     url: &str,
     segment: &Segment,
+    target: &SegmentTarget,
     progress_tx: &mpsc::Sender<SegmentProgress>,
     if_range: Option<&str>,
 ) -> Result<()> {
     let total_size = segment.end - segment.start + 1;
 
-    // Resume from bytes a previous attempt (this run) already wrote to the
-    // part file, instead of truncating and re-downloading from `start`. If
-    // the existing file is larger than the segment span it can't be a valid
-    // partial write for this segment (corruption) — treat it as invalid and
-    // restart the segment from scratch rather than producing a bad file.
-    let existing_bytes = match tokio::fs::metadata(&segment.path).await {
-        Ok(meta) if meta.len() <= total_size => meta.len(),
-        _ => 0,
-    };
+    // Resume from bytes a previous attempt (this run or a saved one) already
+    // wrote, instead of re-downloading from `start`. A count larger than the
+    // segment can't be real (the sidecar is untrusted), so start over.
+    let mut existing_bytes = target.written();
+    if existing_bytes > total_size {
+        target.written.store(0, Ordering::SeqCst);
+        existing_bytes = 0;
+    }
 
     if existing_bytes == total_size {
         // A prior attempt already wrote the full segment before failing
@@ -241,10 +381,16 @@ async fn download_segment_attempt(
             )
         })??;
 
+    // Checked before the resume checks below, which would discard the bytes
+    // already written for a non-206 answer.
+    if let Some(throttled) = throttled(&response) {
+        return Err(throttled.into());
+    }
+
     if let Some(validator) = if_range {
         if response.status() == reqwest::StatusCode::OK && !same_version(&response, validator) {
             // Nothing of the old version may be completed with the new one.
-            File::create(&segment.path).await?;
+            target.written.store(0, Ordering::SeqCst);
             return Err(RemoteChanged.into());
         }
     }
@@ -262,7 +408,7 @@ async fn download_segment_attempt(
             && content_range_start_ok(&response, range_start);
         if !honored {
             let status = response.status();
-            File::create(&segment.path).await?;
+            target.written.store(0, Ordering::SeqCst);
             return Err(anyhow::anyhow!(
                 "Range not honored on resume (status {}, expected 206 Partial Content at byte {}); segment restarted",
                 status,
@@ -273,16 +419,18 @@ async fn download_segment_attempt(
         return Err(anyhow::anyhow!("HTTP error: {}", response.status()));
     }
 
-    // Resume by appending to the existing part file; only create/truncate
-    // fresh when there's nothing valid to resume from (first attempt, or a
-    // corrupt/oversized leftover file that was reset above, or a resume
-    // response whose Range wasn't honored, handled above).
-    let mut file = if existing_bytes > 0 {
-        OpenOptions::new().append(true).open(&segment.path).await?
-    } else {
-        File::create(&segment.path).await?
-    };
+    // Continue right after the bytes already written; anything past them in
+    // this segment's range is overwritten.
+    let file = Arc::new(
+        OpenOptions::new()
+            .write(true)
+            .open(&target.file)
+            .await?
+            .into_std()
+            .await,
+    );
     let mut downloaded = existing_bytes;
+    let mut pending: Vec<u8> = Vec::with_capacity(WRITE_BATCH);
 
     // Track download speed
     let start_time = Instant::now();
@@ -292,28 +440,45 @@ async fn download_segment_attempt(
     // Stream response to file
     let mut stream = response.bytes_stream();
 
-    loop {
+    // Ends with the stream; an error that breaks it off is returned only
+    // after the bytes already received are written, so a retry resumes
+    // after them instead of fetching them again (#28/#29).
+    let streamed: Result<()> = loop {
         // Bound each wait for the next body chunk: a transfer that keeps
         // delivering bytes (however slowly) never trips this, while a
-        // dead/idle connection aborts this attempt within the window. The
-        // bytes written so far stay in the part file, so the retry loop's
-        // resume-append (#28/#29) picks up from them instead of re-fetching.
-        let next_chunk = tokio::time::timeout(STALL_ABORT_TIMEOUT, stream.next())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
+        // dead/idle connection aborts this attempt within the window.
+        let next_chunk = match tokio::time::timeout(STALL_ABORT_TIMEOUT, stream.next()).await {
+            Ok(next) => next,
+            Err(_) => {
+                break Err(anyhow::anyhow!(
                     "segment {} stalled: no bytes received for {}s; aborting attempt",
                     segment.id,
                     STALL_ABORT_TIMEOUT.as_secs()
-                )
-            })?;
-        let Some(chunk_result) = next_chunk else {
-            break;
+                ))
+            }
         };
-        let chunk = chunk_result?;
-        file.write_all(&chunk).await?;
-
+        let chunk = match next_chunk {
+            None => break Ok(()),
+            Some(Err(e)) => break Err(e.into()),
+            Some(Ok(chunk)) => chunk,
+        };
+        // The file is shared: bytes past this segment would overwrite the next.
+        if downloaded + chunk.len() as u64 > total_size {
+            break Err(anyhow::anyhow!(
+                "segment {}: the server sent more than the {} bytes asked for; aborting attempt",
+                segment.id,
+                total_size
+            ));
+        }
+        pending.extend_from_slice(&chunk);
         downloaded += chunk.len() as u64;
+        if pending.len() >= WRITE_BATCH {
+            let offset = segment.start + target.written();
+            let len = pending.len() as u64;
+            pending = write_at(&file, pending, offset).await?;
+            pending.clear();
+            target.written.fetch_add(len, Ordering::SeqCst);
+        }
 
         // Update progress every second
         let now = Instant::now();
@@ -344,10 +509,15 @@ async fn download_segment_attempt(
             last_update_time = now;
             last_downloaded = downloaded;
         }
-    }
+    };
 
-    // Ensure file is flushed
-    file.flush().await?;
+    if !pending.is_empty() {
+        let offset = segment.start + target.written();
+        let len = pending.len() as u64;
+        write_at(&file, pending, offset).await?;
+        target.written.fetch_add(len, Ordering::SeqCst);
+    }
+    streamed?;
 
     // A clean stream EOF is not proof the segment is whole: a server that
     // honors the range start but caps its length (206 with a shorter
@@ -461,6 +631,22 @@ pub fn calculate_segments(file_size: u64, max_segments: usize, output_path: &Pat
     }
 
     segments
+}
+
+/// The download file for a test segment. These segments all start at 0, so
+/// the part file the test prepared doubles as the download file, and its
+/// length is what is already written.
+#[cfg(test)]
+fn target_of(segment: &Segment) -> SegmentTarget {
+    assert_eq!(segment.start, 0, "test segments start at the file's start");
+    let have = std::fs::metadata(&segment.path).map_or(0, |m| m.len());
+    if have == 0 {
+        std::fs::File::create(&segment.path).expect("create the download file");
+    }
+    SegmentTarget {
+        file: segment.path.clone(),
+        written: Arc::new(AtomicU64::new(have)),
+    }
 }
 
 #[cfg(test)]
@@ -712,6 +898,7 @@ mod resume_tests {
             &client,
             &base_url,
             &segment,
+            &target_of(&segment),
             tx,
             3,
             Duration::from_millis(10),
@@ -773,6 +960,7 @@ mod resume_tests {
             &client,
             &base_url,
             &segment,
+            &target_of(&segment),
             tx,
             3,
             Duration::from_millis(10),
@@ -821,6 +1009,7 @@ mod resume_tests {
             &client,
             &format!("http://{}", addr),
             &segment,
+            &target_of(&segment),
             tx,
             2,
             Duration::from_millis(5),
@@ -866,6 +1055,7 @@ mod resume_tests {
             &client,
             &base_url,
             &segment,
+            &target_of(&segment),
             tx,
             3,
             Duration::from_millis(10),
@@ -966,6 +1156,7 @@ mod resume_tests {
             &client,
             &base_url,
             &segment,
+            &target_of(&segment),
             tx,
             0,
             Duration::from_millis(5),
@@ -1145,6 +1336,7 @@ mod resume_tests {
             &client,
             &base_url,
             &segment,
+            &target_of(&segment),
             tx,
             2,
             Duration::from_millis(10),
@@ -1196,9 +1388,16 @@ mod resume_tests {
         let (tx, mut rx) = mpsc::channel(100);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
-        download_segment_attempt(&client, &base_url, &segment, &tx, None)
-            .await
-            .expect("the last byte must be fetchable");
+        download_segment_attempt(
+            &client,
+            &base_url,
+            &segment,
+            &target_of(&segment),
+            &tx,
+            None,
+        )
+        .await
+        .expect("the last byte must be fetchable");
 
         let last_byte = (body.len() - 1) as u64;
         let specs = seen.lock().expect("seen lock").clone();
@@ -1210,5 +1409,178 @@ mod resume_tests {
 
         let written = tokio::fs::read(&path).await.expect("read part file");
         assert_eq!(written, body, "part file must match the source exactly");
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// `None` serves the range in full; `Some((head, cut))` is described below.
+    type Reply = Option<(&'static str, Option<usize>)>;
+
+    /// Answers request N with `script(N)`: `None` serves the requested range
+    /// in full, `Some((head, cut))` sends `head` and then, if `cut` is set,
+    /// that many body bytes before dropping the connection. Records the start
+    /// of every requested range.
+    async fn spawn_scripted_server(
+        body: Vec<u8>,
+        script: fn(usize) -> Reply,
+    ) -> (String, Arc<Mutex<Vec<usize>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/f", listener.local_addr().expect("addr"));
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&starts);
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => req.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let start = String::from_utf8_lossy(&req)
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_owned)
+                    })
+                    .and_then(|r| r.split('-').next()?.parse::<usize>().ok())
+                    .unwrap_or(0);
+                seen.lock().unwrap().push(start);
+                let rest = &body[start..];
+                let ranged = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len() - 1,
+                    body.len(),
+                    rest.len()
+                );
+                match script(n) {
+                    None => {
+                        let _ = socket.write_all(ranged.as_bytes()).await;
+                        let _ = socket.write_all(rest).await;
+                    }
+                    Some(("", Some(cut))) => {
+                        let _ = socket.write_all(ranged.as_bytes()).await;
+                        let _ = socket.write_all(&rest[..cut]).await;
+                    }
+                    Some((head, _)) => {
+                        let _ = socket.write_all(head.as_bytes()).await;
+                    }
+                }
+                let _ = socket.flush().await;
+                n += 1;
+            }
+        });
+        (url, starts)
+    }
+
+    fn whole_file(path: PathBuf, len: usize) -> Segment {
+        Segment {
+            id: 0,
+            start: 0,
+            end: len as u64 - 1,
+            size: len as u64,
+            path,
+        }
+    }
+
+    async fn fetch(url: &str, segment: &Segment) -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        download_segment(
+            &Client::new(),
+            url,
+            segment,
+            &target_of(segment),
+            tx,
+            3,
+            Duration::from_millis(1),
+            None,
+        )
+        .await
+    }
+
+    /// AUD-03: a 429 while resuming used to take the "Range not honored"
+    /// branch and truncate the part; now the bytes are kept and the retry
+    /// waits for `Retry-After`.
+    #[tokio::test]
+    async fn a_throttled_resume_keeps_its_bytes_and_waits_as_asked() {
+        let body: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let (url, starts) = spawn_scripted_server(body.clone(), |n| match n {
+            0 => Some(("", Some(10_000))),
+            1 => Some((
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                None,
+            )),
+            _ => None,
+        })
+        .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let segment = whole_file(tmp.path().join("f.part0"), body.len());
+
+        let began = Instant::now();
+        fetch(&url, &segment).await.expect("download");
+
+        assert!(
+            began.elapsed() >= Duration::from_secs(1),
+            "Retry-After honoured"
+        );
+        assert_eq!(
+            *starts.lock().unwrap(),
+            vec![0, 10_000, 10_000],
+            "resumed, not restarted"
+        );
+        assert_eq!(std::fs::read(&segment.path).expect("part"), body);
+    }
+
+    #[tokio::test]
+    async fn a_wait_longer_than_the_cap_fails_instead_of_retrying_early() {
+        let body = vec![7u8; 4096];
+        let (url, starts) = spawn_scripted_server(body.clone(), |_| {
+            Some((
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                None,
+            ))
+        })
+        .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let segment = whole_file(tmp.path().join("f.part0"), body.len());
+
+        let err = fetch(&url, &segment).await.expect_err("too long a wait");
+
+        assert!(
+            format!("{err:#}").contains("asked to wait 3600 s"),
+            "{err:#}"
+        );
+        assert_eq!(starts.lock().unwrap().len(), 1, "no early retry");
+    }
+
+    #[test]
+    fn retry_after_reads_seconds_and_http_dates() {
+        let header = |v: &str| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(reqwest::header::RETRY_AFTER, v.parse().unwrap());
+            retry_after(&h)
+        };
+        assert_eq!(header("120"), Some(Duration::from_secs(120)));
+        let soon = (chrono::Utc::now() + chrono::Duration::seconds(30))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let wait = header(&soon).expect("HTTP-date");
+        assert!((25..=30).contains(&wait.as_secs()), "{wait:?} from {soon}");
+        assert_eq!(
+            header("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(header("soon"), None);
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
     }
 }

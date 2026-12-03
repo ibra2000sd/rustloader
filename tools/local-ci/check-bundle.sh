@@ -1,0 +1,70 @@
+#!/bin/bash
+# Check a built Rustloader.app the way a Mac runs it: the bundle's own
+# executable, Finder's minimal PATH, a fresh HOME. Installs and publishes
+# nothing. Only --youtube uses the network (one public 19-second video).
+#
+# usage: tools/local-ci/check-bundle.sh dist/Rustloader.app [--youtube]
+set -u
+APP=${1:?usage: check-bundle.sh path/to/Rustloader.app [--youtube]}
+APP=$(cd "$APP" && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+W=$(mktemp -d "${TMPDIR:-/tmp}/rl-bundle.XXXXXX")
+EXE="$APP/Contents/MacOS/Rustloader"; BIN="$APP/Contents/Resources/bin"
+FINDER_PATH=/usr/bin:/bin:/usr/sbin:/sbin
+fail=0
+step() { printf '%-40s %s\n' "$1" "$2"; case "$2" in PASS*) ;; *) fail=1 ;; esac; }
+fakehome() { local h=$W/$1; mkdir -p "$h/Library/Preferences" "$h/Downloads"; echo "$h"; }
+finder() { env -i PATH=$FINDER_PATH HOME="$1" "${@:2}"; }
+
+echo "Rustloader bundle check — $APP — work: $W"
+plist=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null)
+step "Info.plist version" "$([ -n "$plist" ] && echo "PASS ($plist)" || echo FAIL)"
+
+# Every Mach-O the app runs carries both architectures.
+for f in "$EXE" "$BIN/yt-dlp_dir/yt-dlp_macos" "$BIN/deno" "$BIN/ffmpeg" "$BIN/ffprobe"; do
+  info=$(lipo -info "$f" 2>&1)
+  step "universal: ${f#"$APP"/}" "$(echo "$info" | grep -q x86_64 && echo "$info" | grep -q arm64 && echo PASS || echo "FAIL ($info)")"
+done
+
+# The bundled tools answer under Finder's PATH.
+H=$(fakehome tools)
+v=$(finder "$H" "$BIN/yt-dlp" --version 2>/dev/null)
+step "bundled yt-dlp" "$([ "$v" = 2026.11.23 ] && echo "PASS ($v)" || echo "FAIL ($v)")"
+v=$(finder "$H" "$BIN/deno" --version 2>/dev/null | head -1)
+step "bundled deno" "$([ -n "$v" ] && echo "PASS ($v)" || echo FAIL)"
+v=$(finder "$H" "$BIN/ffmpeg" -version 2>/dev/null | head -1 | cut -d' ' -f1-3)
+step "bundled ffmpeg" "$([ -n "$v" ] && echo "PASS ($v)" || echo FAIL)"
+
+# A direct download through the bundle's own executable arrives intact.
+H=$(fakehome cli)
+head -c 4194304 /dev/urandom > "$W/payload.bin"; want=$(shasum -a 256 "$W/payload.bin" | cut -c1-64)
+python3 -I "$ROOT/tools/local-ci/http_fixture.py" "$W/payload.bin" 18301 --name bundle-check.bin > "$W/srv.log" 2>&1 & P=$!
+sleep 1
+finder "$H" perl -e 'alarm 150; exec @ARGV' "$EXE" "http://127.0.0.1:18301/dl" -o "$H/Downloads" > "$W/cli.log" 2>&1
+kill $P 2>/dev/null; wait $P 2>/dev/null
+got=$(find "$H/Downloads" -name 'bundle-check*' -type f -exec shasum -a 256 {} + | cut -c1-64 | head -1)
+step "CLI download, Finder PATH" "$([ "$got" = "$want" ] && echo PASS || echo "FAIL (see $W/cli.log)")"
+
+# The window starts, creates its data folder owner-only and stays up.
+H=$(fakehome gui); D="$H/Library/Application Support/Rustloader"
+# Not through finder(): $! of a backgrounded function is its subshell, so the
+# kill below would miss the app and leave it running.
+env -i PATH=$FINDER_PATH HOME="$H" "$EXE" > "$W/gui.log" 2>&1 & G=$!
+sleep 15; alive=$(ps -p $G >/dev/null && echo yes || echo no); kill $G 2>/dev/null; wait $G 2>/dev/null
+mode=$(stat -f '%Lp' "$D" 2>/dev/null)
+step "GUI start, Finder PATH" "$([ "$alive" = yes ] && [ -e "$D/rustloader.db" ] && [ "$mode" = 700 ] && echo "PASS (data folder $mode)" || echo "FAIL (alive=$alive mode=$mode; see $W/gui.log)")"
+
+if [ "${2:-}" = "--youtube" ]; then
+  # A real site, through the bundled yt-dlp, deno and ffmpeg.
+  H=$(fakehome youtube)
+  finder "$H" perl -e 'alarm 600; exec @ARGV' "$EXE" "https://www.youtube.com/watch?v=jNQXAC9IVRw" -q 480 -f mp4 -o "$H/Downloads" > "$W/yt.log" 2>&1
+  f=$(find "$H/Downloads" -type f \( -name '*.mp4' -o -name '*.webm' -o -name '*.mkv' \) | head -1)
+  dur=$([ -n "$f" ] && finder "$H" "$BIN/ffprobe" -v error -show_entries format=duration -of csv=p=0 "$f")
+  # An MP4 must play on any Mac: H.264 video, AAC audio.
+  codecs=$([ -n "$f" ] && finder "$H" "$BIN/ffprobe" -v error -show_entries stream=codec_name -of csv=p=0 "$f" | sort | tr '\n' ' ')
+  ok=$(awk -v d="${dur:-0}" 'BEGIN { exit !(d > 18 && d < 20) }' && [ "$codecs" = "aac h264 " ] && echo yes)
+  step "YouTube jNQXAC9IVRw MP4, Finder PATH" "$([ "$ok" = yes ] && echo "PASS (${codecs}${dur}s)" || echo "FAIL (${codecs:-no file}; see $W/yt.log)")"
+fi
+
+[ $fail = 0 ] && echo "RESULT PASS" || echo "RESULT FAIL"
+exit $fail

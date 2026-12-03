@@ -5,11 +5,16 @@ pub mod bundle_paths;
 pub mod config;
 pub mod cookies;
 pub mod depcheck;
+pub mod diagnostics;
+#[cfg(unix)]
+pub mod engine_update;
 pub mod error;
 pub mod metadata;
+pub mod openpgp;
 pub mod organizer;
 pub mod platform;
 pub mod update_check;
+pub mod version;
 
 // Re-export for convenience
 pub use bundle_paths::{
@@ -19,6 +24,9 @@ pub use bundle_paths::{
 };
 pub use config::{AppSettings, OutputFormat};
 pub use cookies::CookieConfig;
-pub use error::{make_error_user_friendly, RustloaderError};
+pub use error::{classify_error, make_error_user_friendly, ErrorKind, RustloaderError};
 pub use metadata::{MetadataManager, MetadataStats, VideoMetadata};
-pub use organizer::{ContentType, FileOrganizer, OrganizationSettings, OrganizeMode, QualityTier};
+pub use organizer::{
+    library_root, staged_library_root, staged_output_path, ContentType, FileOrganizer,
+    OrganizationSettings, OrganizeMode, QualityTier,
+};

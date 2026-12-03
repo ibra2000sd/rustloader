@@ -14,14 +14,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.12.0] - 2026-12-03
+
+A redesigned app with a safer, more reliable download engine. It includes
+every fix from 0.11.1.
+
+### ✨ New
+- **New Download checks a link first.** It shows the title, site, length,
+  channel and a thumbnail, then downloads when you press Download. Direct
+  file links get a file card and start without running yt-dlp.
+- **A redesigned interface** with Light and Dark themes (Settings ›
+  Appearance), icons, and Settings split into sections. Queue and History
+  rows explain why a download failed, with the details one click away.
+- **Update notice.** When a newer Rustloader is published, the app says so
+  and Download Update opens that release's file for your system in the
+  browser. Rustloader doesn't install updates by itself.
+- **Video engine updates (macOS app).** Settings › Updates can update the
+  bundled yt-dlp from its official release after checking the release's
+  signature and checksum.
+- Videos saved as MP4 prefer H.264 video and AAC audio when the site offers
+  them, so they play in QuickTime on every Mac.
+- The status line shows under every page; Enter starts a download; the
+  concurrency and connection sliders apply without a restart.
+
+### 🛡️ Reliability
+- A damaged database no longer crashes the app at launch: Rustloader
+  explains the problem and offers to move the file aside (kept, not
+  deleted) and start again.
+- Downloads are prepared in `Rustloader/Temp/<task>/` inside your download
+  folder and moved into place when finished, so two downloads with the same
+  name never share files, and cancelling never touches finished files.
+- Stopping, pausing or removing a download also stops the ffmpeg that
+  yt-dlp started (macOS and Linux).
+- Direct downloads write their segments straight into one file (no merge
+  step), save their progress safely, back off when a server answers 429 or
+  503 and honour Retry-After, and use at most 32 connections per server.
+- A download that can't fit on the disk fails before it starts (macOS and
+  Linux).
+- Downloads are organized inside the chosen download folder.
+- `--experimental-aria2c` is accepted but ignored (CVE-2026-8367).
+- Thumbnails are fetched only from public addresses or the link's own host,
+  and only JPEG, PNG, WebP and GIF pictures are decoded.
+- A download cancelled or paused at the moment it starts now stops, instead
+  of carrying on in the background.
+
+### 🔧 Changed
+- `sha2` 0.11.3 replaces the yanked 0.11.2.
+
+### ⚠️ Known limitations
+- The macOS app isn't signed or notarized; macOS asks before it first
+  opens.
+- Torrents and magnet links aren't supported. Rustloader recognises a
+  magnet link and says so; it doesn't download it.
+- On Windows, cancelling a video download may leave its ffmpeg running
+  until it finishes, and there is no free-space check before a download.
+- The Windows and Linux archives contain only Rustloader: install yt-dlp
+  (and ffmpeg for merging) yourself.
+- Video engine updates from Settings are available only in the macOS app.
+- While Rustloader checks a link, Pause, Cancel and Remove on other
+  downloads take effect only once the check finishes.
+- On Windows, a video titled with a reserved device name (such as `CON` or
+  `NUL`), or a very long path, may fail to download.
+
+---
+
 ## [0.11.1] - 2026-12-03
 
 A security and reliability update. Everyone should install it.
 
 ### 🔒 Security
-- Fixes three security vulnerabilities that were reported privately, two of
-  them rated high. Details will be published in security advisories once
-  this release is available.
+- Fixes three security vulnerabilities that were reported privately:
+  GHSA-4x48-xr88-527c (high), GHSA-rqf5-5w4q-rwp5 (high) and
+  GHSA-q7xh-gc3c-6v45 (moderate).
 - The browser bridge no longer leaves cookies readable by other users for a
   moment, and limits its connections (#95). The extension no longer sends its
   pairing token to unidentified listeners (#86), and web pages can no longer

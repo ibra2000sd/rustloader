@@ -129,9 +129,25 @@ manager, bridge), to `utils::bundle_paths` (data-directory resolution), or to
 how the GUI accepts a download folder.
 **Check:** confirm every new writer of downloaded content runs after
 `ensure_output_dir` in `downloader/engine.rs` (or writes only under fixed
-folders outside the data directory); `grep -n "fn try_app_support_dir" -A30
+folders outside the data directory). The one exception is
+`components/yt-dlp/` (`utils::engine_update`): confirm it still writes only
+fixed or validated-version names, only after the SHA-256 matches, through a
+checked staging folder. `grep -n "fn try_app_support_dir" -A30
 src/utils/bundle_paths.rs` shows no fallback location; run `cargo test
-a_server_named_wal_file` and the `utils::bundle_paths` tests.
+a_server_named_wal_file`, the `utils::bundle_paths` tests and the
+`utils::engine_update` tests.
+
+### I-13 — Nothing unfinished lands in the user's download folder
+**Touches:** where a task's output path is built (`handle_start_download`,
+the staging functions in `utils/organizer.rs`), the yt-dlp `-o`/`--paths`
+arguments, the native engine's in-flight file names, and cleanup on
+completion, cancel or remove.
+**Check:** run `cargo test staging_tests` and `cargo test staged_`. With the
+bundle's tools, run `RUSTLOADER_REAL_TOOLS=<app>/Contents/Resources/bin cargo
+test --lib staging_tests::real_tools -- --ignored`. A new in-flight file name
+must be added to `is_in_flight_file` (and its test table), or the cleanup
+leaves it, and its folder, in `Temp`; the finished output `<stem>.<ext>`
+must never match.
 
 ## Notes on scope
 
