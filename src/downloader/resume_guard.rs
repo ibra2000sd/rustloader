@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 /// Bumped whenever the sidecar format changes; a version mismatch compares
 /// unequal like any other field mismatch, so it's handled by the same
 /// safe-restart path as every other kind of mismatch, never as a parse error.
-const SCHEMA_VERSION: u32 = 2;
+/// 3: segments write into one download file and their progress is recorded
+/// here (PERF-2), instead of one `.partN` file per segment.
+const SCHEMA_VERSION: u32 = 3;
 
 /// Identity of the download a set of `.partN` files were written for.
 /// Compared against the sidecar on disk before any cross-session resume is
@@ -34,9 +36,27 @@ pub struct ResumeIdentity {
     /// length would otherwise resume onto the old parts.
     etag: Option<String>,
     last_modified: Option<String>,
+    /// Bytes of each segment already in the download file, counted from the
+    /// segment's start. Progress, not identity: [`ResumeIdentity::same_download`]
+    /// ignores it.
+    #[serde(default)]
+    written: Vec<u64>,
 }
 
 impl ResumeIdentity {
+    /// How many segments the parts on disk were planned with. The sidecar is a
+    /// file beside the download, so treat this as untrusted: check
+    /// [`ResumeIdentity::is_for`] and clamp it before using it.
+    pub fn segment_count(&self) -> usize {
+        self.segment_count
+    }
+
+    /// Whether this identity was written for `url` (the check the engine's
+    /// resume guard makes, by the same hash).
+    pub fn is_for(&self, url: &str) -> bool {
+        self.url_hash == hash_url(url)
+    }
+
     pub fn new(url: &str, file_size: u64, segment_count: usize) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -45,6 +65,7 @@ impl ResumeIdentity {
             segment_count,
             etag: None,
             last_modified: None,
+            written: Vec::new(),
         }
     }
 
@@ -53,6 +74,28 @@ impl ResumeIdentity {
         self.etag = etag;
         self.last_modified = last_modified;
         self
+    }
+
+    /// Record how much of each segment is in the download file.
+    pub fn with_written(mut self, written: Vec<u64>) -> Self {
+        self.written = written;
+        self
+    }
+
+    /// Bytes of each segment already written. Untrusted, like the rest of the
+    /// sidecar: clamp each to its segment's size.
+    pub fn written(&self) -> &[u64] {
+        &self.written
+    }
+
+    /// Whether `other` describes the same download, whatever its progress.
+    pub fn same_download(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.url_hash == other.url_hash
+            && self.file_size == other.file_size
+            && self.segment_count == other.segment_count
+            && self.etag == other.etag
+            && self.last_modified == other.last_modified
     }
 }
 
@@ -116,6 +159,27 @@ mod tests {
             path.file_name().unwrap(),
             std::ffi::OsStr::new("movie.mp4.rustloader-resume")
         );
+    }
+
+    #[test]
+    fn progress_is_not_identity() {
+        let a = ResumeIdentity::new("https://example.com/a.mp4", 1000, 4);
+        assert!(a.same_download(&a.clone().with_written(vec![1, 2, 3, 4])));
+        assert!(!a.same_download(&ResumeIdentity::new("https://example.com/a.mp4", 1000, 8)));
+    }
+
+    #[test]
+    fn a_part_file_sidecar_is_another_download() {
+        // Schema 2 kept one `.partN` file per segment; none of it is in the
+        // download file, so it must restart rather than resume.
+        let mut now = ResumeIdentity::new("https://example.com/a.mp4", 1000, 4);
+        now.url_hash = 7;
+        let old: ResumeIdentity = serde_json::from_str(
+            r#"{"schema_version":2,"url_hash":7,"file_size":1000,"segment_count":4,"etag":null,"last_modified":null}"#,
+        )
+        .expect("a schema 2 sidecar still parses");
+        assert!(!old.same_download(&now));
+        assert!(old.written().is_empty());
     }
 
     #[test]

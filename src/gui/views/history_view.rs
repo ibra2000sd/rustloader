@@ -8,7 +8,9 @@
 use crate::database::DownloadRecord;
 use crate::gui::app::Message;
 use crate::gui::components::history_item;
-use iced::widget::{button, column, container, row, scrollable, text, Space};
+use crate::gui::components::ui::{self, action, Kind};
+use crate::gui::icons::Icon;
+use iced::widget::{column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 
 /// Create the download-history view.
@@ -20,86 +22,81 @@ pub fn history_view(
     use crate::gui::theme;
 
     let header = row![
-        button(text("← Back").size(16))
-            .on_press(Message::SwitchToMain)
-            .padding([8, 16])
-            .style(iced::theme::Button::Custom(Box::new(
-                theme::SecondaryButton
-            ))),
-        Space::with_width(Length::Fill),
-        text("History")
-            .size(24)
-            .style(iced::theme::Text::Color(theme::TEXT_PRIMARY)),
-        Space::with_width(Length::Fill),
-        button(
-            text(if is_loading {
-                "Refreshing..."
+        column![
+            text("History")
+                .size(24)
+                .font(theme::FONT_UI_SEMIBOLD)
+                .style(theme::fg_1()),
+            text("Everything Rustloader has downloaded, newest first.")
+                .size(13)
+                .style(theme::fg_3()),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+        action(
+            Icon::Updates,
+            if is_loading {
+                "Refreshing…"
             } else {
                 "Refresh"
-            })
-            .size(14)
-        )
-        .on_press_maybe(if is_loading {
-            None
-        } else {
-            Some(Message::RefreshHistory)
-        })
-        .padding([8, 16])
-        .style(iced::theme::Button::Custom(Box::new(
-            theme::SecondaryButton
-        ))),
+            },
+            Kind::Secondary,
+            (!is_loading).then_some(Message::RefreshHistory),
+        ),
     ]
     .spacing(10)
     .align_items(Alignment::Center);
 
-    let body: Element<'static, Message> = if let Some(error) = load_error {
+    let notice = |glyph: Icon, tone, title: &str, detail: String| -> Element<'static, Message> {
         container(
             column![
-                text("Couldn't load download history")
+                ui::tile(glyph, 56.0, tone),
+                text(title.to_string())
                     .size(16)
-                    .style(iced::theme::Text::Color(theme::DANGER)),
-                text(error.to_string())
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .style(theme::fg_1()),
+                text(detail)
                     .size(13)
                     .shaping(theme::SHAPING_CONTENT)
-                    .style(iced::theme::Text::Color(theme::TEXT_SECONDARY)),
+                    .horizontal_alignment(iced::alignment::Horizontal::Center)
+                    .style(theme::fg_3()),
             ]
             .spacing(10)
             .align_items(Alignment::Center),
         )
         .width(Length::Fill)
-        .height(Length::Fill)
+        .padding([40, 24])
         .center_x()
-        .center_y()
+        .style(iced::theme::Container::Custom(Box::new(theme::QuietCard)))
         .into()
+    };
+
+    let body: Element<'static, Message> = if let Some(error) = load_error {
+        notice(
+            Icon::Error,
+            theme::danger_400(),
+            "Couldn't load download history",
+            error.to_string(),
+        )
     } else if history.is_empty() {
-        container(
-            column![
-                text(if is_loading {
-                    "Loading history..."
-                } else {
-                    "No download history yet"
-                })
-                .size(16)
-                .style(iced::theme::Text::Color(theme::FG_2)),
-                text("Downloads you complete will show up here.")
-                    .size(14)
-                    .style(iced::theme::Text::Color(theme::FG_3)),
-            ]
-            .spacing(10)
-            .align_items(Alignment::Center),
+        notice(
+            Icon::History,
+            theme::accent(),
+            if is_loading {
+                "Loading history…"
+            } else {
+                "No download history yet"
+            },
+            "Downloads you complete will show up here.".to_string(),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x()
-        .center_y()
-        .into()
     } else {
-        let mut history_col = column![].spacing(16);
+        let mut history_col = column![].spacing(10);
         for record in history {
             history_col = history_col.push(history_item(record));
         }
 
-        scrollable(history_col)
+        // Room on the right for the scrollbar, clear of the cards.
+        scrollable(container(history_col).padding([0, 12, 0, 0]))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(iced::theme::Scrollable::Custom(Box::new(
@@ -109,8 +106,8 @@ pub fn history_view(
     };
 
     let content = column![header, body]
-        .spacing(24)
-        .padding(32)
+        .spacing(20)
+        .padding([12, 12])
         .width(Length::Fill)
         .height(Length::Fill);
 

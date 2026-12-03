@@ -2,7 +2,7 @@
 
 use crate::database::DownloadRecord;
 use crate::gui::app::Message;
-use iced::widget::{button, column, container, row, text, Space};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 /// Row title: the download's title, falling back to its URL when the title
@@ -26,103 +26,113 @@ pub fn history_row_size_text(file_size: Option<u64>) -> String {
 /// The timestamp shown on a row: prefer `completed_at` (when the download
 /// actually finished) over `created_at` (when it was queued) — that's the
 /// more useful date for a history list, and it's what most rows will have
-/// once they reach a terminal state.
-pub fn history_row_timestamp(record: &DownloadRecord) -> String {
+/// once they reach a terminal state. Shown in `tz`: the app passes the
+/// computer's own zone (`chrono::Local`); the database stores UTC.
+pub fn history_row_timestamp<Tz: chrono::TimeZone>(record: &DownloadRecord, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     record
         .completed_at
         .unwrap_or(record.created_at)
+        .with_timezone(tz)
         .format("%Y-%m-%d %H:%M")
         .to_string()
 }
 
 /// Create a single row for a persisted download-history record.
 pub fn history_item(record: &DownloadRecord) -> Element<'static, Message> {
+    use crate::gui::components::ui::{self, small_action, Kind};
+    use crate::gui::icons::Icon;
     use crate::gui::theme;
 
-    let status_color = match record.status.as_str() {
-        "Completed" => theme::SUCCESS,
-        "Failed" => theme::DANGER,
-        "Downloading" => theme::ACCENT,
-        "Paused" | "Queued" => theme::WARNING,
-        _ => theme::TEXT_SECONDARY,
+    let tone = match record.status.as_str() {
+        "Completed" => theme::success(),
+        "Failed" => theme::danger_400(),
+        "Downloading" => theme::accent(),
+        "Paused" | "Queued" => theme::warning(),
+        _ => theme::fg_2(),
     };
 
     let title = history_row_title(record);
-    let size_text = history_row_size_text(record.file_size);
-    let timestamp = history_row_timestamp(record);
-
-    let title_row = row![
-        text(title)
-            .size(16)
+    let mut body = column![row![
+        // The title falls back to the link, which may have no spaces.
+        text(crate::gui::app::breakable(&title))
+            .size(14)
+            .font(theme::FONT_UI_SEMIBOLD)
             .shaping(theme::SHAPING_CONTENT)
             .width(Length::Fill)
-            .style(theme::TEXT_PRIMARY),
-        text(&record.status).size(12).style(status_color),
+            .style(theme::fg_1()),
+        ui::pill(&record.status, tone),
     ]
     .spacing(10)
-    .align_items(Alignment::Center);
-
-    let mut content = column![title_row];
+    .align_items(Alignment::Center)]
+    .spacing(6)
+    .width(Length::Fill);
 
     if let Some(error) = &record.error_message {
-        content = content.push(
-            text(format!("✕ {error}"))
+        body = body.push(
+            text(crate::utils::classify_error(error).message())
                 .size(12)
                 .shaping(theme::SHAPING_CONTENT)
-                .style(iced::theme::Text::Color(theme::DANGER)),
+                .style(theme::danger_400()),
         );
     }
 
-    content = content
+    body = body
         .push(
-            // Paths, sizes, and timestamps are data — Geist Mono.
-            text(record.output_path.display().to_string())
-                .size(12)
-                .font(theme::FONT_MONO)
-                .shaping(theme::SHAPING_CONTENT) // filenames inherit the title's script
-                .style(iced::theme::Text::Color(theme::TEXT_SECONDARY)),
+            // Paths are data: Geist Mono; filenames keep the title's script.
+            text(crate::gui::app::breakable(
+                &record.output_path.display().to_string(),
+            ))
+            .size(11)
+            .font(theme::FONT_MONO)
+            .shaping(theme::SHAPING_CONTENT)
+            .style(theme::fg_3()),
         )
         .push(
             row![
-                text(size_text)
-                    .size(12)
-                    .font(theme::FONT_MONO)
-                    .style(theme::TEXT_SECONDARY),
-                Space::with_width(Length::Fill),
-                text(timestamp)
-                    .size(12)
-                    .font(theme::FONT_MONO)
-                    .style(theme::TEXT_SECONDARY),
+                row![
+                    ui::fact(Icon::Size, history_row_size_text(record.file_size)),
+                    ui::fact(Icon::Clock, history_row_timestamp(record, &chrono::Local)),
+                ]
+                .spacing(14)
+                .width(Length::Fill),
+                small_action(
+                    Icon::OpenFolder,
+                    "Show in Folder",
+                    Kind::Secondary,
+                    Some(Message::OpenHistoryFolder(record.id.clone())),
+                ),
+                small_action(
+                    Icon::Remove,
+                    "Remove",
+                    Kind::Ghost,
+                    Some(Message::RemoveFromHistory(record.id.clone())),
+                ),
             ]
-            .spacing(10)
+            .spacing(6)
             .align_items(Alignment::Center),
-        )
-        .push(
-            row![
-                Space::with_width(Length::Fill),
-                button(text("Show in Folder").size(12))
-                    .on_press(Message::OpenHistoryFolder(record.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(
-                        theme::SecondaryButton
-                    ))),
-                button(text("Remove").size(12))
-                    .on_press(Message::RemoveFromHistory(record.id.clone()))
-                    .padding([6, 12])
-                    .style(iced::theme::Button::Custom(Box::new(theme::IconButton)))
-            ]
-            .spacing(8),
-        )
-        .spacing(12)
-        .width(Length::Fill);
+        );
 
-    container(content)
-        .padding(16)
-        .width(Length::Fill)
-        .style(iced::theme::Container::Custom(Box::new(
-            theme::GlassContainer,
-        )))
-        .into()
+    container(
+        row![
+            ui::tile(
+                ui::kind_icon(&record.output_path.to_string_lossy()),
+                40.0,
+                tone
+            ),
+            body
+        ]
+        .spacing(14)
+        .align_items(Alignment::Start),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(iced::theme::Container::Custom(Box::new(
+        theme::GlassContainer,
+    )))
+    .into()
 }
 
 #[cfg(test)]
@@ -175,7 +185,15 @@ mod tests {
         let mut record = sample_record();
         record.created_at = "2026-01-01T00:00:00Z".parse().unwrap();
         record.completed_at = Some("2026-06-15T12:30:00Z".parse().unwrap());
-        assert_eq!(history_row_timestamp(&record), "2026-06-15 12:30");
+        assert_eq!(history_row_timestamp(&record, &Utc), "2026-06-15 12:30");
+    }
+
+    #[test]
+    fn timestamp_is_shown_in_the_given_zone() {
+        let mut record = sample_record();
+        record.completed_at = Some("2026-06-15T23:30:00Z".parse().unwrap());
+        let riyadh = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        assert_eq!(history_row_timestamp(&record, &riyadh), "2026-06-16 02:30");
     }
 
     #[test]
@@ -183,6 +201,6 @@ mod tests {
         let mut record = sample_record();
         record.created_at = "2026-01-01T09:15:00Z".parse().unwrap();
         record.completed_at = None;
-        assert_eq!(history_row_timestamp(&record), "2026-01-01 09:15");
+        assert_eq!(history_row_timestamp(&record, &Utc), "2026-01-01 09:15");
     }
 }

@@ -27,7 +27,8 @@
 #                   (evermeet.cx, used previously, publishes x86_64 only.)
 #   deno            official per-arch release zips, then `lipo -create`.
 #
-# Output: dist/Rustloader.app and dist/Rustloader-<version>.dmg
+# Output: dist/Rustloader.app and dist/Rustloader-<version>.dmg, or under
+# $DIST instead (DIST=dist/preview builds beside an existing app, untouched).
 # The .app is NOT signed or notarized — first launch needs right-click > Open
 # (or `xattr -dr com.apple.quarantine Rustloader.app`). For the signing +
 # notarization procedure (Developer ID required), see SIGNING.md.
@@ -59,8 +60,20 @@ APP_NAME="Rustloader"
 VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
 DEPS="${DEPS:-target/bundle-deps}"
 UNI="$DEPS/universal"
-APP="dist/$APP_NAME.app"
-DMG="dist/$APP_NAME-$VERSION.dmg"
+DIST="${DIST:-dist}"
+# Which source this is: a release is a build of its version's tag; anything
+# else is a development build, named by its commit (also in --version and
+# the app's About lines, through build.rs).
+COMMIT="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+if [ "$(git describe --tags --exact-match HEAD 2>/dev/null)" = "v$VERSION" ]; then
+    BUILD_NOTE=""
+else
+    BUILD_NOTE=" (development build ${COMMIT:0:7})"
+fi
+git diff --quiet HEAD 2>/dev/null \
+    || echo "WARNING: uncommitted changes; the build is labelled with $COMMIT but contains them"
+APP="$DIST/$APP_NAME.app"
+DMG="$DIST/$APP_NAME-$VERSION.dmg"
 
 # Every Mach-O placed in the bundle must carry both slices.
 assert_universal() {
@@ -68,7 +81,7 @@ assert_universal() {
         || { echo "ERROR: $1 is not universal: $(lipo -info "$1")"; exit 1; }
 }
 
-echo "Building $APP_NAME v$VERSION universal standalone app"
+echo "Building $APP_NAME v$VERSION$BUILD_NOTE universal standalone app"
 
 echo "[1/7] cargo build --release (x86_64 + aarch64) + lipo"
 rustup target list --installed | grep -q x86_64-apple-darwin \
@@ -180,6 +193,10 @@ cat > "$APP/Contents/Info.plist" << EOF
     <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
+    <key>CFBundleGetInfoString</key>
+    <string>Rustloader $VERSION$BUILD_NOTE</string>
+    <key>RustloaderSourceCommit</key>
+    <string>$COMMIT</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

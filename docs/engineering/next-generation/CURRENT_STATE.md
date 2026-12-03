@@ -1,14 +1,34 @@
-# Current state (verified 2026-11-28)
+# Current state (verified 2026-12-02)
 
-- **`main`:** `46228a2`, version 0.11.0, the latest release v0.11.0 (2026-07-06). CI at `46228a2` is green on ubuntu/macOS/Windows: tests, runtime smoke and Security Audit (TESTED, run on push).
-- **Stack:** Rust + Tokio; Iced 0.12 GUI; sqlx 0.9.1 with SQLite 3.54.1; native segmented HTTP engine (reqwest 0.12 with rustls); yt-dlp as an external process; Chrome MV3 extension plus a loopback bridge (DOCUMENTED, from `Cargo.toml` and the source).
-- **Tests:** 340 Rust tests on `main` (TESTED); integration tests in `tests/` (7 binaries).
-- **Audit:** the full product audit with issue register AUD-01…AUD-27 is in PR #102, `docs/audit/2026-11/`.
-- **Scorecard at audit time:** 2.4/5 overall, beta as a macOS media downloader and alpha as a general download manager (see #102).
-- **Not present (DOCUMENTED by grep, #102):**
-  - BitTorrent;
-  - a bandwidth limit, scheduler, proxy setting or checksum verification;
-  - a system tray;
-  - keyboard shortcuts;
-  - i18n/RTL;
-  - signed releases.
+- **2026-12-03, releases:** v0.11.1 was published from public `main` `d86a172`, with advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and GHSA-q7xh-gc3c-6v45 (patched in 0.11.1). This branch's tree, merged with that `main`, is the v0.12.0 release candidate proposed to `main`; it is described in `CHANGELOG.md`. The entries below predate it.
+- **Public `main`:** `77fd313`, version 0.11.0; the latest release is v0.11.0 (2026-07-06). It contains AUD-01 resume validators (#105), AUD-26 lockfile (#104), PERF-3 merge progress (#108), the SQLite 3.54.1 update (#103), the ETXTBSY test fix (#101) and these records (#106).
+- **Way of working (DEC-4):** local-first. Features are built on local branches, tested and reviewed, then merged into the local integration branch `dev/next-generation`. That branch also carries the pending security-release baseline, so it is not pushed until that release is disclosed. Local CI is `tools/local-ci/run.sh [--e2e]`.
+- **`dev/next-generation`:** full local CI with end-to-end checks passed on the tree of `ca53c10` (run at `eeb013f`, same tree) on macOS (2026-12-03): 465 tests, clippy, fmt, audit, and seven release-binary checks. Integrated since `main`:
+  - PERF-1 and the local CI tools;
+  - AUD-14, AUD-10, AUD-09 (with the stall-state refinement), AUD-07;
+  - AUD-02 (with its review fixes) and AUD-03 (with its review fixes);
+  - UI-01, UI-02, UI-03, UI-05 and UI-06, plus review fixes;
+  - PERF-1c;
+  - AUD-03b (per-host connection cap, `429` on the probe and the single-connection path, retry jitter);
+  - PERF-2: segments write into one download file, with no merge (ADR 0005), and the file is flushed before each progress save;
+  - the headless GUI check (`tests/gui_headless.rs`, DEC-8) and the three defects it found (UI-07, UI-08, UI-09);
+  - a resume-sidecar hardening, from an automated security review of an unreleased dev commit;
+  - UI-04 (the link stays until its download is queued) and the AUD-14 restart after moving an unreadable database aside;
+  - redesign mission M1: a pinned, SHA-256-checked yt-dlp 2026.11.23 in the app bundle, and sign-in requirements reported as such (`MEDIA_DOWNLOAD_COMPATIBILITY.md`);
+  - redesign mission M2/M3: the New Download screen (check, then download), contextual errors with Details, the Queue screen, and the UI-10/11/12 fixes (`UI_CONTROL_FUNCTIONAL_MATRIX.md`);
+  - redesign mission M6 with M4: Settings in sections, Simple and Advanced ("Show advanced options"), Queue and History rows that explain failures, and Appearance (Dark and Light palettes);
+  - redesign mission M5: Settings › Updates says what a check found (Check now, reasons for failure); Settings › Advanced › Diagnostics; on macOS, video-engine updates from the official yt-dlp release, checksum-verified, staged, with rollback (`UPDATE_FLOW.md`, DEC-15);
+  - redesign mission M7: the control matrix (51 controls; 31 driven headlessly) and UI-14 (Start Over) fixed;
+  - an MP4 plays on a Mac (H.264 + AAC preferred; AVFoundation refused the AV1 file);
+  - redesign mission M8: a local release candidate built from `971cfd3` and checked (`RELEASE_CANDIDATE.md`). It is not published or installed, and it predates the visual polish below;
+  - visual polish (2026-12-02, `9d00a7b`, with thumbnail-fetch hardening in `27c29ee` and `d429a87`): one icon set (Lucide, DEC-16); a thumbnail on New Download's video card (DEC-17); file, torrent (magnet only) and failure cards; redesigned Queue and History rows and Settings (`VISUAL_POLISH.md`).
+  - real-window fixes (2026-12-02, `0527fc3`): GPU-rendered window captures (`examples/window_shots.rs`) found a stale image draw in iced_wgpu (patched, DEC-18), spilling thumbnails (now cropped to 16:9), two layouts that broke at 800x500, and History times shown in UTC; all fixed (`VISUAL_POLISH.md`).
+  - update experience (2026-12-02, `bfb6e39`): plain update states (Up to date, Checking, Update available, Updating, Update complete, Unable to update) with the technical detail only in Diagnostics; engine updates trust yt-dlp's checksum list only after its OpenPGP signature verifies with the pinned key (DEC-19); the build records its source commit (`UPDATE_FLOW.md`).
+  - installed (2026-12-02): the `eeee8f7` build is `/Applications/Rustloader.app` on this Mac, with a backup and rollback; not published, not signed (`RELEASE_CANDIDATE.md`).
+  - download staging (2026-12-02, `458ae07`, `ffc64cb`): a new download is written in `<library>/Temp/<task id>/` and moved into the library's `Videos` when finished, so nothing unfinished lands in the chosen folder (yt-dlp's `.part`, `.ytdl` and fragments used to). Cancel and Remove clear only the task's own in-flight files, and two downloads never share or overwrite files (invariant I-13, DEC-20). Not in the installed app.
+  - update notification (2026-12-03, `ccbc9f5`, `eeb013f`): "Update available. A newer version of Rustloader is available." with Download Update (the browser downloads this platform's release file; only parsed `github.com/ibra2000sd/rustloader/releases/…` addresses open) and Later; Skip This Version is in Settings › Updates. Seen in the real window against mocked release metadata (`examples/update_shots.rs`). Not in the installed app.
+  - release preparation (2026-12-03): v0.11.1 (public `main` plus the private fixes, BLK-1, AUD-07, pinned and verified macOS tools, a draft-only release workflow) is ready on the local branch `release/v0.11.1` (`f0ccc87`), verified on macOS, with its DMG, notes and publication sequence in `dist/release-prep/v0.11.1/` on this Mac only (private, never committed). It waits for the owner's approval and GitHub actions; nothing was pushed or published.
+- **Platforms:** verified on macOS only. Linux and Windows are NOT VERIFIED for anything on the dev branch. Private CI is not enabled yet (BLK-4).
+- **Stack:** Rust + Tokio; Iced 0.12 GUI; sqlx 0.9.1 with SQLite 3.54.1; native segmented HTTP engine (reqwest 0.12 with rustls); yt-dlp as an external process; Chrome MV3 extension plus a loopback bridge.
+- **Audit:** issue register AUD-01…AUD-27 is in PR #102 (`docs/audit/2026-11/`). The GUI control inventory is in `UI_CONTROL_FUNCTIONAL_MATRIX.md` (UI-01…UI-06).
+- **Not present:** BitTorrent; a bandwidth limit, scheduler, proxy setting or checksum verification; a system tray; keyboard shortcuts; i18n/RTL; signed releases.

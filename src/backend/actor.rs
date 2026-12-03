@@ -29,6 +29,28 @@ fn task_status_db_fields(status: &TaskStatus) -> (String, Option<DateTime<Utc>>,
     }
 }
 
+/// The format id of a direct file's only format (PERF-1c): its `url` is the
+/// file itself, so there is nothing for yt-dlp to resolve.
+pub const DIRECT_FORMAT_ID: &str = "direct";
+
+/// What extraction would report for `url` when it is a direct file, from the
+/// engine's probe alone (PERF-1c). yt-dlp would only read the name from the
+/// URL, at the cost of two process starts (`extract_info`, then `get_direct_url`).
+async fn direct_file_info(engine: &DownloadEngine, url: &str) -> Option<VideoInfo> {
+    let title = engine.direct_download_title(url).await?;
+    Some(VideoInfo {
+        id: title.clone(),
+        title,
+        url: url.to_string(),
+        formats: vec![Format {
+            format_id: DIRECT_FORMAT_ID.to_string(),
+            url: url.to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
 /// The rows the Downloads view needs for tasks recovered from the event log:
 /// the ones the user can still act on. Terminal tasks are deliberately left
 /// out — those belong to the History view, not the live queue list.
@@ -253,6 +275,14 @@ impl BackendActor {
                 BackendCommand::ResumeAll => {
                     let _ = self.queue_manager.resume_all().await;
                 }
+                BackendCommand::UpdateLimits {
+                    max_concurrent,
+                    segments,
+                } => {
+                    self.queue_manager
+                        .set_limits(max_concurrent, segments)
+                        .await;
+                }
                 BackendCommand::Shutdown => {
                     info!("BackendActor shutting down");
                     break;
@@ -263,6 +293,15 @@ impl BackendActor {
 
     async fn handle_extract_info(&self, url: String, cookies_file: Option<PathBuf>) {
         let _ = self.sender.send(BackendEvent::ExtractionStarted).await;
+
+        if let Some(info) = direct_file_info(self.queue_manager.engine(), &url).await {
+            info!("Direct file, no yt-dlp extraction: {}", url);
+            let _ = self
+                .sender
+                .send(BackendEvent::ExtractionCompleted(Ok(info)))
+                .await;
+            return;
+        }
 
         // A per-request cookies file (browser-bridge, F-EXT-001) gets a
         // one-off extractor carrying exactly those cookies; everything else
@@ -317,7 +356,7 @@ impl BackendActor {
         // Validation and setup logic ported from BackendBridge
 
         // 1. Format Selection
-        let format = match Self::select_format(&video_info, format_id, &quality) {
+        let format = match Self::select_format(&video_info, format_id, &quality, &output_format) {
             Ok(f) => f,
             Err(e) => {
                 // Log it: the error otherwise only surfaces to the GUI status
@@ -345,6 +384,15 @@ impl BackendActor {
 
         // 3. Create Task
         let task_id = Uuid::new_v4().to_string();
+        // Downloaded in `<library>/Temp/<task id>/` and moved into the
+        // library when finished, so nothing unfinished lands in the chosen
+        // folder (see `staged_output_path`).
+        let Some(output_path) = crate::utils::staged_output_path(&output_path, &task_id) else {
+            let reason = format!("Cannot download to {}: no file name", output_path.display());
+            warn!("{reason}");
+            let _ = self.sender.send(BackendEvent::Error(reason)).await;
+            return;
+        };
         let mut updated_format = format.clone();
         updated_format.url = download_url;
 
@@ -433,6 +481,7 @@ impl BackendActor {
         video_info: &VideoInfo,
         format_id: Option<String>,
         quality: &VideoQuality,
+        output_format: &OutputFormat,
     ) -> Result<Format, String> {
         // Logic from BackendBridge::start_download
         if let Some(id) = format_id {
@@ -452,6 +501,12 @@ impl BackendActor {
         }
         fn area(f: &Format) -> u64 {
             f.width.unwrap_or(0) as u64 * f.height.unwrap_or(0) as u64
+        }
+
+        fn is_h264(f: &Format) -> bool {
+            f.vcodec
+                .as_deref()
+                .is_some_and(|v| v.starts_with("avc1") || v.starts_with("h264"))
         }
 
         // Storyboards are never downloadable content.
@@ -496,6 +551,26 @@ impl BackendActor {
                 .max_by_key(|f| (area(f), has_audio(f) && has_video(f))),
         };
 
+        // An MP4 is asked for to play anywhere: the best H.264 video within
+        // the quality wins over a sharper AV1 or VP9, which Apple's players
+        // reject on Macs without that decoder, unless it is under half the
+        // height of the best there is (a lone 360p beside a 4K ladder).
+        if *output_format == OutputFormat::Mp4 && !matches!(quality, VideoQuality::Worst) {
+            let cap = match quality {
+                VideoQuality::Specific(h) => h.parse::<u32>().ok(),
+                _ => None,
+            };
+            let h264 = pool
+                .iter()
+                .copied()
+                .filter(|f| is_h264(f) && cap.is_none_or(|c| f.height.unwrap_or(0) <= c))
+                .max_by_key(|f| (area(f), has_audio(f)));
+            let best_height = picked.and_then(|f| f.height).unwrap_or(0);
+            if let Some(f) = h264.filter(|f| f.height.unwrap_or(0) * 2 >= best_height) {
+                return Ok(f.clone());
+            }
+        }
+
         picked
             .or_else(|| video_info.formats.first())
             .cloned()
@@ -529,6 +604,10 @@ impl BackendActor {
         // the engine's probe sees HTML and routes to yt-dlp.
         if !output_format.is_best() && !video_info.url.is_empty() {
             return Ok(video_info.url.clone());
+        }
+
+        if format.format_id == DIRECT_FORMAT_ID {
+            return Ok(format.url.clone());
         }
 
         let direct_url = self
@@ -615,7 +694,16 @@ impl BackendActor {
                         url: task.video_info.url.clone(),
                         title: task.video_info.title.clone(),
                         output_path: task.output_path.clone(),
-                        file_size: task.format.filesize,
+                        // Extractors rarely know the size (direct files never
+                        // do); a finished file does.
+                        file_size: match task.status {
+                            TaskStatus::Completed => tokio::fs::metadata(&task.output_path)
+                                .await
+                                .ok()
+                                .map(|m| m.len())
+                                .or(task.format.filesize),
+                            _ => task.format.filesize,
+                        },
                         status: status_str,
                         created_at: task.added_at,
                         completed_at,
@@ -665,6 +753,213 @@ impl BackendActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PERF-1c: a direct file is described from the probe alone, and every
+    /// quality choice picks its one format.
+    #[tokio::test]
+    async fn a_direct_file_reaches_no_extractor_and_is_always_selectable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let path = String::from_utf8_lossy(&buf).to_string();
+                let reply = if path.starts_with("GET /clip.mp4") {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2048\r\n\
+                     Content-Length: 1\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\nx"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: text/html\r\n\
+                     Connection: close\r\n\r\n<html></html>"
+                };
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        // An extractor that counts calls: yt-dlp, if anything reached it.
+        struct Counting(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl Extractor for Counting {
+            fn id(&self) -> &'static str {
+                "counting"
+            }
+            fn supports(&self, _url: &str) -> bool {
+                true
+            }
+            async fn extract_info(&self, _url: &str) -> Result<VideoInfo> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("stub extractor")
+            }
+            async fn get_direct_url(&self, _url: &str, _format_id: &str) -> Result<String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("stub extractor")
+            }
+        }
+        let counting = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        let calls = || counting.0.load(std::sync::atomic::Ordering::SeqCst);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let event_log = Arc::new(EventLog::new(tmp.path()).await.expect("event log"));
+        let pool = crate::database::initialize_database(&format!(
+            "sqlite://{}?mode=rwc",
+            tmp.path().join("history.db").display()
+        ))
+        .await
+        .expect("db");
+        let (sender, mut events) = mpsc::channel(16);
+        let (_commands, receiver) = mpsc::channel(1);
+        let actor = BackendActor {
+            receiver,
+            sender,
+            extractor: Arc::new(HybridExtractor::new(Vec::new(), counting.clone())),
+            queue_manager: Arc::new(QueueManager::new(
+                1,
+                DownloadEngine::new(DownloadConfig::default()),
+                FileOrganizer {
+                    base_dir: tmp.path().join("organized"),
+                    settings: OrganizationSettings::default(),
+                },
+                MetadataManager::new(tmp.path()),
+                event_log,
+            )),
+            db_manager: Arc::new(DatabaseManager::new(pool)),
+        };
+
+        let url = format!("{base}/clip.mp4");
+        actor.handle_extract_info(url.clone(), None).await;
+        let info = loop {
+            if let BackendEvent::ExtractionCompleted(result) = events.recv().await.expect("event") {
+                break result.expect("a direct file is described");
+            }
+        };
+        assert_eq!(info.title, "clip");
+        let format =
+            BackendActor::select_format(&info, None, &VideoQuality::Best, &OutputFormat::Best)
+                .expect("format");
+        let resolved = actor
+            .get_download_url(&info, &format, &OutputFormat::Best)
+            .await
+            .expect("resolved");
+        assert_eq!(resolved, url);
+        assert_eq!(calls(), 0, "no extractor ran for a direct file");
+        for quality in [
+            VideoQuality::Worst,
+            VideoQuality::Specific("720".to_string()),
+        ] {
+            let picked = BackendActor::select_format(&info, None, &quality, &OutputFormat::Best)
+                .expect("picked");
+            assert_eq!(picked.format_id, DIRECT_FORMAT_ID, "{quality:?}");
+        }
+
+        actor
+            .handle_extract_info(format!("{base}/watch"), None)
+            .await;
+        assert_eq!(calls(), 1, "a page still goes to the extractor");
+    }
+
+    /// Requirement 1: every download the backend queues is staged in
+    /// `<library>/Temp/<task id>/` — in the queue, the event log a restart
+    /// rebuilds it from, and its history row — while the folder the user
+    /// chose is left alone until something is finished.
+    #[tokio::test]
+    async fn a_queued_download_is_staged_in_its_own_temp_folder() {
+        struct NoExtractor;
+        #[async_trait::async_trait]
+        impl Extractor for NoExtractor {
+            fn id(&self) -> &'static str {
+                "none"
+            }
+            fn supports(&self, _url: &str) -> bool {
+                true
+            }
+            async fn extract_info(&self, _url: &str) -> Result<VideoInfo> {
+                anyhow::bail!("not used")
+            }
+            async fn get_direct_url(&self, _url: &str, _format_id: &str) -> Result<String> {
+                anyhow::bail!("not used")
+            }
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let event_log = Arc::new(EventLog::new(tmp.path()).await.expect("event log"));
+        let pool = crate::database::initialize_database(&format!(
+            "sqlite://{}?mode=rwc",
+            tmp.path().join("history.db").display()
+        ))
+        .await
+        .expect("db");
+        let db_manager = Arc::new(DatabaseManager::new(pool));
+        let (sender, _events) = mpsc::channel(16);
+        let (_commands, receiver) = mpsc::channel(1);
+        let actor = BackendActor {
+            receiver,
+            sender,
+            extractor: Arc::new(HybridExtractor::new(Vec::new(), Arc::new(NoExtractor))),
+            queue_manager: Arc::new(QueueManager::new(
+                1,
+                DownloadEngine::new(DownloadConfig::default()),
+                FileOrganizer {
+                    base_dir: tmp.path().join("not-used"),
+                    settings: OrganizationSettings::default(),
+                },
+                MetadataManager::new(tmp.path()),
+                Arc::clone(&event_log),
+            )),
+            db_manager: Arc::clone(&db_manager),
+        };
+        let url = "http://127.0.0.1:1/clip.mp4".to_string();
+        let info = VideoInfo {
+            id: "clip".to_string(),
+            title: "clip".to_string(),
+            url: url.clone(),
+            formats: vec![Format {
+                format_id: DIRECT_FORMAT_ID.to_string(),
+                url,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        actor
+            .handle_start_download(
+                info,
+                chosen.join("clip.mp4"),
+                None,
+                VideoQuality::Best,
+                OutputFormat::Best,
+                false,
+            )
+            .await;
+
+        let tasks = actor.queue_manager.get_all_tasks().await;
+        let [task] = tasks.as_slice() else {
+            panic!("expected one queued task, got {}", tasks.len());
+        };
+        let staged = chosen
+            .join("Rustloader")
+            .join("Temp")
+            .join(&task.id)
+            .join("clip.mp4");
+        assert_eq!(task.output_path, staged);
+        let logged = event_log.read_events().await.expect("events");
+        assert!(
+            logged.iter().any(|event| matches!(
+                event,
+                crate::queue::QueueEvent::TaskAdded { output_path, .. } if *output_path == staged
+            )),
+            "the event log must carry the staged path, or a restart loses it"
+        );
+        let rows = db_manager.get_all_downloads().await.expect("history");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].output_path, staged);
+        assert!(
+            std::fs::read_dir(&chosen).expect("chosen").next().is_none(),
+            "nothing is written before the download starts"
+        );
+    }
 
     #[test]
     fn task_status_db_fields_sets_completed_at_only_for_terminal_states() {
@@ -794,8 +1089,13 @@ mod tests {
     #[test]
     fn explicit_format_id_is_returned() {
         let vi = info(vec![fmt("18", Some("h264"), Some("aac"), 640, 360)]);
-        let f =
-            BackendActor::select_format(&vi, Some("18".to_string()), &VideoQuality::Best).unwrap();
+        let f = BackendActor::select_format(
+            &vi,
+            Some("18".to_string()),
+            &VideoQuality::Best,
+            &OutputFormat::Best,
+        )
+        .unwrap();
         assert_eq!(f.format_id, "18");
     }
 
@@ -811,7 +1111,8 @@ mod tests {
             fmt("high", Some("h264"), Some("aac"), 1920, 1080),
             fmt("videoonly", Some("vp9"), Some("none"), 3840, 2160),
         ]);
-        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best).unwrap();
+        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best, &OutputFormat::Best)
+            .unwrap();
         assert_eq!(f.format_id, "videoonly"); // the 4k, not the 1080p progressive
     }
 
@@ -819,7 +1120,13 @@ mod tests {
     fn best_on_youtube_shaped_ladder_picks_top_dash_rung() {
         // The B-GUI-00x regression itself: on a YouTube-shaped list Best used
         // to pick "18" (360p progressive); it must pick the 1080p DASH rung.
-        let f = BackendActor::select_format(&youtube_like(), None, &VideoQuality::Best).unwrap();
+        let f = BackendActor::select_format(
+            &youtube_like(),
+            None,
+            &VideoQuality::Best,
+            &OutputFormat::Best,
+        )
+        .unwrap();
         assert_eq!(f.format_id, "137");
     }
 
@@ -830,7 +1137,8 @@ mod tests {
             fmt("videoonly", Some("h264"), Some("none"), 1280, 720),
             fmt("progressive", Some("h264"), Some("aac"), 1280, 720),
         ]);
-        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best).unwrap();
+        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best, &OutputFormat::Best)
+            .unwrap();
         assert_eq!(f.format_id, "progressive");
     }
 
@@ -843,7 +1151,7 @@ mod tests {
             url: "https://example.com/video.mp4".to_string(),
             ..Default::default()
         }]);
-        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best)
+        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best, &OutputFormat::Best)
             .expect("must pick a format, not error");
         assert_eq!(f.format_id, "0");
     }
@@ -856,7 +1164,7 @@ mod tests {
             fmt("video", Some("vp9"), Some("none"), 1920, 1080),
             fmt("audio", Some("none"), Some("mp4a"), 0, 0),
         ]);
-        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best)
+        let f = BackendActor::select_format(&vi, None, &VideoQuality::Best, &OutputFormat::Best)
             .expect("must pick a format, not error");
         assert_eq!(f.format_id, "video"); // best by resolution
     }
@@ -864,7 +1172,10 @@ mod tests {
     #[test]
     fn empty_formats_is_an_error() {
         let vi = info(vec![]);
-        assert!(BackendActor::select_format(&vi, None, &VideoQuality::Best).is_err());
+        assert!(
+            BackendActor::select_format(&vi, None, &VideoQuality::Best, &OutputFormat::Best)
+                .is_err()
+        );
     }
 
     // B-GUI-003 — the quality choice must constrain the selection.
@@ -875,6 +1186,72 @@ mod tests {
 
     /// A YouTube-shaped format list: one low progressive format plus a DASH
     /// ladder of video-only formats and an audio-only track.
+    /// YouTube's real codec names: AV1 and VP9 beside H.264, audio as Opus
+    /// or AAC.
+    fn codec_mix() -> VideoInfo {
+        info(vec![
+            fmt("401", Some("av01.0.12M.08"), Some("none"), 3840, 2160),
+            fmt("399", Some("av01.0.08M.08"), Some("none"), 1920, 1080),
+            fmt("248", Some("vp09.00.40.08"), Some("none"), 1920, 1080),
+            fmt("137", Some("avc1.640028"), Some("none"), 1920, 1080),
+            fmt("135", Some("avc1.4d401e"), Some("none"), 854, 480),
+            fmt("251", Some("none"), Some("opus"), 0, 0),
+            fmt("140", Some("none"), Some("mp4a.40.2"), 0, 0),
+        ])
+    }
+
+    #[test]
+    fn an_mp4_gets_h264_when_the_site_has_it() {
+        let vi = codec_mix();
+        let mp4 = |q: &VideoQuality| {
+            BackendActor::select_format(&vi, None, q, &OutputFormat::Mp4)
+                .unwrap()
+                .format_id
+        };
+        assert_eq!(mp4(&VideoQuality::Best), "137", "best H.264 over 4K AV1");
+        assert_eq!(mp4(&specific("1080")), "137");
+        assert_eq!(mp4(&specific("480")), "135");
+        // Other containers keep the sharpest format.
+        let best = BackendActor::select_format(&vi, None, &VideoQuality::Best, &OutputFormat::Best)
+            .unwrap();
+        assert_eq!(best.format_id, "401");
+        // No H.264 at all: an MP4 still gets the best there is.
+        let no_h264 = info(vec![fmt(
+            "399",
+            Some("av01.0.08M.08"),
+            Some("none"),
+            1920,
+            1080,
+        )]);
+        let f =
+            BackendActor::select_format(&no_h264, None, &VideoQuality::Best, &OutputFormat::Mp4)
+                .unwrap();
+        assert_eq!(f.format_id, "399");
+    }
+
+    #[test]
+    fn an_mp4_never_trades_video_for_much_less() {
+        let pick = |vi: &VideoInfo, q: &VideoQuality| {
+            BackendActor::select_format(vi, None, q, &OutputFormat::Mp4)
+                .unwrap()
+                .format_id
+        };
+        // H.264 only above the cap: the VP9 under it, never the audio track.
+        let above_cap = info(vec![
+            fmt("244", Some("vp09.00.30.08"), Some("none"), 854, 480),
+            fmt("136", Some("avc1.4d401f"), Some("none"), 1280, 720),
+            fmt("140", Some("none"), Some("mp4a.40.2"), 0, 0),
+        ]);
+        assert_eq!(pick(&above_cap, &specific("480")), "244");
+        // A lone 360p H.264 beside a 4K AV1 ladder: keep the 4K.
+        let lone = info(vec![
+            fmt("18", Some("avc1.42001E"), Some("mp4a.40.2"), 640, 360),
+            fmt("401", Some("av01.0.12M.08"), Some("none"), 3840, 2160),
+            fmt("251", Some("none"), Some("opus"), 0, 0),
+        ]);
+        assert_eq!(pick(&lone, &VideoQuality::Best), "401");
+    }
+
     fn youtube_like() -> VideoInfo {
         info(vec![
             fmt("18", Some("h264"), Some("aac"), 640, 360),
@@ -889,7 +1266,8 @@ mod tests {
     fn specific_height_picks_best_format_within_cap() {
         let vi = youtube_like();
         for (cap, expected) in [("480", "135"), ("720", "136"), ("1080", "137")] {
-            let f = BackendActor::select_format(&vi, None, &specific(cap)).unwrap();
+            let f = BackendActor::select_format(&vi, None, &specific(cap), &OutputFormat::Best)
+                .unwrap();
             assert_eq!(f.format_id, expected, "cap {cap} must pick {expected}");
         }
     }
@@ -900,7 +1278,8 @@ mod tests {
             fmt("progressive", Some("h264"), Some("aac"), 854, 480),
             fmt("videoonly", Some("h264"), Some("none"), 854, 480),
         ]);
-        let f = BackendActor::select_format(&vi, None, &specific("480")).unwrap();
+        let f =
+            BackendActor::select_format(&vi, None, &specific("480"), &OutputFormat::Best).unwrap();
         assert_eq!(f.format_id, "progressive");
     }
 
@@ -910,7 +1289,8 @@ mod tests {
             fmt("720", Some("h264"), Some("aac"), 1280, 720),
             fmt("1080", Some("h264"), Some("aac"), 1920, 1080),
         ]);
-        let f = BackendActor::select_format(&vi, None, &specific("480")).unwrap();
+        let f =
+            BackendActor::select_format(&vi, None, &specific("480"), &OutputFormat::Best).unwrap();
         assert_eq!(f.format_id, "720"); // nothing <= 480: nearest above, not max
     }
 
@@ -922,7 +1302,7 @@ mod tests {
             url: "https://example.com/video.mp4".to_string(),
             ..Default::default()
         }]);
-        let f = BackendActor::select_format(&vi, None, &specific("480"))
+        let f = BackendActor::select_format(&vi, None, &specific("480"), &OutputFormat::Best)
             .expect("must pick a format, not error");
         assert_eq!(f.format_id, "0");
     }
@@ -930,22 +1310,29 @@ mod tests {
     #[test]
     fn non_numeric_specific_behaves_like_best() {
         let vi = youtube_like();
-        let f = BackendActor::select_format(&vi, None, &specific("Custom")).unwrap();
+        let f = BackendActor::select_format(&vi, None, &specific("Custom"), &OutputFormat::Best)
+            .unwrap();
         assert_eq!(f.format_id, "137"); // same pick as Best: the true best
     }
 
     #[test]
     fn worst_picks_smallest_video_format_not_audio() {
         let vi = youtube_like();
-        let f = BackendActor::select_format(&vi, None, &VideoQuality::Worst).unwrap();
+        let f = BackendActor::select_format(&vi, None, &VideoQuality::Worst, &OutputFormat::Best)
+            .unwrap();
         assert_eq!(f.format_id, "18"); // smallest with a video track, not "audio"
     }
 
     #[test]
     fn explicit_format_id_outranks_quality() {
         let vi = youtube_like();
-        let f =
-            BackendActor::select_format(&vi, Some("137".to_string()), &specific("480")).unwrap();
+        let f = BackendActor::select_format(
+            &vi,
+            Some("137".to_string()),
+            &specific("480"),
+            &OutputFormat::Best,
+        )
+        .unwrap();
         assert_eq!(f.format_id, "137");
     }
 

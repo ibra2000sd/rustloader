@@ -89,17 +89,16 @@ fn help_succeeds_and_lists_surface() {
 }
 
 #[test]
-fn help_labels_aria2c_flag_experimental() {
-    // The flag must read as a clearly-labelled experimental opt-in with its
-    // progress caveat, not a plain performance toggle.
+fn help_labels_aria2c_flag_disabled() {
+    // AUD-10: the flag is kept for old scripts, and help must not suggest it works.
     let out = std::process::Command::new(BIN)
         .arg("--help")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("EXPERIMENTAL"),
-        "help should label --experimental-aria2c as experimental:\n{stdout}"
+        stdout.contains("DISABLED") && stdout.contains("CVE-2026-8367"),
+        "help should label --experimental-aria2c as disabled:\n{stdout}"
     );
 }
 
@@ -163,16 +162,9 @@ fn dry_run_omits_downloader_flag_by_default() {
 }
 
 #[test]
-fn dry_run_experimental_aria2c_adds_downloader_flag_when_aria2c_present() {
-    // Environment-dependent (aria2c may not be installed on this machine or
-    // CI runner) -- mirrors the existing find_aria2c/find_ytdlp smoke-test
-    // idiom rather than requiring aria2c in CI.
-    let aria2c_installed = std::process::Command::new("aria2c")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
+fn dry_run_experimental_aria2c_never_adds_downloader_flag() {
+    // AUD-10: whether or not aria2c is installed, the flag is ignored with a
+    // warning, so yt-dlp never hands TLS to a vulnerable aria2c.
     let out = std::process::Command::new(BIN)
         .args([
             "https://example.com/video",
@@ -183,18 +175,13 @@ fn dry_run_experimental_aria2c_adds_downloader_flag_when_aria2c_present() {
         .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-
-    if aria2c_installed {
-        assert!(
-            stdout.contains("--downloader aria2c"),
-            "expected --downloader aria2c when aria2c is installed and the flag is set:\n{stdout}"
-        );
-    } else {
-        // No aria2c reachable -- the flag must stay a safe no-op, never
-        // fabricating a downloader that isn't actually there.
-        assert!(
-            !stdout.contains("--downloader"),
-            "must not claim --downloader when aria2c isn't actually present:\n{stdout}"
-        );
-    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains("--downloader"),
+        "the flag must not add --downloader:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("--experimental-aria2c is disabled") && stderr.contains("CVE-2026-8367"),
+        "the flag must print a warning:\n{stderr}"
+    );
 }

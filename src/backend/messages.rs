@@ -37,6 +37,12 @@ pub enum BackendCommand {
     RemoveTask(String),
     ClearCompleted,
     ResumeAll,
+    /// New "Max concurrent downloads" and segment counts (UI-02), for
+    /// downloads that start from now on.
+    UpdateLimits {
+        max_concurrent: usize,
+        segments: usize,
+    },
     // System
     Shutdown,
 }

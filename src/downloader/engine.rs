@@ -7,17 +7,19 @@
     unused_assignments
 )]
 
-use crate::downloader::merger::{
-    cleanup_segments, merge_segments, merging_temp_path, MergeProgress,
-};
+use crate::downloader::merger::{cleanup_segments, merging_temp_path};
 // progress types already imported above
+use crate::downloader::host_slots::{HostSlots, MAX_CONNECTIONS_PER_HOST};
 use crate::downloader::progress::{
     DownloadProgress, DownloadStatus, StallDetector, STALL_ABORT_TIMEOUT, STALL_DETECTION_SECONDS,
 };
 use crate::downloader::resume_guard::{
     read_sidecar, remove_sidecar, sidecar_path, write_sidecar, ResumeIdentity,
 };
-use crate::downloader::segment::{calculate_segments, download_segment, SegmentProgress};
+use crate::downloader::segment::{
+    calculate_segments, download_segment, jittered, throttled, SegmentProgress, SegmentTarget,
+    Throttled, MAX_THROTTLE_WAIT,
+};
 use crate::extractor::ytdlp::{find_aria2c, isolate_ytdlp};
 use crate::utils::OutputFormat;
 use anyhow::Result;
@@ -229,13 +231,27 @@ pub fn build_ytdlp_args(
             args.push(fmt.clone());
         }
     } else {
+        // An MP4 is asked for to play anywhere: H.264 video and AAC audio
+        // first (Apple's players reject AV1 on Macs without an AV1 decoder),
+        // then whatever the site has.
+        let mp4 = opts.remux_video.as_deref() == Some("mp4");
         let selector = match (&opts.format_spec, opts.quality) {
             // A caller-supplied selector (the queue path's PageFallback) is
             // the user's already-made choice — it outranks the quality knob.
             (Some(spec), _) => spec.clone(),
+            (None, Some(h)) if mp4 => format!(
+                "bestvideo[height<={h}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/\
+                 bestvideo[height<={h}][vcodec^=avc1]+bestaudio/\
+                 bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+            ),
             (None, Some(h)) => {
                 format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]/best")
             }
+            // `bestvideo` (no `*`): a site's progressive H.264 (YouTube's
+            // 360p) must not outrank its whole DASH ladder.
+            (None, None) if mp4 => "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/\
+                 bestvideo[vcodec^=avc1]+bestaudio/bestvideo*+bestaudio/best"
+                .to_string(),
             // A bare `best` makes yt-dlp reject HLS master playlists with
             // "Requested format is not available". `bestvideo*+bestaudio/best`
             // resolves HLS/DASH variants (merging video+audio when split) and
@@ -324,11 +340,17 @@ impl PageFallback {
     /// `+bestaudio` so the fallback download isn't silent; a complete format
     /// re-selects itself by id. Both end in `/best` so the fallback still
     /// degrades to *a* download if the id no longer exists on re-extraction.
-    pub fn new(page_url: String, format_id: &str, video_only: bool) -> Self {
-        let format_spec = if video_only {
-            format!("{format_id}+bestaudio/{format_id}/best")
-        } else {
-            format!("{format_id}/best")
+    /// `aac` (MP4 output) asks for AAC audio first: Apple's players read it in
+    /// an MP4 everywhere.
+    pub fn new(page_url: String, format_id: &str, video_only: bool, aac: bool) -> Self {
+        let format_spec = match (video_only, aac) {
+            (true, true) => {
+                format!(
+                    "{format_id}+bestaudio[acodec^=mp4a]/{format_id}+bestaudio/{format_id}/best"
+                )
+            }
+            (true, false) => format!("{format_id}+bestaudio/{format_id}/best"),
+            (false, _) => format!("{format_id}/best"),
         };
         Self {
             page_url,
@@ -385,9 +407,15 @@ pub struct DownloadEngine {
     /// Program the yt-dlp path spawns. Always `"yt-dlp"` (resolved via PATH,
     /// unchanged behaviour) except in tests, which point it at a stub script.
     ytdlp_program: String,
+    /// Spawn yt-dlp in its own process group and kill that group when the
+    /// download stops (see [`YtDlpChild`]). Only the queue sets it: the CLI's
+    /// yt-dlp must stay in the terminal's group, where Ctrl+C reaches it.
+    ytdlp_process_group: bool,
     /// Directory no download may be written into. `None` means Rustloader's
     /// own data directory; tests substitute a temporary one.
     protected_dir: Option<PathBuf>,
+    /// Connections per host, shared by this engine and every copy of it.
+    host_slots: Arc<HostSlots>,
 }
 
 /// Upper bound on establishing a connection (TCP + TLS handshake) for the
@@ -428,6 +456,117 @@ fn simple_temp_path(output_path: &Path) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(&name),
         _ => PathBuf::from(name),
     }
+}
+
+/// Bytes this user can still write on the volume holding `dir`.
+// shortcut: unix only; elsewhere None, so the free-space check is skipped, until Windows runs in CI.
+fn available_space(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // macOS: what Apple says to check before storing data the user asked
+        // for, which counts space the system can purge; else statfs (its
+        // statvfs block counts are only 32-bit).
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(free) = important_usage_capacity(dir) {
+                return Some(free);
+            }
+            // SAFETY: `path` is NUL-terminated and `stats` is a writable statfs.
+            let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statfs(path.as_ptr(), &mut stats) } != 0 || stats.f_blocks == 0 {
+                return None;
+            }
+            Some(stats.f_bavail.saturating_mul(u64::from(stats.f_bsize)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // SAFETY: `path` is NUL-terminated and `stats` is a writable statvfs.
+            let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+            // A filesystem reporting no size at all (some FUSE mounts) is unknown, not full.
+            if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 || stats.f_blocks == 0 {
+                return None;
+            }
+            #[allow(clippy::unnecessary_cast)] // field widths differ between platforms
+            let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+            Some(free)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// `volumeAvailableCapacityForImportantUsage` for the volume holding `dir`.
+#[cfg(target_os = "macos")]
+fn important_usage_capacity(dir: &Path) -> Option<u64> {
+    use core_foundation::base::{Boolean, CFType, CFTypeRef, TCFType};
+    use core_foundation::error::CFErrorRef;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFStringRef;
+    use core_foundation::url::{CFURLRef, CFURL};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFURLVolumeAvailableCapacityForImportantUsageKey: CFStringRef;
+        fn CFURLCopyResourcePropertyForKey(
+            url: CFURLRef,
+            key: CFStringRef,
+            value: *mut CFTypeRef,
+            error: *mut CFErrorRef,
+        ) -> Boolean;
+    }
+
+    let url = CFURL::from_path(dir, true)?;
+    let mut value: CFTypeRef = std::ptr::null();
+    // SAFETY: `url` and the key are valid CF objects, `value` is a writable
+    // out-pointer, and a null error pointer is allowed.
+    let found = unsafe {
+        CFURLCopyResourcePropertyForKey(
+            url.as_concrete_TypeRef(),
+            kCFURLVolumeAvailableCapacityForImportantUsageKey,
+            &mut value,
+            std::ptr::null_mut(),
+        )
+    };
+    if found == 0 || value.is_null() {
+        return None;
+    }
+    // SAFETY: a CF "Copy" function hands over one owned reference.
+    let value = unsafe { CFType::wrap_under_create_rule(value) };
+    value
+        .downcast::<CFNumber>()?
+        .to_i64()
+        .and_then(|bytes| u64::try_from(bytes).ok())
+}
+
+/// Err when the volume that will hold `output_path` has less than `needed`
+/// bytes free (AUD-02). Unknown free space never blocks a download.
+/// Concurrent downloads don't reserve space for each other, so this catches
+/// one download that can't fit, not several that together won't.
+fn ensure_free_space(output_path: &Path, needed: u64) -> Result<()> {
+    let dir = match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let gb = |bytes: u64| format!("{:.2} GB", bytes as f64 / 1_000_000_000.0);
+    match available_space(dir) {
+        Some(free) if free < needed => Err(anyhow::anyhow!(
+            "Not enough disk space for this download: it needs {} more, and {} is free in {}",
+            gb(needed),
+            gb(free),
+            dir.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Size of `path` on disk, 0 when it doesn't exist.
+async fn len_on_disk(path: &Path) -> u64 {
+    tokio::fs::metadata(path).await.map_or(0, |m| m.len())
 }
 
 /// The first free name at or after `desired`: `clip.bin`, then
@@ -473,6 +612,12 @@ async fn non_colliding_path(desired: &Path) -> PathBuf {
     desired.to_path_buf()
 }
 
+/// Retries of a throttled probe, and their waits: short, because a person
+/// may be watching the URL being checked.
+const PROBE_THROTTLE_RETRIES: usize = 2;
+const PROBE_RETRY_BASE: Duration = Duration::from_secs(1);
+const PROBE_MAX_WAIT: Duration = Duration::from_secs(10);
+
 /// How many `name (N).ext` candidates to try before giving up.
 const MAX_NAME_COLLISION_SUFFIX: u32 = 999;
 
@@ -490,7 +635,9 @@ impl DownloadEngine {
             config,
             ytdlp_options: YtDlpOptions::default(),
             ytdlp_program: "yt-dlp".to_string(),
+            ytdlp_process_group: false,
             protected_dir: None,
+            host_slots: Arc::new(HostSlots::new(MAX_CONNECTIONS_PER_HOST)),
         }
     }
 
@@ -499,6 +646,36 @@ impl DownloadEngine {
     pub fn with_ytdlp_options(mut self, options: YtDlpOptions) -> Self {
         self.ytdlp_options = options;
         self
+    }
+
+    /// Run each yt-dlp as the leader of its own process group, so stopping
+    /// a download also stops the ffmpeg it started (builder-style). For the
+    /// queue only; see `ytdlp_process_group`.
+    pub fn with_ytdlp_process_group(mut self) -> Self {
+        self.ytdlp_process_group = true;
+        self
+    }
+
+    /// How many segments a segmented download is split into.
+    pub fn segments(&self) -> usize {
+        self.config.segments
+    }
+
+    /// A copy of this engine that splits downloads into `segments` parts; it
+    /// shares the HTTP client and every other setting.
+    pub fn with_segments(&self, segments: usize) -> Self {
+        Self {
+            client: self.client.clone(),
+            config: DownloadConfig {
+                segments,
+                ..self.config.clone()
+            },
+            ytdlp_options: self.ytdlp_options.clone(),
+            ytdlp_program: self.ytdlp_program.clone(),
+            ytdlp_process_group: self.ytdlp_process_group,
+            protected_dir: self.protected_dir.clone(),
+            host_slots: Arc::clone(&self.host_slots),
+        }
     }
 
     /// A per-task copy of this engine that skips TLS certificate validation
@@ -523,7 +700,9 @@ impl DownloadEngine {
                 ..self.ytdlp_options.clone()
             },
             ytdlp_program: self.ytdlp_program.clone(),
+            ytdlp_process_group: self.ytdlp_process_group,
             protected_dir: self.protected_dir.clone(),
+            host_slots: Arc::clone(&self.host_slots),
         }
     }
 
@@ -531,8 +710,23 @@ impl DownloadEngine {
     /// path's process handling can be exercised without a real yt-dlp or
     /// PATH mutation.
     #[cfg(test)]
-    fn with_ytdlp_program(mut self, program: &str) -> Self {
+    pub(crate) fn with_ytdlp_program(mut self, program: &str) -> Self {
         self.ytdlp_program = program.to_string();
+        self
+    }
+
+    /// Test-only: guard a temporary directory instead of the real data
+    /// directory, so tests never write next to the user's database.
+    #[cfg(test)]
+    pub(crate) fn with_protected_dir(mut self, dir: &Path) -> Self {
+        self.protected_dir = Some(dir.to_path_buf());
+        self
+    }
+
+    /// Test-only: a smaller per-host connection cap.
+    #[cfg(test)]
+    fn with_host_connection_cap(mut self, per_host: usize) -> Self {
+        self.host_slots = Arc::new(HostSlots::new(per_host));
         self
     }
 
@@ -554,14 +748,6 @@ impl DownloadEngine {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         Some(stem.unwrap_or_else(|| "download".to_string()))
-    }
-
-    /// Test-only: guard a temporary directory instead of the real data
-    /// directory, so tests never write next to the user's database.
-    #[cfg(test)]
-    fn with_protected_dir(mut self, dir: &Path) -> Self {
-        self.protected_dir = Some(dir.to_path_buf());
-        self
     }
 
     /// Download file with progress tracking.
@@ -744,6 +930,9 @@ impl DownloadEngine {
             // < 1MB or no range support
             info!("🔀 [ENGINE] Taking path: simple download (no ranges or small file). supports_ranges={}, file_size={}", supports_ranges, file_size);
             info!("📥 [ENGINE] Using simple download (no ranges or small file). supports_ranges={}, file_size={}", supports_ranges, file_size);
+            // The temp is recreated from empty, so its current bytes are freed first.
+            let have = len_on_disk(&simple_temp_path(output_path)).await;
+            ensure_free_space(output_path, file_size.saturating_sub(have))?;
             return self
                 .download_simple(url, output_path, &final_path, progress_tx)
                 .await;
@@ -755,36 +944,82 @@ impl DownloadEngine {
         let segments = calculate_segments(file_size, self.config.segments, output_path);
         progress.total_segments = segments.len();
 
-        // Cross-session resume identity guard (F-DL-003): #28/#29 made a
-        // segment's resume-from-written-bytes safe against a range that's
-        // silently ignored by the server, but say nothing about whether the
-        // `.partN` files on disk actually belong to *this* download's plan —
-        // a segment-count change between sessions, or a different download
-        // reusing this same `output_path`, would otherwise get silently
-        // appended into (wrong offsets, or a foreign file's bytes spliced
-        // in). Require a sidecar identity match (URL + file_size +
-        // segment_count) before trusting any existing part; on any mismatch,
-        // or when resume is disabled, discard this plan's parts so the
-        // segment loop below starts clean instead of corrupting silently.
+        // PERF-2: every segment writes at its own offset of one download file
+        // (`<output>.merging`), which is renamed into place when complete, so
+        // nothing is copied afterwards. Its sidecar records how much of each
+        // segment is in it. Both are trusted only together, and only for this
+        // exact download (URL, size, segment plan, validators): anything else
+        // starts over instead of resuming onto foreign bytes (F-DL-003).
+        let download_file = merging_temp_path(output_path);
         let resume_sidecar = sidecar_path(output_path);
-        if self.config.enable_resume {
-            let current_identity = ResumeIdentity::new(url, file_size, self.config.segments)
-                .with_validators(probe.etag.clone(), probe.last_modified.clone());
-            let trusted = read_sidecar(&resume_sidecar).await.as_ref() == Some(&current_identity);
-            if !trusted {
-                let stale_paths: Vec<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
-                if let Err(e) = cleanup_segments(&stale_paths).await {
-                    warn!("Failed to discard stale/foreign segment parts: {}", e);
+        let identity = ResumeIdentity::new(url, file_size, self.config.segments)
+            .with_validators(probe.etag.clone(), probe.last_modified.clone());
+        let resumed: Option<Vec<u64>> = match self.config.enable_resume {
+            true => match read_sidecar(&resume_sidecar).await {
+                Some(saved)
+                    if saved.same_download(&identity)
+                        && saved.written().len() == segments.len()
+                        && len_on_disk(&download_file).await == file_size =>
+                {
+                    Some(
+                        saved
+                            .written()
+                            .iter()
+                            .zip(&segments)
+                            .map(|(&w, s)| w.min(s.size))
+                            .collect(),
+                    )
                 }
+                _ => None,
+            },
+            false => None,
+        };
+
+        // Room for what is still to come. Checked before anything is written,
+        // so a refused download changes nothing on disk.
+        let already: u64 = resumed.iter().flatten().sum();
+        ensure_free_space(output_path, file_size.saturating_sub(already))?;
+
+        // Parts in the old layout (one file per segment) can't be resumed into
+        // the download file.
+        let old_parts: Vec<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
+        if let Err(e) = cleanup_segments(&old_parts).await {
+            warn!("Failed to remove old segment parts: {}", e);
+        }
+        if resumed.is_none() {
+            // An old sidecar beside a fresh full-length file would read as
+            // progress if the download stopped right here.
+            remove_sidecar(&resume_sidecar).await;
+            // Sparse where the filesystem allows; the length is part of what a
+            // resume checks.
+            let file = File::create(&download_file).await?;
+            file.set_len(file_size).await?;
+        }
+        let written: Arc<Vec<Arc<std::sync::atomic::AtomicU64>>> = Arc::new(
+            match &resumed {
+                Some(bytes) => bytes.clone(),
+                None => vec![0; segments.len()],
             }
-            if let Err(e) = write_sidecar(&resume_sidecar, &current_identity).await {
-                warn!("Failed to write resume identity sidecar: {}", e);
+            .into_iter()
+            .map(|b| Arc::new(std::sync::atomic::AtomicU64::new(b)))
+            .collect(),
+        );
+        let snapshot = |written: &[Arc<std::sync::atomic::AtomicU64>]| -> Vec<u64> {
+            written
+                .iter()
+                .map(|w| w.load(std::sync::atomic::Ordering::SeqCst))
+                .collect()
+        };
+        if self.config.enable_resume {
+            if let Err(e) = write_sidecar(
+                &resume_sidecar,
+                &identity.clone().with_written(snapshot(&written)),
+            )
+            .await
+            {
+                warn!("Failed to write resume sidecar: {}", e);
             }
         } else {
-            let stale_paths: Vec<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
-            if let Err(e) = cleanup_segments(&stale_paths).await {
-                warn!("Failed to discard segment parts (resume disabled): {}", e);
-            }
             remove_sidecar(&resume_sidecar).await;
         }
 
@@ -801,6 +1036,10 @@ impl DownloadEngine {
         let request_delay = self.config.request_delay;
         let segment_progress_clone = Arc::clone(&segment_progress);
         let if_range = probe.if_range().map(str::to_string);
+        let host_slots = Arc::clone(&self.host_slots);
+        // Segments holding a connection; while none does, every segment is
+        // waiting for one (the host's cap), which is not a stall.
+        let connected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         // Download all segments in parallel
         let segments_for_tasks = segments.clone();
@@ -810,6 +1049,12 @@ impl DownloadEngine {
                 let segment_progress_tx = segment_progress_tx.clone();
                 let segment_progress = Arc::clone(&segment_progress_clone);
                 let if_range = if_range.clone();
+                let host_slots = Arc::clone(&host_slots);
+                let connected = Arc::clone(&connected);
+                let target = SegmentTarget {
+                    file: download_file.clone(),
+                    written: Arc::clone(&written[i]),
+                };
 
                 async move {
                     // Add delay between segment requests to avoid server throttling
@@ -818,17 +1063,21 @@ impl DownloadEngine {
                         debug!("✅ [ENGINE] Sleep before starting segment {} completed", i);
                     }
 
+                    let _slot = host_slots.acquire(url).await;
+                    connected.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     // Download segment
                     let result = download_segment(
                         &client,
                         url,
                         &segment,
+                        &target,
                         segment_progress_tx,
                         retry_attempts,
                         retry_delay,
                         if_range.as_deref(),
                     )
                     .await;
+                    connected.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 
                     debug!(
                         "✅ [ENGINE] download_segment completed for segment {}: success={}",
@@ -900,6 +1149,7 @@ impl DownloadEngine {
         // through the same `progress_tx` the GUI and CLI already consume.
         let stall_progress = Arc::clone(&segment_progress_clone);
         let stall_tx = progress_tx.clone();
+        let stall_connected = Arc::clone(&connected);
         let stall_watchdog = tokio::spawn(async move {
             let mut detector = StallDetector::new();
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
@@ -918,6 +1168,11 @@ impl DownloadEngine {
                     break;
                 }
                 let downloaded: u64 = { stall_progress.lock().await.iter().sum() };
+                if stall_connected.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    // Waiting for a connection to the host; measure from when one opens.
+                    detector = StallDetector::new();
+                    continue;
+                }
                 if detector.record(downloaded) {
                     // Progress resumed; allow a fresh stall report later.
                     reported = false;
@@ -936,16 +1191,74 @@ impl DownloadEngine {
             }
         });
 
-        // Wait for all segments to complete
+        // Wait for all segments to complete, saving their progress once a
+        // second so a resume re-fetches at most about a second of data. Saved
+        // here rather than in a task of its own, so no save can land after
+        // the sidecar is removed.
         tokio::pin!(download_tasks);
+        let save_progress = || {
+            let (sidecar, file) = (resume_sidecar.clone(), download_file.clone());
+            // Counted before the flush below, so the flush covers every byte
+            // the saved counts claim: after a power loss the sidecar may be
+            // older than the file, never ahead of it.
+            let saved = identity.clone().with_written(snapshot(&written));
+            let enabled = self.config.enable_resume;
+            async move {
+                if !enabled {
+                    return;
+                }
+                let flushed = async {
+                    let file = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&file)
+                        .await?;
+                    file.sync_data().await
+                }
+                .await;
+                if let Err(e) = flushed {
+                    warn!(
+                        "Failed to flush the download file; progress not saved: {}",
+                        e
+                    );
+                    return;
+                }
+                if let Err(e) = write_sidecar(&sidecar, &saved).await {
+                    warn!("Failed to save resume progress: {}", e);
+                }
+            }
+        };
+        let mut save_tick = tokio::time::interval(Duration::from_secs(1));
+        // After a slow save, wait a full second instead of catching up.
+        save_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        save_tick.tick().await; // the first tick is immediate
+                                // A save in progress runs alongside the segments (its flush can take
+                                // a while) and is always finished before the next one or the end.
+        let mut saving = None;
 
-        while let Some((segment_id, result)) = download_tasks.next().await {
-            match result {
-                Ok(()) => {
+        loop {
+            let next = tokio::select! {
+                next = download_tasks.next() => next,
+                _ = save_tick.tick(), if saving.is_none() => {
+                    saving = Some(Box::pin(save_progress()));
+                    continue;
+                }
+                _ = async {
+                    match saving.as_mut() {
+                        Some(save) => save.await,
+                        None => std::future::pending().await,
+                    }
+                }, if saving.is_some() => {
+                    saving = None;
+                    continue;
+                }
+            };
+            match next {
+                None => break,
+                Some((segment_id, Ok(()))) => {
                     completed_segments += 1;
                     debug!("Segment {} completed", segment_id);
                 }
-                Err(e) => {
+                Some((segment_id, Err(e))) => {
                     error!("Segment {} failed: {}", segment_id, e);
                     download_error = Some(e);
                     break;
@@ -956,9 +1269,13 @@ impl DownloadEngine {
         // Abort the progress + stall-watchdog tasks
         segment_progress_task.abort();
         stall_watchdog.abort();
+        if let Some(save) = saving.take() {
+            save.await;
+        }
 
         // Check if download failed
         if let Some(error) = download_error {
+            save_progress().await;
             let mut failed_progress = progress.clone();
             failed_progress.failed(error.to_string());
 
@@ -968,78 +1285,22 @@ impl DownloadEngine {
 
             return Err(error);
         }
-
-        // Update progress to merging state
         progress.update_segment(completed_segments);
-        progress.status = DownloadStatus::Merging;
-        if let Err(e) = progress_tx.send(progress.clone()).await {
-            warn!("Failed to send merging progress: {}", e);
-        }
 
-        // Create channel for merge progress
-        let (merge_progress_tx, mut merge_progress_rx) = mpsc::channel::<MergeProgress>(10);
-
-        let segments_paths: Vec<PathBuf> = segments.iter().map(|s| s.path.clone()).collect();
-
-        // Merge into a temp beside the output and publish with a rename, so an
-        // interrupted merge can never leave a truncated file under the real
-        // name — the same shape `download_simple` uses (B-DL-005). Merging in
-        // place meant a cancel mid-merge left a plausible-looking, corrupt
-        // media file that no cleanup removes.
-        let merge_target = merging_temp_path(output_path);
-
-        // Deliberately NOT a `tokio::spawn`: the merge must not outlive this
-        // future. Pause/cancel abort the task awaiting it, and a detached
-        // merge would keep writing — racing the queue's artifact cleanup, and
-        // letting a prompt resume start a second merge over the first.
-        let merge_fut = merge_segments(&segments_paths, &merge_target, Some(merge_progress_tx));
-        tokio::pin!(merge_fut);
-
-        let merge_result = loop {
-            tokio::select! {
-                result = &mut merge_fut => break result,
-                Some(merge_progress) = merge_progress_rx.recv() => {
-                    progress.downloaded_bytes = merge_progress.total_bytes;
-                    progress.segments_completed = merge_progress.segment_index + 1;
-
-                    if let Err(e) = progress_tx.send(progress.clone()).await {
-                        warn!("Failed to send merge progress: {}", e);
-                    }
-                }
-            }
-        };
-
-        if let Err(e) = merge_result {
-            error!("Merge failed: {}", e);
-            let _ = tokio::fs::remove_file(&merge_target).await;
-
+        // Every byte is in place: publish with a rename, so the real name never
+        // holds a partial file (B-DL-005). On failure the download file and
+        // its sidecar stay for a resume.
+        if let Err(e) = tokio::fs::rename(&download_file, output_path).await {
+            error!("Failed to publish the downloaded file: {}", e);
+            save_progress().await;
             let mut failed_progress = progress.clone();
             failed_progress.failed(e.to_string());
 
             if let Err(e) = progress_tx.send(failed_progress).await {
-                warn!("Failed to send merge failed progress: {}", e);
-            }
-
-            return Err(e);
-        }
-
-        if let Err(e) = tokio::fs::rename(&merge_target, output_path).await {
-            error!("Failed to publish the merged file: {}", e);
-            let _ = tokio::fs::remove_file(&merge_target).await;
-
-            let mut failed_progress = progress.clone();
-            failed_progress.failed(e.to_string());
-
-            if let Err(e) = progress_tx.send(failed_progress).await {
-                warn!("Failed to send merge failed progress: {}", e);
+                warn!("Failed to send failed progress: {}", e);
             }
 
             return Err(e.into());
-        }
-
-        // Clean up segment files
-        if let Err(e) = cleanup_segments(&segments_paths).await {
-            warn!("Failed to clean up segments: {}", e);
         }
         remove_sidecar(&resume_sidecar).await;
 
@@ -1142,13 +1403,22 @@ impl DownloadEngine {
         // future (`queue::manager`'s `join_handle.abort()`); without
         // `kill_on_drop` the dropped `Child` leaves yt-dlp running, so the
         // transfer continues to completion behind a UI that says "Paused".
+        // That kills yt-dlp only; for the queue, `YtDlpChild` also kills the
+        // ffmpeg it started.
         cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        if self.ytdlp_process_group {
+            cmd.process_group(0);
+        }
         // Combine stderr and stdout to capture all output
         cmd.stderr(Stdio::piped());
         cmd.stdout(Stdio::piped());
 
         debug!("🚀 [YT-DLP] About to spawn yt-dlp command...");
-        let mut child = cmd.spawn()?;
+        let mut child = YtDlpChild {
+            child: cmd.spawn()?,
+            group: self.ytdlp_process_group,
+        };
         debug!("✅ [YT-DLP] Command spawned successfully, checking stderr pipe...");
 
         // Read stderr for progress lines — spawn a task that holds a clone of the sender
@@ -1267,6 +1537,7 @@ impl DownloadEngine {
             Ok(Ok(status)) => status,
             Ok(Err(e)) => return Err(anyhow::anyhow!("Failed to wait for yt-dlp process: {}", e)),
             Err(_) => {
+                child.kill_group();
                 let _ = child.kill().await;
                 return Err(anyhow::anyhow!("yt-dlp process timed out after 30 minutes"));
             }
@@ -1358,19 +1629,36 @@ impl DownloadEngine {
         progress_tx: mpsc::Sender<DownloadProgress>,
     ) -> Result<PathBuf> {
         debug!("Using simple download for URL: {}", url);
+        let _slot = self.host_slots.acquire(url).await;
 
         // Send request. The connect is bounded by `CONNECT_TIMEOUT`; the wait
         // for response headers is bounded here so a peer that accepts the
         // connection but never answers can't hang the download forever (I-1's
         // bound-the-wait rule; there is no total request timeout any more).
-        let response = timeout(STALL_ABORT_TIMEOUT, self.client.get(url).send())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "no response headers within {}s; aborting",
-                    STALL_ABORT_TIMEOUT.as_secs()
-                )
-            })??;
+        let mut attempt = 0;
+        let response = loop {
+            let response = timeout(STALL_ABORT_TIMEOUT, self.client.get(url).send())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "no response headers within {}s; aborting",
+                        STALL_ABORT_TIMEOUT.as_secs()
+                    )
+                })??;
+            // A throttled request is retried as the server asks (AUD-03).
+            let Some(throttled) = throttled(&response) else {
+                break response;
+            };
+            let wait = (attempt < self.config.retry_attempts)
+                .then(|| throttled.wait(attempt, self.config.retry_delay, MAX_THROTTLE_WAIT))
+                .flatten();
+            let Some(wait) = wait else {
+                return Err(throttled.into());
+            };
+            attempt += 1;
+            warn!("{throttled}; retrying in {wait:?}");
+            sleep(jittered(wait)).await;
+        };
 
         if !response.status().is_success() {
             return Err(anyhow::anyhow!("HTTP error: {}", response.status()));
@@ -1532,6 +1820,29 @@ impl DownloadEngine {
     /// (non-segmented) download path; `content_type` drives media-vs-yt-dlp
     /// routing (see [`is_direct_media`]).
     async fn probe(&self, url: &str) -> Result<ProbeResult> {
+        let mut attempt = 0;
+        loop {
+            let error = match self.probe_once(url).await {
+                Ok(probe) => return Ok(probe),
+                Err(error) => error,
+            };
+            // A throttled probe would otherwise send a direct file to yt-dlp.
+            let wait = match error.downcast_ref::<Throttled>() {
+                Some(throttled) if attempt < PROBE_THROTTLE_RETRIES => {
+                    throttled.wait(attempt, PROBE_RETRY_BASE, PROBE_MAX_WAIT)
+                }
+                _ => None,
+            };
+            let Some(wait) = wait else {
+                return Err(error);
+            };
+            attempt += 1;
+            warn!("Probe: {error}; retrying in {wait:?}");
+            sleep(jittered(wait)).await;
+        }
+    }
+
+    async fn probe_once(&self, url: &str) -> Result<ProbeResult> {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             self.client.get(url).header("Range", "bytes=0-0").send(),
@@ -1540,6 +1851,9 @@ impl DownloadEngine {
         .map_err(|_| anyhow::anyhow!("probe request timeout (10s)"))?
         .map_err(|e| anyhow::anyhow!("probe request failed: {}", e))?;
 
+        if let Some(throttled) = throttled(&response) {
+            return Err(throttled.into());
+        }
         let status = response.status();
         // The redirect-resolved URL: its path extension is the extension
         // fallback for `application/octet-stream` responses (finding 3).
@@ -1967,6 +2281,64 @@ pub fn ytdlp_output_template(output_path: &Path) -> String {
         .into_owned()
 }
 
+/// How long stopping a yt-dlp process group waits for it to exit after
+/// `SIGKILL` (I-1). A killed process is gone within milliseconds.
+#[cfg(unix)]
+const YTDLP_GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// yt-dlp's `Child`. When yt-dlp leads its own process group (the queue's
+/// downloads), dropping this — Cancel, Remove and Pause abort the task that
+/// awaits it — kills the whole group, so an ffmpeg yt-dlp started for a
+/// merge, fixup or remux stops writing into the task folder too.
+struct YtDlpChild {
+    child: tokio::process::Child,
+    group: bool,
+}
+
+impl YtDlpChild {
+    /// `SIGKILL` the group, then wait, bounded, until it has no member left.
+    /// Only while yt-dlp is unreaped (`id()` is `Some`): until then its pid
+    /// is the group's id and cannot have been reused.
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let (true, Some(pid)) = (self.group, self.child.id()) {
+            let pgid = pid as libc::pid_t;
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let deadline = std::time::Instant::now() + YTDLP_GROUP_EXIT_WAIT;
+            loop {
+                // Reap yt-dlp: its zombie would keep the group alive.
+                let _ = self.child.try_wait();
+                // Signal 0 only asks whether the group still has a member.
+                if unsafe { libc::killpg(pgid, 0) } != 0 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // shortcut: on Windows a Job Object would do this; until then an
+        // ffmpeg outlives Cancel there (not verified anyway, BLK-4).
+    }
+}
+
+impl Drop for YtDlpChild {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+impl std::ops::Deref for YtDlpChild {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for YtDlpChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
 /// Locate the file yt-dlp actually produced for a single-file download: the
 /// regular file in the output directory whose stem matches the requested
 /// stem, newest first, skipping yt-dlp's own in-flight artifacts
@@ -2361,16 +2733,58 @@ mod tests {
         assert!(!args.iter().any(|a| a == "-f"));
     }
 
+    /// An MP4 is asked for to play on any Mac: H.264 and AAC first, then
+    /// the old choice.
+    #[test]
+    fn mp4_output_asks_for_h264_and_aac_first() {
+        let mp4 = YtDlpOptions {
+            remux_video: Some("mp4".to_string()),
+            quality: Some(480),
+            ..Default::default()
+        };
+        let args = build_ytdlp_args(&mp4, "u", "o", false);
+        assert_eq!(
+            args[1],
+            "bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/\
+             bestvideo[height<=480][vcodec^=avc1]+bestaudio/\
+             bestvideo[height<=480]+bestaudio/best[height<=480]/best"
+        );
+        let any = YtDlpOptions {
+            remux_video: Some("mp4".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_ytdlp_args(&any, "u", "o", false)[1],
+            "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/\
+             bestvideo[vcodec^=avc1]+bestaudio/bestvideo*+bestaudio/best"
+        );
+        // Other containers are unchanged.
+        let mkv = YtDlpOptions {
+            remux_video: Some("mkv".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_ytdlp_args(&mkv, "u", "o", false)[1],
+            "bestvideo*+bestaudio/best"
+        );
+        // The queue's fallback asks for AAC first for an MP4.
+        let f = PageFallback::new("https://example.com/watch".to_string(), "137", true, true);
+        assert_eq!(
+            f.format_spec.as_deref(),
+            Some("137+bestaudio[acodec^=mp4a]/137+bestaudio/137/best")
+        );
+    }
+
     #[test]
     fn test_page_fallback_new_video_only_merges_audio() {
-        let f = PageFallback::new("https://example.com/watch".to_string(), "137", true);
+        let f = PageFallback::new("https://example.com/watch".to_string(), "137", true, false);
         assert_eq!(f.page_url, "https://example.com/watch");
         assert_eq!(f.format_spec.as_deref(), Some("137+bestaudio/137/best"));
     }
 
     #[test]
     fn test_page_fallback_new_complete_format_selects_by_id() {
-        let f = PageFallback::new("https://example.com/watch".to_string(), "18", false);
+        let f = PageFallback::new("https://example.com/watch".to_string(), "18", false, false);
         assert_eq!(f.format_spec.as_deref(), Some("18/best"));
     }
 
@@ -2378,7 +2792,7 @@ mod tests {
     fn test_ytdlp_fallback_target_prefers_page_url() {
         // Queue path: the direct URL is dead to yt-dlp; the page URL + chosen
         // format spec must be what the fallback runs with (B-DL-008).
-        let fallback = PageFallback::new("https://page.example/v".to_string(), "137", true);
+        let fallback = PageFallback::new("https://page.example/v".to_string(), "137", true, false);
         let (url, spec) = ytdlp_fallback_target("https://cdn.example/signed.mp4", Some(&fallback));
         assert_eq!(url, "https://page.example/v");
         assert_eq!(spec, Some("137+bestaudio/137/best"));
@@ -2662,8 +3076,101 @@ mod tests {
         (format!("http://{}", addr), served, handle)
     }
 
+    /// AUD-02: a file that can't fit is refused before anything is written.
+    #[test]
+    fn the_free_space_check_refuses_only_what_cannot_fit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("x.bin");
+        ensure_free_space(&out, 0).expect("nothing needed always fits");
+        if cfg!(unix) {
+            let err = ensure_free_space(&out, u64::MAX).expect_err("no disk is that big");
+            assert!(err.to_string().contains("Not enough disk space"), "{err}");
+        }
+    }
+
+    /// Answers every request as a ranged server for a file of `total` bytes,
+    /// sending only its first byte. Counts requests.
+    #[cfg(unix)]
+    async fn spawn_sized_file_server(total: u64) -> (String, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let requests = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\n\
+                     Content-Length: 1\r\nContent-Type: application/octet-stream\r\n\
+                     Accept-Ranges: bytes\r\nConnection: close\r\n\r\nx"
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        (base_url, requests)
+    }
+
+    /// Downloads `total` advertised bytes into an empty folder; expects the
+    /// free-space refusal after the probe alone, with nothing written.
+    #[cfg(unix)]
+    async fn assert_refused_before_writing(total: u64) {
+        let (base_url, requests) = spawn_sized_file_server(total).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let err = DownloadEngine::default()
+            .download(
+                &format!("{base_url}/big.bin"),
+                &tmp.path().join("big.bin"),
+                tx,
+            )
+            .await
+            .expect_err("does not fit");
+
+        assert!(err.to_string().contains("Not enough disk space"), "{err:#}");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "only the probe was sent"
+        );
+        let left: Vec<_> = std::fs::read_dir(tmp.path()).expect("read_dir").collect();
+        assert!(left.is_empty(), "nothing may be written: {left:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_too_big_for_the_disk_fails_before_writing_anything() {
+        assert_refused_before_writing(1 << 50).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_capacity_for_important_usage() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(important_usage_capacity(tmp.path()).is_some_and(|bytes| bytes > 0));
+    }
+
     fn write_stub_part(path: &Path, data: &[u8]) {
         std::fs::write(path, data).expect("write stub part file");
+    }
+
+    /// What an earlier session leaves: the full-length download file holding
+    /// `bytes`, and a sidecar for `identity` saying each segment of this
+    /// session's 4-segment plan is half written. Only the check under test
+    /// may refuse it.
+    pub(super) async fn leave_earlier_session(
+        output: &Path,
+        bytes: &[u8],
+        identity: ResumeIdentity,
+    ) {
+        let segments = calculate_segments(bytes.len() as u64, 4, output);
+        std::fs::write(merging_temp_path(output), bytes).expect("download file");
+        let written = segments.iter().map(|s| s.size / 2).collect();
+        write_sidecar(&sidecar_path(output), &identity.with_written(written))
+            .await
+            .expect("write sidecar");
     }
 
     const WAL_NAMED: &str = "Content-Disposition: attachment; filename=\"rustloader.db-wal\"\r\n";
@@ -2747,16 +3254,18 @@ mod tests {
         let output_path = tmp.path().join("out.mp4");
 
         // Simulate a prior run that got halfway through every segment
-        // before being interrupted (pause or app-close) — left on disk,
-        // per #28/#29 + F-DL-003's own finding that nothing cleans these up
-        // on interruption.
+        // before being interrupted (pause or app-close): the download file
+        // holds each segment's first half, and the sidecar says so.
         let segments = calculate_segments(body.len() as u64, 4, &output_path);
+        let mut on_disk = vec![0u8; body.len()];
+        let mut written = Vec::new();
         for seg in &segments {
-            let half = (seg.size / 2) as usize;
-            let start = seg.start as usize;
-            write_stub_part(&seg.path, &body[start..start + half]);
+            let (start, half) = (seg.start as usize, (seg.size / 2) as usize);
+            on_disk[start..start + half].copy_from_slice(&body[start..start + half]);
+            written.push(half as u64);
         }
-        let identity = ResumeIdentity::new(&base_url, body.len() as u64, 4);
+        std::fs::write(merging_temp_path(&output_path), &on_disk).expect("download file");
+        let identity = ResumeIdentity::new(&base_url, body.len() as u64, 4).with_written(written);
         write_sidecar(&sidecar_path(&output_path), &identity)
             .await
             .expect("write sidecar");
@@ -2798,11 +3307,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resume_restarts_clean_when_segment_count_changed() {
-        // Large enough to land in calculate_segments' 50MB-500MB bracket,
-        // where the requested segment count (up to 16) is actually honored —
-        // below 50MB it's clamped to at most 4 regardless of config, which
-        // wouldn't let this test exercise an 8-segment vs. 4-segment plan.
-        let body: Vec<u8> = (0..(55 * 1024 * 1024) as u32)
+        let body: Vec<u8> = (0..(12 * 1024 * 1024) as u32)
             .map(|i| (i % 256) as u8)
             .collect();
         let (base_url, served, _server) = spawn_ranged_media_server(body.clone()).await;
@@ -2810,19 +3315,14 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let output_path = tmp.path().join("out.mp4");
 
-        // Simulate a PRIOR session that left a completed 8-segment plan's
-        // parts on disk (same url/file_size — only segment_count differs)
-        // plus a sidecar recorded for that 8-segment plan.
-        let old_segments = calculate_segments(body.len() as u64, 8, &output_path);
-        for seg in &old_segments {
-            let start = seg.start as usize;
-            let end = seg.end as usize;
-            write_stub_part(&seg.path, &body[start..=end]);
-        }
-        let old_identity = ResumeIdentity::new(&base_url, body.len() as u64, 8);
-        write_sidecar(&sidecar_path(&output_path), &old_identity)
-            .await
-            .expect("write sidecar");
+        // A PRIOR session configured for 8 segments (same url/file_size);
+        // its progress must not be read against this session's plan.
+        leave_earlier_session(
+            &output_path,
+            &vec![0xEE; body.len()],
+            ResumeIdentity::new(&base_url, body.len() as u64, 8),
+        )
+        .await;
 
         // THIS session's config uses 4 segments instead — a segment-count
         // preference change between sessions. Segment 0 always starts at
@@ -2877,26 +3377,20 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let output_path = tmp.path().join("out.mp4");
 
-        // Simulate a DIFFERENT, unrelated download that finished writing to
-        // this exact output_path (same size, so it passes the existing
-        // per-segment `existing_bytes <= total_size` guard) but is a
-        // different resource entirely — its bytes must never end up in
+        // A DIFFERENT, unrelated download of the same size left its file and
+        // progress at this exact output_path; its bytes must never end up in
         // this download's output.
         let foreign_body: Vec<u8> = vec![0xEE; body.len()];
-        let segments = calculate_segments(body.len() as u64, 4, &output_path);
-        for seg in &segments {
-            let start = seg.start as usize;
-            let end = seg.end as usize;
-            write_stub_part(&seg.path, &foreign_body[start..=end]);
-        }
-        let foreign_identity = ResumeIdentity::new(
-            "https://example.com/a-completely-different-video.mp4",
-            body.len() as u64,
-            4,
-        );
-        write_sidecar(&sidecar_path(&output_path), &foreign_identity)
-            .await
-            .expect("write sidecar");
+        leave_earlier_session(
+            &output_path,
+            &foreign_body,
+            ResumeIdentity::new(
+                "https://example.com/a-completely-different-video.mp4",
+                body.len() as u64,
+                4,
+            ),
+        )
+        .await;
 
         let engine = DownloadEngine::new(DownloadConfig {
             segments: 4,
@@ -2948,19 +3442,15 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let output_path = tmp.path().join("out.mp4");
 
-        // Fully-correct, fully-matching parts + sidecar — the "everything
-        // lines up" case that would normally resume for free (see the
-        // matching-identity test above).
-        let segments = calculate_segments(body.len() as u64, 4, &output_path);
-        for seg in &segments {
-            let start = seg.start as usize;
-            let end = seg.end as usize;
-            write_stub_part(&seg.path, &body[start..=end]);
-        }
-        let identity = ResumeIdentity::new(&base_url, body.len() as u64, 4);
-        write_sidecar(&sidecar_path(&output_path), &identity)
-            .await
-            .expect("write sidecar");
+        // A fully matching sidecar and download file — the "everything lines
+        // up" case that would otherwise resume — whose bytes are wrong, so
+        // trusting them would show.
+        leave_earlier_session(
+            &output_path,
+            &vec![0xEE; body.len()],
+            ResumeIdentity::new(&base_url, body.len() as u64, 4),
+        )
+        .await;
 
         let engine = DownloadEngine::new(DownloadConfig {
             segments: 4,
@@ -4158,9 +4648,9 @@ exit 1\n",
             async move { engine.download(&url, &output_path, tx).await }
         });
 
-        // The merge is the only thing that creates either path, so their
-        // appearance marks it as genuinely under way — in this build (temp)
-        // and in the pre-fix one (straight to the output).
+        // Either path appearing marks the download as under way: the
+        // download file exists from its start (PERF-2), and the pre-fix
+        // merge wrote straight to the output.
         let started = tokio::time::timeout(Duration::from_secs(60), async {
             while !merge_temp.exists() && !output_path.exists() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -4260,6 +4750,66 @@ exit 1\n",
             "yt-dlp kept running after the download task was aborted — \
              pause/cancel does not stop the transfer"
         );
+    }
+
+    /// The CLI's engine (the default) leaves yt-dlp in the caller's process
+    /// group, where a terminal's Ctrl+C reaches it; only the queue's
+    /// (`with_ytdlp_process_group`) makes it lead a group of its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_queue_engine_gives_ytdlp_its_own_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid_file = tmp.path().join("pid");
+        let stub = tmp.path().join("fake-yt-dlp.sh");
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\necho $$ > {}\nsleep 5\n", pid_file.display()),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+
+        for (engine, own_group) in [
+            (DownloadEngine::default(), false),
+            (DownloadEngine::default().with_ytdlp_process_group(), true),
+        ] {
+            let _ = std::fs::remove_file(&pid_file);
+            let engine = engine.with_ytdlp_program(stub.to_str().expect("utf-8 stub path"));
+            let output_path = tmp.path().join("out.mp4");
+            let (tx, _rx) = mpsc::channel::<DownloadProgress>(64);
+            let handle = tokio::spawn(async move {
+                engine
+                    .download_via_ytdlp(
+                        "https://example.com/watch?v=test123",
+                        None,
+                        &OutputFormat::Best,
+                        &output_path,
+                        tx,
+                    )
+                    .await
+            });
+            let pid = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let read = std::fs::read_to_string(&pid_file).unwrap_or_default();
+                    if let Ok(pid) = read.trim().parse::<libc::pid_t>() {
+                        return pid;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("stub yt-dlp never started");
+
+            let group = unsafe { libc::getpgid(pid) };
+            handle.abort();
+            if own_group {
+                assert_eq!(group, pid, "yt-dlp doesn't lead its own group");
+            } else {
+                assert_eq!(group, unsafe { libc::getpgrp() }, "yt-dlp left our group");
+            }
+        }
     }
 }
 
@@ -4404,20 +4954,14 @@ mod resume_validator_tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let out = tmp.path().join("file.bin");
 
-        // The earlier session: half of every part of the OLD file, and the
-        // identity those parts were written under (no validators known).
-        let segments = calculate_segments(old.len() as u64, 4, &out);
-        for s in &segments {
-            let half = (s.size / 2) as usize;
-            let start = s.start as usize;
-            std::fs::write(&s.path, &old[start..start + half]).expect("part");
-        }
-        write_sidecar(
-            &sidecar_path(&out),
-            &ResumeIdentity::new(&url, old.len() as u64, 4),
+        // The earlier session: the OLD file, half of every segment counted
+        // as written, under the identity it had (no validators known).
+        super::tests::leave_earlier_session(
+            &out,
+            &old,
+            ResumeIdentity::new(&url, old.len() as u64, 4),
         )
-        .await
-        .expect("sidecar");
+        .await;
 
         let saved = download(&engine(), &url, &out).await.expect("download");
 
@@ -4485,5 +5029,334 @@ mod resume_validator_tests {
                 .all(|v| !v.starts_with("W/") && v.ends_with("GMT")),
             "{sent:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod throttle_and_cap_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// Serves `body` as `video/mp4` after `delay`, honouring `Range` when
+    /// `ranges`. Request `n` (from 0) gets a `429` with the extra header
+    /// lines `throttle(n)` instead, when that is `Some`. Returns the URL and
+    /// the most requests ever in flight at once.
+    async fn spawn_server(
+        body: Vec<u8>,
+        delay: Duration,
+        ranges: bool,
+        throttle: fn(usize) -> Option<&'static str>,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = Arc::new(body);
+        let (count, active, peak) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let peak_out = Arc::clone(&peak);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (body, count, active, peak) = (
+                    Arc::clone(&body),
+                    Arc::clone(&count),
+                    Arc::clone(&active),
+                    Arc::clone(&peak),
+                );
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    let last = body.len() - 1;
+                    let range = String::from_utf8_lossy(&request)
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range: bytes="))
+                        .and_then(|l| {
+                            let (a, b) = l[13..].trim().split_once('-')?;
+                            Some((a.parse().ok()?, b.parse().unwrap_or(last).min(last)))
+                        });
+                    let (head, slice) = match (throttle(n), range) {
+                        (Some(extra), _) => (
+                            format!("HTTP/1.1 429 Too Many Requests\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"),
+                            &body[0..0],
+                        ),
+                        (None, Some((start, end))) if ranges => (
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+                                body.len(),
+                                end - start + 1
+                            ),
+                            &body[start..=end],
+                        ),
+                        _ => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            ),
+                            &body[..],
+                        ),
+                    };
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                    let _ = socket.flush().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (format!("http://{addr}/clip.mp4"), peak_out)
+    }
+
+    fn engine(segments: usize) -> DownloadEngine {
+        DownloadEngine::new(DownloadConfig {
+            segments,
+            retry_attempts: 2,
+            retry_delay: Duration::from_millis(5),
+            request_delay: Duration::from_millis(1),
+            ..Default::default()
+        })
+    }
+
+    async fn run(engine: DownloadEngine, url: &str, dir: &Path) -> Result<PathBuf> {
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        engine
+            .with_protected_dir(&dir.join("data"))
+            .download(url, &dir.join("out.mp4"), tx)
+            .await
+    }
+
+    #[tokio::test]
+    async fn segments_never_exceed_the_hosts_connection_cap() {
+        // 12 MiB: calculate_segments' 4-segment bracket.
+        let body: Vec<u8> = (0..12 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let (url, peak) =
+            spawn_server(body.clone(), Duration::from_millis(300), true, |_| None).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let saved = run(engine(4).with_host_connection_cap(2), &url, dir.path())
+            .await
+            .expect("download");
+
+        assert_eq!(std::fs::read(saved).expect("output"), body);
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "four segments, cap two");
+    }
+
+    #[tokio::test]
+    async fn a_throttled_probe_is_retried_instead_of_handed_to_ytdlp() {
+        let (url, _) = spawn_server(vec![1; 64], Duration::ZERO, true, |n| {
+            (n == 0).then_some("Retry-After: 0\r\n")
+        })
+        .await;
+        let title = engine(4).direct_download_title(&url).await;
+        assert_eq!(title.as_deref(), Some("clip"));
+    }
+
+    #[tokio::test]
+    async fn a_throttled_single_connection_download_waits_and_finishes() {
+        let body = vec![9u8; 4096];
+        // Request 0 is the probe; request 1 is the download itself.
+        let (url, _) = spawn_server(body.clone(), Duration::ZERO, false, |n| {
+            (n == 1).then_some("")
+        })
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let saved = run(engine(4), &url, dir.path()).await.expect("download");
+
+        assert_eq!(std::fs::read(saved).expect("output"), body);
+    }
+
+    #[test]
+    fn jitter_adds_at_most_a_quarter() {
+        let base = Duration::from_millis(800);
+        for _ in 0..100 {
+            let wait = jittered(base);
+            assert!(base <= wait && wait <= base + base / 4, "{wait:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod download_file_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// Serves `body` with `Range` support, in 32 KiB pieces `pause` apart.
+    /// Counts the bytes requested (the ranges asked for).
+    async fn spawn_slow_server(body: Vec<u8>, pause: Duration) -> (String, Arc<AtomicU64>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (body, sent) = (Arc::new(body), Arc::new(AtomicU64::new(0)));
+        let sent_out = Arc::clone(&sent);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (body, sent) = (Arc::clone(&body), Arc::clone(&sent));
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let last = body.len() - 1;
+                    let (start, end) = String::from_utf8_lossy(&request)
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range: bytes="))
+                        .and_then(|l| {
+                            let (a, b) = l[13..].trim().split_once('-')?;
+                            Some((a.parse().ok()?, b.parse().unwrap_or(last).min(last)))
+                        })
+                        .unwrap_or((0, last));
+                    sent.fetch_add((end - start + 1) as u64, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        end - start + 1
+                    );
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for piece in body[start..=end].chunks(32 * 1024) {
+                        if socket.write_all(piece).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(pause).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/clip.mp4"), sent_out)
+    }
+
+    fn body() -> Vec<u8> {
+        // 12 MiB: four segments.
+        (0..12 * 1024 * 1024u32).map(|i| (i % 253) as u8).collect()
+    }
+
+    fn engine() -> DownloadEngine {
+        DownloadEngine::new(DownloadConfig {
+            segments: 4,
+            retry_attempts: 2,
+            retry_delay: Duration::from_millis(5),
+            request_delay: Duration::from_millis(1),
+            ..Default::default()
+        })
+    }
+
+    async fn download(url: &str, output: &Path) -> Result<PathBuf> {
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        engine().download(url, output, tx).await
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// PERF-2: segments write into one full-size file; nothing is merged.
+    #[tokio::test]
+    async fn segments_write_into_one_file_without_part_files() {
+        let body = body();
+        // About 2 s per segment.
+        let (url, _) = spawn_slow_server(body.clone(), Duration::from_millis(20)).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = tmp.path().join("out.mp4");
+
+        let run = tokio::spawn({
+            let (url, output) = (url.clone(), output.clone());
+            async move { download(&url, &output).await }
+        });
+        while !merging_temp_path(&output).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            names(tmp.path()),
+            vec!["out.mp4.merging", "out.mp4.rustloader-resume"],
+            "mid-download"
+        );
+        assert_eq!(
+            std::fs::metadata(merging_temp_path(&output))
+                .expect("download file")
+                .len(),
+            body.len() as u64
+        );
+
+        let saved = run.await.expect("join").expect("download");
+        assert_eq!(std::fs::read(&saved).expect("output"), body);
+        assert_eq!(names(tmp.path()), vec!["out.mp4"]);
+    }
+
+    /// A paused download (its future dropped) keeps the progress saved in
+    /// the sidecar, and the next run fetches only the rest.
+    #[tokio::test]
+    async fn a_paused_download_resumes_from_its_saved_progress() {
+        let body = body();
+        // About 4 s per segment; paused after 2.5 s, past two progress saves.
+        let (url, sent) = spawn_slow_server(body.clone(), Duration::from_millis(40)).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = tmp.path().join("out.mp4");
+
+        let paused =
+            tokio::time::timeout(Duration::from_millis(2500), download(&url, &output)).await;
+        assert!(paused.is_err(), "still running when paused");
+        let saved = read_sidecar(&sidecar_path(&output)).await.expect("sidecar");
+        let kept: u64 = saved.written().iter().sum();
+        assert!(kept > 0, "progress was saved");
+
+        let before = sent.load(Ordering::SeqCst);
+        let done = download(&url, &output).await.expect("resumed download");
+        assert_eq!(std::fs::read(&done).expect("output"), body);
+        let asked = sent.load(Ordering::SeqCst) - before;
+        assert_eq!(
+            asked,
+            body.len() as u64 - kept + 1,
+            "asked for the rest, plus the probe's byte, after keeping {kept}"
+        );
+    }
+
+    /// Part files from a version that kept one file per segment are not
+    /// mistaken for progress: the download starts over and comes out whole.
+    #[tokio::test]
+    async fn part_files_from_an_older_version_are_discarded() {
+        let body = body();
+        let (url, _) = spawn_slow_server(body.clone(), Duration::ZERO).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = tmp.path().join("out.mp4");
+        for segment in calculate_segments(body.len() as u64, 4, &output) {
+            std::fs::write(&segment.path, vec![0xEE; (segment.size / 2) as usize]).expect("part");
+        }
+        let v3 =
+            serde_json::to_string(&ResumeIdentity::new(&url, body.len() as u64, 4)).expect("json");
+        let v2 = v3
+            .replace("\"schema_version\":3", "\"schema_version\":2")
+            .replace(",\"written\":[]", "");
+        assert_ne!(v2, v3, "made a schema 2 sidecar");
+        std::fs::write(sidecar_path(&output), v2).expect("old sidecar");
+
+        let done = download(&url, &output).await.expect("download");
+        assert_eq!(std::fs::read(&done).expect("output"), body);
+        assert_eq!(names(tmp.path()), vec!["out.mp4"]);
     }
 }

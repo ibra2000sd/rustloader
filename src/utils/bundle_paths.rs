@@ -52,6 +52,16 @@ pub fn try_app_support_dir() -> Result<PathBuf, String> {
     Ok(APP_SUPPORT_DIR.get_or_init(|| dir).clone())
 }
 
+/// The data directory, checked as [`try_app_support_dir`] checks it, but only
+/// if it already exists: looking must not create it (the CLI never does).
+pub fn existing_app_support_dir() -> Option<PathBuf> {
+    if let Some(dir) = APP_SUPPORT_DIR.get() {
+        return Some(dir.clone());
+    }
+    app_support_location().filter(|dir| dir.is_dir())?;
+    try_app_support_dir().ok()
+}
+
 /// Where the data directory belongs, without creating or checking it.
 fn app_support_location() -> Option<PathBuf> {
     dirs::preference_dir()

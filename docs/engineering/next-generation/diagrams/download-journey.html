@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Downloading a file with Rustloader today</title>
+  <!-- Font source: system. No font link and no remote assets: this file makes no network requests. -->
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #f5f5f5;
+      --color-ink: #2d3142;
+      --color-muted: #4f5d75;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink); padding: 3rem 2rem; }
+    .frame { max-width: 1240px; margin: 0 auto; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; margin-bottom: 1.5rem; }
+    .scroll { overflow-x: auto; }
+    svg { width: 100%; min-width: 1200px; display: block; }
+    .notes { margin-top: 1.25rem; font-size: 0.8rem; line-height: 1.5; color: var(--color-muted); max-width: 72ch; }
+    .notes p + p { margin-top: 0.5rem; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">User journey · today</p>
+    <h1>Downloading a file with Rustloader today</h1>
+    <div class="scroll">
+    <svg viewBox="0 0 1200 544" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="download-journey-title download-journey-desc">
+      <title id="download-journey-title">Downloading a file with Rustloader today</title>
+      <desc id="download-journey-desc">User journey of one person downloading a direct file or a media page with Rustloader, across five stages from handing over a link to using the file, with a sentiment dip at the moment the download starts.</desc>
+      <defs>
+        <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+          <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
+        </pattern>
+        <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+        <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+      </defs>
+
+      <rect x="0" y="0" width="1200" height="544" fill="#f5f5f5"/>
+      <rect x="0" y="0" width="1200" height="544" fill="url(#dots)" opacity="0.55"/>
+      <text x="164" y="40" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">STAGE 1</text>
+      <text x="164" y="60" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Hand over a link</text>
+      <text x="388" y="40" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">STAGE 2</text>
+      <text x="388" y="60" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Wait for the check</text>
+      <text x="612" y="40" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">STAGE 3</text>
+      <text x="612" y="60" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Start</text>
+      <text x="836" y="40" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">STAGE 4</text>
+      <text x="836" y="60" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Watch it run</text>
+      <text x="1060" y="40" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">STAGE 5</text>
+      <text x="1060" y="60" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Use the file</text>
+      <line x1="64" y1="100" x2="1160" y2="100" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="56" y="104" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end" letter-spacing="0.10em">HIGH</text>
+      <line x1="64" y1="180" x2="1160" y2="180" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="56" y="184" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end" letter-spacing="0.10em">NEUTRAL</text>
+      <line x1="64" y1="260" x2="1160" y2="260" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="56" y="264" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end" letter-spacing="0.10em">LOW</text>
+      <polyline points="164,140 388,180" fill="none" stroke="#4f5d75" stroke-width="1.5" stroke-linejoin="round"/>
+      <polyline points="388,180 612,220" fill="none" stroke="#bf4520" stroke-width="1.5" stroke-linejoin="round"/>
+      <polyline points="612,220 836,140 1060,100" fill="none" stroke="#4f5d75" stroke-width="1.5" stroke-linejoin="round"/>
+      <circle cx="164" cy="140" r="5" fill="#4f5d75"/>
+      <circle cx="388" cy="180" r="5" fill="#4f5d75"/>
+      <circle cx="612" cy="220" r="5" fill="#bf4520"/>
+      <circle cx="836" cy="140" r="5" fill="#4f5d75"/>
+      <circle cx="1060" cy="100" r="5" fill="#4f5d75"/>
+      <line x1="64" y1="280" x2="1160" y2="280" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line x1="64" y1="376" x2="1160" y2="376" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <line x1="64" y1="424" x2="1160" y2="424" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="56" y="328" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end" letter-spacing="0.14em">ACTIONS</text>
+      <text x="72" y="404" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end" letter-spacing="0.14em">TOUCHPOINTS</text>
+      <text x="56" y="452" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="end" letter-spacing="0.14em">SYSTEM</text>
+      <text x="164" y="300" fill="#2d3142" font-size="12" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Paste a link, press Enter</text>
+      <text x="164" y="404" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">URL field · extension</text>
+      <text x="164" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">loopback bridge for the extension</text>
+      <text x="388" y="300" fill="#2d3142" font-size="12" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Wait while it is checked</text>
+      <text x="388" y="404" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Download button · status line</text>
+      <text x="388" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">one ranged probe; yt-dlp for pages</text>
+      <text x="612" y="300" fill="#2d3142" font-size="12" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Press Download</text>
+      <text x="612" y="404" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">status line · Active Downloads</text>
+      <text x="612" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">queues it within max_concurrent</text>
+      <text x="836" y="300" fill="#2d3142" font-size="12" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Watch, pause or resume</text>
+      <text x="836" y="404" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">download row · progress bar</text>
+      <text x="836" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">segments write in place; resumable</text>
+      <text x="1060" y="300" fill="#2d3142" font-size="12" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Open the file or folder</text>
+      <text x="1060" y="404" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Open File · Show in Folder · History</text>
+      <text x="1060" y="452" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">files it under &lt;folder&gt;/Rustloader</text>
+      <rect x="520" y="312" width="184" height="16" rx="2" fill="rgba(191,69,32,0.08)" stroke="rgba(191,69,32,0.50)" stroke-width="0.8" stroke-dasharray="3,3"/>
+      <text x="612" y="324" fill="#bf4520" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.02em">LIST BELOW THE FOLD AT 900×600</text>
+      <line x1="40" y1="488" x2="1160" y2="488" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="504" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LEGEND</text>
+      <line x1="40" y1="520" x2="56" y2="520" stroke="#4f5d75" stroke-width="1.5"/>
+      <circle cx="48" cy="520" r="3" fill="#4f5d75"/>
+      <text x="64" y="524" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Sentiment curve</text>
+      <line x1="220" y1="520" x2="236" y2="520" stroke="#bf4520" stroke-width="1.5"/>
+      <circle cx="228" cy="520" r="3" fill="#bf4520"/>
+      <text x="244" y="524" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Trough stage</text>
+      <rect x="384" y="516" width="16" height="8" rx="2" fill="rgba(191,69,32,0.08)" stroke="rgba(191,69,32,0.50)" stroke-width="0.8" stroke-dasharray="3,3"/>
+      <text x="408" y="524" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Pain marker</text>
+    </svg>
+    </div>
+    <div class="notes"><p>One persona: someone downloading a direct file or a media page with the desktop app at its default 900×600 window. Behaviour verified in the source and by <code>tests/gui_headless.rs</code> on 2026-12-01; the sentiment levels are an assessment of that behaviour, not user research. The dip: at 900×600 the new download row starts below the fold until the page is scrolled. Since UI-04 (fixed 2026-12-01) the URL stays in the field until the download is queued, so a failed start can be retried. Direct files cost one ranged probe before they start; media pages wait for yt-dlp's extraction (seconds).</p>
+<p>Not covered yet: BitTorrent and scheduled downloads (planned; see target-architecture.html), playlists and subtitles in the GUI.</p></div>
+  </div>
+</body>
+</html>

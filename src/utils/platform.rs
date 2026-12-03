@@ -136,6 +136,12 @@ pub fn bundled_bin_dir() -> Option<PathBuf> {
 
 /// Returns the path to yt-dlp executable
 pub fn ytdlp_path() -> Option<PathBuf> {
+    // 0. A verified update the user installed (Settings › Updates).
+    #[cfg(target_os = "macos")]
+    if let Some(update) = crate::utils::engine_update::in_use() {
+        return Some(update.executable.clone());
+    }
+
     // 1. Check if bundled (relative to executable)
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {

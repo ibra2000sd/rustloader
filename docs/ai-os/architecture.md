@@ -70,10 +70,12 @@ content_type)`:
 3. **Direct media with range support** → **native segmented engine**:
    `calculate_segments()` splits the byte range; segments download in parallel
    (`buffer_unordered(config.segments)`), each issuing `Range: bytes=start-end`
-   and writing a `.partN` file; an aggregator emits `DownloadProgress` ~every 1s;
+   and writing at its own offset of one preallocated `<out>.merging` file
+   (PERF-2, ADR 0005), with each segment's progress saved in the resume sidecar
+   once a second; an aggregator emits `DownloadProgress` ~every 1s;
    a **stall watchdog** classifies no-forward-progress as `DownloadStatus::Stalled`
-   (notify-only, no recovery); on success `merge_segments` concatenates and
-   `cleanup_segments` deletes the parts.
+   (notify-only, no recovery); on success the file is renamed to `<out>`. Every
+   connection takes a per-host slot first (AUD-03b, at most 32 per host).
 
 **Progress contract** (`downloader/progress.rs`): `DownloadProgress { total_bytes,
 downloaded_bytes, speed: f64, eta: Option<Duration>, status, segments_completed,
@@ -121,7 +123,10 @@ resume work (see backlog `F-DL-003`).
 - **`utils/platform.rs`, `utils/bundle_paths.rs`, `utils/depcheck.rs`**: locate
   bundled/system binaries (yt-dlp, ffprobe) per OS; this is the precedent any
   future external-binary integration (e.g. aria2) must mirror.
-- **`utils/organizer.rs`, `utils/metadata.rs`**: quality-based file organization.
+- **`utils/organizer.rs`, `utils/metadata.rs`**: quality-based file organization,
+  and the download directory contract (I-13): a task is written in
+  `<library>/Temp/<task id>/` (`staged_output_path`), then moved into the
+  library's `Videos`/`Audio` tree without overwriting anything.
 - **`utils/error.rs` — `RustloaderError`**: `YtDlpNotFound`, `ExtractionError`,
   `DownloadError`, `NetworkError`, `IoError`, `DatabaseError`, `SerializationError`,
   `InvalidUrl`, `TaskNotFound`, `OperationFailed`.

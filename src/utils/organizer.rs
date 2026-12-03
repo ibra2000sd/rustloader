@@ -90,6 +90,99 @@ fn floor_char_boundary(s: &str, max: usize) -> usize {
     cut
 }
 
+/// The library for downloads saved to `folder`: `<folder>/Rustloader`, or
+/// `folder` itself when it is already named `Rustloader` (never
+/// `Rustloader/Rustloader`). Finished files go to its `Videos`/`Audio`
+/// trees, in-flight ones to its `Temp` (see [`staged_output_path`]).
+pub fn library_root(folder: &Path) -> PathBuf {
+    let folder = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    if folder.file_name() == Some("Rustloader".as_ref()) {
+        folder.to_path_buf()
+    } else {
+        folder.join("Rustloader")
+    }
+}
+
+/// Where a download is written while it is in flight: `chosen` (the folder
+/// the user picked, joined with the file name) becomes
+/// `<library>/Temp/<task id>/<file name>`.
+///
+/// Every unfinished file is written beside that path: yt-dlp puts its
+/// `.part`, `.ytdl`, fragments and ffmpeg intermediates next to an absolute
+/// `-o` (and ignores `--paths` then), and the native engine keys its
+/// download file, `.part0` and resume sidecar to it. So nothing unfinished
+/// lands in the user's folder, and two downloads with the same name never
+/// share in-flight files. `None` when `task_id` isn't one plain name or
+/// `chosen` has no file name.
+pub fn staged_output_path(chosen: &Path, task_id: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(task_id).components();
+    let single_name = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == task_id
+    );
+    if !single_name {
+        return None;
+    }
+    let name = chosen.file_name()?;
+    let folder = chosen.parent().unwrap_or_else(|| Path::new(""));
+    Some(library_root(folder).join("Temp").join(task_id).join(name))
+}
+
+/// The library of a path made by [`staged_output_path`] for this task, or
+/// `None` for any other path (a download queued before staging existed keeps
+/// its files where they are).
+pub fn staged_library_root(path: &Path, task_id: &str) -> Option<PathBuf> {
+    let task_dir = path.parent()?;
+    let temp = task_dir.parent()?;
+    if task_dir.file_name()? != task_id || temp.file_name()? != "Temp" {
+        return None;
+    }
+    temp.parent().map(Path::to_path_buf)
+}
+
+/// Move `from` to `to` unless something is already at `to`
+/// (`AlreadyExists`). A hard link refuses an existing target atomically; a
+/// file system without hard links falls back to [`rename_into_claim`].
+async fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::hard_link(from, to).await {
+        Ok(()) => {
+            match fs::remove_file(from).await {
+                Ok(()) => Ok(()),
+                // Already gone: `to` is the only copy now.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => {
+                    // One file in one place: undo the link rather than keep two.
+                    let _ = fs::remove_file(to).await;
+                    Err(e)
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => rename_into_claim(from, to).await,
+    }
+}
+
+/// For file systems without hard links (FAT, exFAT, some network shares):
+/// claim `to` by creating it, which fails if anything is there, then rename
+/// over the claim, which is ours. A plain rename would replace a file that
+/// appeared after any check.
+async fn rename_into_claim(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .await?;
+    let moved = fs::rename(from, to).await;
+    if moved.is_err() {
+        let _ = fs::remove_file(to).await;
+    }
+    moved
+}
+
 impl FileOrganizer {
     /// Initialize organizer with user settings
     pub async fn new(settings: OrganizationSettings) -> Result<Self> {
@@ -165,6 +258,32 @@ impl FileOrganizer {
 
         eprintln!("✅ [ORGANIZER] Directory structure created and verified successfully");
         Ok(())
+    }
+
+    /// This organizer with its tree in the folder `file` was saved to (UI-03),
+    /// so the user's Download Location is honoured, and a change to it applies
+    /// to the next download. The default location gives the documented
+    /// `~/Downloads/Rustloader`; a folder already named `Rustloader` is the
+    /// tree itself.
+    pub fn rooted_beside(&self, file: &Path) -> Self {
+        Self {
+            base_dir: library_root(file.parent().unwrap_or_else(|| Path::new(""))),
+            settings: self.settings.clone(),
+        }
+    }
+
+    /// [`rooted_beside`](Self::rooted_beside) for a task's finished file: a
+    /// staged download (`<root>/Temp/<task id>/<file>`) is organized into
+    /// `<root>`; a download queued before staging existed, into the tree
+    /// beside it as before.
+    pub fn rooted_for(&self, file: &Path, task_id: &str) -> Self {
+        match staged_library_root(file, task_id) {
+            Some(base_dir) => Self {
+                base_dir,
+                settings: self.settings.clone(),
+            },
+            None => self.rooted_beside(file),
+        }
     }
 
     /// Determine target directory for a download
@@ -299,28 +418,33 @@ impl FileOrganizer {
         ) {
             anyhow::bail!("refusing to organize into a path outside {target_dir:?}: {filename:?}");
         }
-        let target_path = target_dir.join(&filename);
+        eprintln!(
+            "📦 [ORGANIZER] Target path: {:?}",
+            target_dir.join(&filename)
+        );
 
-        eprintln!("📦 [ORGANIZER] Target path: {:?}", target_path);
-
-        // Check if file already exists
-        if target_path.exists() {
-            eprintln!("⚠️  [ORGANIZER] File already exists, adding timestamp");
-            let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
-            let target_path = target_dir.join(format!("{}_{}", timestamp, filename));
-            fs::rename(temp_path, &target_path)
-                .await
-                .context("Failed to move file to organized location")?;
-            return Ok(target_path);
+        // A taken name gets a timestamp, then a number as well, and the move
+        // itself refuses an existing file, so downloads finishing together
+        // never overwrite one another.
+        let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+        for n in 0..1000 {
+            let target_path = match n {
+                0 => target_dir.join(&filename),
+                1 => target_dir.join(format!("{timestamp}_{filename}")),
+                n => target_dir.join(format!("{timestamp}_{n}_{filename}")),
+            };
+            match move_no_clobber(temp_path, &target_path).await {
+                Ok(()) => {
+                    eprintln!("✅ [ORGANIZER] File organized successfully");
+                    return Ok(target_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).context("Failed to move file to organized location");
+                }
+            }
         }
-
-        // Move file atomically
-        fs::rename(temp_path, &target_path)
-            .await
-            .context("Failed to move file to organized location")?;
-
-        eprintln!("✅ [ORGANIZER] File organized successfully");
-        Ok(target_path)
+        anyhow::bail!("no free name for {filename:?} in {target_dir:?}")
     }
 
     /// Determine video quality tier from quality string
@@ -606,6 +730,45 @@ mod tests {
         assert_eq!(tokio::fs::read(&organized).await.expect("read"), b"media");
     }
 
+    /// UI-03: a download saved to a chosen folder is organized inside that
+    /// folder, not in the OS Downloads folder.
+    #[tokio::test]
+    async fn downloads_are_organized_inside_the_folder_they_were_saved_to() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let elsewhere = FileOrganizer {
+            base_dir: temp.path().join("not-here"),
+            settings: OrganizationSettings::default(),
+        };
+        let chosen = temp.path().join("Media");
+        tokio::fs::create_dir(&chosen).await.expect("mkdir");
+        let saved = chosen.join("clip.mp4");
+        tokio::fs::write(&saved, b"media").await.expect("write");
+        let video = VideoInfo {
+            title: "clip".to_string(),
+            url: "https://example.com/v".to_string(),
+            ..Default::default()
+        };
+
+        let organized = elsewhere
+            .rooted_beside(&saved)
+            .organize_file(&saved, &video, "1080p", &ContentType::Video)
+            .await
+            .expect("organize");
+
+        assert!(
+            organized.starts_with(chosen.join("Rustloader").join("Videos")),
+            "{organized:?}"
+        );
+        assert_eq!(tokio::fs::read(&organized).await.expect("read"), b"media");
+        assert!(!temp.path().join("not-here").exists());
+        let tree = temp.path().join("Rustloader");
+        assert_eq!(
+            elsewhere.rooted_beside(&tree.join("clip.mp4")).base_dir,
+            tree,
+            "a folder already named Rustloader is not nested again"
+        );
+    }
+
     #[test]
     fn hostile_quality_strings_stay_inside_the_name() {
         let organizer = FileOrganizer {
@@ -878,5 +1041,166 @@ mod tests {
             FileOrganizer::extract_video_id("https://www.youtube.com/watch?v=abc123&list=xyz"),
             Some("abc123")
         );
+    }
+
+    // ============================================================
+    // DIRECTORY CONTRACT
+    // In flight: `<library>/Temp/<task id>/`; finished: the library's
+    // Videos/Audio trees; the library follows the folder the user chose.
+    // ============================================================
+
+    #[test]
+    fn staged_paths_follow_the_chosen_folder() {
+        let id = "7d3f2c1e-0000-4000-8000-000000000001";
+        let staged = |chosen: &str| staged_output_path(Path::new(chosen), id);
+        assert_eq!(
+            staged("/Users/u/Downloads/clip.mp4"),
+            Some(PathBuf::from(format!(
+                "/Users/u/Downloads/Rustloader/Temp/{id}/clip.mp4"
+            )))
+        );
+        // Another folder gets its own library.
+        assert_eq!(
+            staged("/Volumes/Media/clip.mp4"),
+            Some(PathBuf::from(format!(
+                "/Volumes/Media/Rustloader/Temp/{id}/clip.mp4"
+            )))
+        );
+        // A folder already named Rustloader is the library: no nesting.
+        assert_eq!(
+            staged("/Users/u/Downloads/Rustloader/clip.mp4"),
+            Some(PathBuf::from(format!(
+                "/Users/u/Downloads/Rustloader/Temp/{id}/clip.mp4"
+            )))
+        );
+        // A bare name is relative to the working folder, as before.
+        assert_eq!(
+            staged("clip.mp4"),
+            Some(PathBuf::from(format!("./Rustloader/Temp/{id}/clip.mp4")))
+        );
+        let path = staged("/Volumes/Media/clip.mp4").expect("staged");
+        assert_eq!(
+            staged_library_root(&path, id),
+            Some(PathBuf::from("/Volumes/Media/Rustloader"))
+        );
+    }
+
+    /// A task id must be one plain name, so its folder can't climb out of
+    /// `Temp` or land anywhere else.
+    #[test]
+    fn staged_paths_refuse_ids_that_are_not_one_name() {
+        let chosen = Path::new("/d/clip.mp4");
+        for id in ["", ".", "..", "../x", "a/b", "/abs", "a/", "./a"] {
+            assert_eq!(staged_output_path(chosen, id), None, "{id:?}");
+        }
+        assert_eq!(staged_output_path(Path::new("/"), "id"), None);
+        assert_eq!(staged_output_path(Path::new("/d/.."), "id"), None);
+    }
+
+    /// Only this task's own staging folder counts: not another task's, and
+    /// not a download queued before staging existed (in the chosen folder).
+    #[test]
+    fn only_a_tasks_own_staging_folder_is_recognized() {
+        let library = Path::new("/d/Rustloader");
+        let file = library.join("Temp").join("task-a").join("clip.mp4");
+        assert_eq!(
+            staged_library_root(&file, "task-a"),
+            Some(library.to_path_buf())
+        );
+        assert_eq!(staged_library_root(&file, "task-b"), None);
+        assert_eq!(
+            staged_library_root(Path::new("/d/clip.mp4"), "task-a"),
+            None
+        );
+        assert_eq!(
+            staged_library_root(Path::new("/d/Temp/clip.mp4"), "Temp"),
+            None
+        );
+    }
+
+    /// A finished staged download is organized into its own library — not
+    /// into a `Rustloader` tree inside its temporary folder.
+    #[test]
+    fn a_staged_download_is_organized_into_its_library() {
+        let elsewhere = FileOrganizer {
+            base_dir: PathBuf::from("/not-here"),
+            settings: OrganizationSettings::default(),
+        };
+        let staged =
+            staged_output_path(Path::new("/Volumes/Media/clip.mp4"), "t1").expect("staged");
+        assert_eq!(
+            elsewhere.rooted_for(&staged, "t1").base_dir,
+            PathBuf::from("/Volumes/Media/Rustloader")
+        );
+        // A download queued before staging: the tree beside it, as before.
+        assert_eq!(
+            elsewhere
+                .rooted_for(Path::new("/Volumes/Media/clip.mp4"), "t1")
+                .base_dir,
+            PathBuf::from("/Volumes/Media/Rustloader")
+        );
+    }
+
+    /// The fallback for file systems without hard links moves into a free
+    /// name, and refuses a taken one without touching either file.
+    #[tokio::test]
+    async fn the_no_hard_link_fallback_never_replaces_a_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let from = temp.path().join("finished.mp4");
+        let taken = temp.path().join("taken.mp4");
+        let free = temp.path().join("free.mp4");
+        tokio::fs::write(&from, "new").await.expect("write");
+        tokio::fs::write(&taken, "old").await.expect("write");
+
+        let refused = rename_into_claim(&from, &taken).await.expect_err("taken");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            tokio::fs::read_to_string(&taken).await.expect("read"),
+            "old"
+        );
+        assert_eq!(tokio::fs::read_to_string(&from).await.expect("read"), "new");
+
+        rename_into_claim(&from, &free).await.expect("free");
+        assert_eq!(tokio::fs::read_to_string(&free).await.expect("read"), "new");
+        assert!(!from.exists());
+    }
+
+    /// Three downloads with one name, finished in the same second: three
+    /// files, none overwritten (the timestamped name was reused before).
+    #[tokio::test]
+    async fn organizing_never_overwrites_an_existing_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let organizer = FileOrganizer {
+            base_dir: temp.path().join("Rustloader"),
+            settings: OrganizationSettings::default(),
+        };
+        let video = VideoInfo {
+            title: "clip".to_string(),
+            url: "https://example.com/v".to_string(),
+            ..Default::default()
+        };
+        let mut organized = Vec::new();
+        for n in 0..3 {
+            let source = temp.path().join(format!("in{n}.mp4"));
+            tokio::fs::write(&source, format!("media {n}"))
+                .await
+                .expect("write");
+            organized.push(
+                organizer
+                    .organize_file(&source, &video, "720p", &ContentType::Video)
+                    .await
+                    .expect("organize"),
+            );
+            assert!(!source.exists(), "moved, not copied");
+        }
+        let distinct: std::collections::HashSet<_> = organized.iter().collect();
+        assert_eq!(distinct.len(), 3, "{organized:?}");
+        for (n, path) in organized.iter().enumerate() {
+            assert_eq!(
+                tokio::fs::read_to_string(path).await.expect("read"),
+                format!("media {n}"),
+                "{path:?}"
+            );
+        }
     }
 }
