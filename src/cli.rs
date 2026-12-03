@@ -228,10 +228,16 @@ pub fn sanitize_filename(title: &str) -> String {
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
             c if c.is_control() => '_',
+            // yt-dlp expands `%(field)s`, `%VAR%` and `$VAR` in the literal
+            // part of its output template, where this title ends up; the
+            // full-width forms look the same and mean nothing to it.
+            '%' => '％',
+            '$' => '＄',
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
+    // Dots and spaces together, so ". .zshrc" can't come out as ".zshrc".
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
         "rustloader_download".to_string()
     } else {
@@ -464,6 +470,14 @@ mod tests {
     fn sanitize_filename_strips_separators() {
         assert_eq!(sanitize_filename("a/b:c?"), "a_b_c_");
         assert_eq!(sanitize_filename("   "), "rustloader_download");
+        // Never a dotfile, however dots and spaces are mixed.
+        assert_eq!(sanitize_filename(". .zshrc"), "zshrc");
+        assert_eq!(sanitize_filename(" ..x. ."), "x");
+        // Nothing yt-dlp's output template would expand.
+        assert_eq!(
+            sanitize_filename("100% $HOME %(id)s %APPDATA%"),
+            "100％ ＄HOME ％(id)s ％APPDATA％"
+        );
     }
 
     #[test]

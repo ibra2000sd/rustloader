@@ -77,7 +77,10 @@ impl CookieConfig {
         let from_browser = from_browser
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let file = file.filter(|p| !p.as_os_str().is_empty());
+        // Absolute: yt-dlp runs from its own private working directory.
+        let file = file
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| std::path::absolute(&p).unwrap_or(p));
         Self { from_browser, file }
     }
 
@@ -110,6 +113,16 @@ impl CookieConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// yt-dlp runs from a private working directory, so a cookies file given
+    /// relative to ours must reach it as an absolute path.
+    #[test]
+    fn a_relative_cookies_file_is_made_absolute() {
+        let c = CookieConfig::new(None, Some(PathBuf::from("cookies.txt")));
+        let file = c.file.expect("set");
+        assert!(file.is_absolute(), "{file:?}");
+        assert!(file.ends_with("cookies.txt"));
+    }
 
     #[test]
     fn default_is_unset_and_emits_nothing() {

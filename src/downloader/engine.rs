@@ -18,7 +18,7 @@ use crate::downloader::resume_guard::{
     read_sidecar, remove_sidecar, sidecar_path, write_sidecar, ResumeIdentity,
 };
 use crate::downloader::segment::{calculate_segments, download_segment, SegmentProgress};
-use crate::extractor::ytdlp::find_aria2c;
+use crate::extractor::ytdlp::{find_aria2c, isolate_ytdlp};
 use crate::utils::OutputFormat;
 use anyhow::Result;
 use futures::stream::{self, StreamExt};
@@ -293,6 +293,8 @@ pub fn build_ytdlp_args(
     args.push("--progress".to_string());
     args.push("-o".to_string());
     args.push(output.to_string());
+    // Everything after `--` is a URL, never an option.
+    args.push("--".to_string());
     args.push(url.to_string());
 
     args
@@ -1082,7 +1084,10 @@ impl DownloadEngine {
         // built from the configured options; with default options this is the
         // historical `-f best --newline --no-warnings --progress -o <out> <url>`.
         debug!("🔧 [YT-DLP] Spawning yt-dlp process...");
-        let out = ytdlp_output_template(output_path);
+        // Absolute: yt-dlp runs from a private working directory, not ours.
+        let out = ytdlp_output_template(
+            &std::path::absolute(output_path).unwrap_or_else(|_| output_path.to_path_buf()),
+        );
         // aria2c is only ever engaged when the caller opted in AND an
         // external aria2c is actually present (I-9: never bundled, detected
         // like any other external tool).
@@ -1111,6 +1116,7 @@ impl DownloadEngine {
         let args = build_ytdlp_args(&opts, url, &out, aria2c_available);
         debug!("🔧 [YT-DLP] Args: {:?}", args);
         let mut cmd = AsyncCommand::new(&self.ytdlp_program);
+        isolate_ytdlp(&mut cmd);
         cmd.args(&args);
         // Pause/cancel stops a download by aborting the task that awaits this
         // future (`queue::manager`'s `join_handle.abort()`); without
@@ -1761,6 +1767,25 @@ fn content_derived_output_path(
     final_url: Option<&str>,
     cd_filename: Option<&str>,
 ) -> PathBuf {
+    let path = pick_output_path(output_path, content_type, final_url, cd_filename);
+    // Whichever step chose the name (the caller's stem comes from a site
+    // title), it must not be one that other programs load by name.
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return path;
+    };
+    match inert_file_name(name.to_string()) {
+        Some(inert) if inert == name => path,
+        Some(inert) => path.with_file_name(inert),
+        None => path.with_file_name("download.bin"),
+    }
+}
+
+fn pick_output_path(
+    output_path: &Path,
+    content_type: Option<&str>,
+    final_url: Option<&str>,
+    cd_filename: Option<&str>,
+) -> PathBuf {
     // 1. Real media container from the Content-Type: keep the caller's name.
     if let Some(ext) = content_type.and_then(extension_for_content_type) {
         return output_path.with_extension(ext);
@@ -1773,8 +1798,12 @@ fn content_derived_output_path(
     // --- Generic binary with no extension hint from type or URL. ---
     let dir = output_path.parent().unwrap_or_else(|| Path::new("."));
 
-    // 3. Server-suggested filename (Content-Disposition), used verbatim.
-    if let Some(name) = cd_filename.and_then(safe_file_component) {
+    // 3. Server-suggested filename (Content-Disposition), used verbatim
+    //    unless other programs would pick it up by name.
+    if let Some(name) = cd_filename
+        .and_then(safe_file_component)
+        .and_then(inert_file_name)
+    {
         return dir.join(name);
     }
     // 4. URL basename, with a `.bin` extension when it carries none.
@@ -1782,6 +1811,7 @@ fn content_derived_output_path(
         .and_then(url_basename)
         .as_deref()
         .and_then(safe_file_component)
+        .and_then(inert_file_name)
     {
         return dir.join(with_bin_extension(&name));
     }
@@ -1833,6 +1863,30 @@ fn safe_file_component(name: &str) -> Option<String> {
         return None;
     }
     Some(base.to_string())
+}
+
+/// A saved name that no other program picks up by name: without leading
+/// dots (shell and tool dotfiles such as `.zshenv`), and never one of the
+/// names yt-dlp loads as configuration — `yt-dlp.conf` from the directory it
+/// runs in or next to its executable, `yt-dlp.conf.txt` from the home folder
+/// — compared the way Windows resolves names (case, trailing dots and
+/// spaces, and a `:stream` suffix all ignored). `None` when nothing is left.
+fn inert_file_name(name: String) -> Option<String> {
+    let name = name.trim_start_matches('.');
+    if name.is_empty() {
+        return None;
+    }
+    let base = name
+        .split(':')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(['.', ' ']);
+    for config in ["yt-dlp.conf", "yt-dlp.conf.txt"] {
+        if base.eq_ignore_ascii_case(config) {
+            return Some(format!("{config}.bin"));
+        }
+    }
+    Some(name.to_string())
 }
 
 /// Append `.bin` unless the name already has a sane (1–5 char alphanumeric)
@@ -2187,6 +2241,7 @@ mod tests {
                 "--progress",
                 "-o",
                 "/tmp/out.mp4",
+                "--",
                 "https://example.com/v",
             ]
         );
@@ -2367,7 +2422,8 @@ mod tests {
             "must not add --downloader when aria2c_available=false: {args:?}"
         );
         // Default options must still produce byte-for-byte the historical
-        // argument list when aria2c isn't available.
+        // argument list when aria2c isn't available, plus the `--` that
+        // keeps the URL from being read as options.
         assert_eq!(
             args,
             vec![
@@ -2378,6 +2434,7 @@ mod tests {
                 "--progress",
                 "-o",
                 "/out.mp4",
+                "--",
                 "URL",
             ]
         );
@@ -3304,6 +3361,119 @@ mod tests {
                 Some("../../etc/passwd"),
             ),
             PathBuf::from("/dl").join("passwd"),
+        );
+    }
+
+    /// A server chooses the saved name for a generic binary. It must never
+    /// become a dotfile (a shell or tool startup file when the download
+    /// folder is the home folder) or `yt-dlp.conf`, which yt-dlp loads from
+    /// the directory it runs in.
+    #[test]
+    fn server_names_never_become_dotfiles_or_ytdlp_config() {
+        let out = Path::new("/d/download.mp4");
+        let generic = Some("application/octet-stream");
+        let name = |cd: Option<&str>, url: &str| {
+            content_derived_output_path(out, generic, Some(url), cd)
+                .file_name()
+                .expect("a name")
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        assert_eq!(name(Some(".zshenv"), "https://h/dl"), "zshenv");
+        assert_eq!(name(Some("..bashrc"), "https://h/dl"), "bashrc");
+        for spelling in [
+            "yt-dlp.conf",
+            "YT-DLP.CONF",
+            "yt-dlp.conf. ",
+            "yt-dlp.conf::$DATA",
+        ] {
+            assert_eq!(
+                name(Some(spelling), "https://h/dl"),
+                "yt-dlp.conf.bin",
+                "{spelling}"
+            );
+        }
+        // yt-dlp also reads ~/yt-dlp.conf.txt as the user's own config.
+        assert_eq!(
+            name(Some("YT-DLP.conf.TXT"), "https://h/dl"),
+            "yt-dlp.conf.txt.bin"
+        );
+        // Only dots: the next naming step takes over.
+        assert_eq!(name(Some("..."), "https://h/dl"), "dl.bin");
+        // The same rules for a name taken from the URL itself.
+        assert_eq!(name(None, "https://h/.bashrc"), "bashrc.bin");
+        assert_eq!(name(None, "https://h/yt-dlp.conf"), "download.conf");
+        assert_eq!(
+            content_derived_output_path(
+                Path::new("/d/yt-dlp.mp4"),
+                generic,
+                Some("https://h/yt-dlp.conf"),
+                None
+            ),
+            Path::new("/d/yt-dlp.conf.bin"),
+            "a link ending in /yt-dlp.conf is titled \"yt-dlp\""
+        );
+        // A title-derived stem gets the same final check.
+        assert_eq!(
+            content_derived_output_path(
+                Path::new("/d/.tmux.mp4"),
+                generic,
+                Some("https://h/x.conf"),
+                None
+            ),
+            Path::new("/d/tmux.conf")
+        );
+        // Ordinary names are untouched.
+        assert_eq!(name(Some("report.pdf"), "https://h/dl"), "report.pdf");
+        assert_eq!(
+            name(Some("Ünïcødé file.zip"), "https://h/dl"),
+            "Ünïcødé file.zip"
+        );
+    }
+
+    /// The yt-dlp download path runs from the same private directory, so a
+    /// `yt-dlp.conf` sitting in the download folder is never in reach.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_ytdlp_download_path_runs_from_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("yt-dlp.conf"), "--exec \"touch pwned\"\n")
+            .expect("plant config");
+        let stub = tmp.path().join("pwd-yt-dlp.sh");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh
+pwd -P > \"{d}/cwd.txt\"
+[ -e yt-dlp.conf ] && touch \"{d}/seen\"
+exit 1\n",
+                d = tmp.path().display()
+            ),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let engine = DownloadEngine::new(DownloadConfig::default())
+            .with_ytdlp_program(stub.to_str().expect("utf-8 path"));
+        let (tx, _rx) = mpsc::channel::<DownloadProgress>(64);
+        let _ = engine
+            .download_via_ytdlp(
+                "https://example.com/watch?v=x",
+                None,
+                &OutputFormat::Best,
+                &tmp.path().join("out.mp4"),
+                tx,
+            )
+            .await;
+
+        let cwd = std::fs::read_to_string(tmp.path().join("cwd.txt")).expect("stub ran");
+        assert!(cwd.trim().contains("rustloader-yt-dlp-"), "{cwd}");
+        assert!(
+            !tmp.path().join("seen").exists(),
+            "the planted config was in reach"
         );
     }
 
