@@ -14,6 +14,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.11.1] - 2026-12-03
+
+A security and reliability update. Everyone should install it.
+
+### 🔒 Security
+- Fixes three security vulnerabilities that were reported privately, two of
+  them rated high. Details will be published in security advisories once
+  this release is available.
+- The browser bridge no longer leaves cookies readable by other users for a
+  moment, and limits its connections (#95). The extension no longer sends its
+  pairing token to unidentified listeners (#86), and web pages can no longer
+  drive its overlay (#93).
+- Updated dependencies: 16 RustSec advisories in the network and TLS stack
+  (#100), three unsound-dependency advisories (#104), crossbeam-epoch (#76),
+  and SQLite 3.54.1 (RUSTSEC-2026-0459, #103).
+- The macOS app's bundled yt-dlp, ffmpeg, ffprobe and deno are now pinned,
+  reviewed versions, each checked against its publisher's checksum when the
+  app is built.
+
+### 🐛 Fixed
+- A resumed download never mixes two versions of a remote file that changed
+  in between (#105).
+- History times were replaced with the launch time on every start (#84).
+- Pausing or cancelling now stops yt-dlp (#77). Cancelling during the final
+  merge, or a download named after the server's file, could damage or
+  replace a finished file (#82, #83). A segment could count as complete
+  while short (#81). Speed and stall detection were wrong (#85, #92).
+- Removing a task didn't stop its download and left a phantom entry
+  (#87, #97). Tasks recovered after a restart had no row (#89). Duplicate
+  start events, and a lock-order deadlock, are fixed (#94, #78).
+- Startup can't hang on a stuck yt-dlp (#79). Non-ASCII titles no longer crash
+  the organizer (#80). Playlist links work again (#88).
+- The folder picker no longer freezes the app (#98). Refused actions say why
+  (#90). Blank titles and age-gated videos are reported correctly (#96). The
+  quality picker shows the real choice (#91). The Segments setting explains
+  what it does (#74).
+- The command line's `-f mp4` now saves an MP4 file, not the site's WebM
+  (AUD-07).
+
+### ⚡ Performance
+- Merge progress is reported at most every 100 ms (#108).
+- A direct file link on the command line starts downloading at once, without
+  running yt-dlp first (#107).
+
+### Known limitations
+- The macOS app isn't signed or notarized yet, so macOS asks before it first
+  opens: on macOS 14 and earlier, right-click Rustloader in Applications and
+  choose Open; on macOS 15 and later, open it once, then choose Open Anyway
+  in System Settings › Privacy & Security.
+- YouTube video saved as MP4 may hold AV1 video and Opus audio, which
+  QuickTime can't play on Macs without an AV1 decoder (Intel Macs and older
+  Apple silicon); VLC and IINA play it. A fix that prefers H.264 and AAC is
+  planned for 0.12.0.
+- If Rustloader's database file is damaged, the app closes at launch instead
+  of offering to set the file aside; the file itself is left untouched. To
+  start again, quit Rustloader and move every file whose name begins with
+  `rustloader.db` out of its data folder (on macOS,
+  `~/Library/Application Support/Rustloader`), keeping them as a backup.
+  Rustloader then starts with a new database, so settings, history and the
+  queue start empty. A fix is planned for 0.12.0.
+
+---
+
 ## [0.11.0] - 2026-07-06
 
 The "IDM feel" release: the Chrome extension now *finds* media for you.
