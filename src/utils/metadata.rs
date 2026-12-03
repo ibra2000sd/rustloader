@@ -231,7 +231,10 @@ impl MetadataManager {
 
     /// Get metadata file path for video ID
     fn get_metadata_path(&self, video_id: &str) -> PathBuf {
-        self.metadata_dir.join(format!("{}.json", video_id))
+        // IDs come from URLs and site metadata; one must never name a path
+        // outside the metadata folder.
+        let name = crate::utils::organizer::FileOrganizer::safe_id_component(video_id);
+        self.metadata_dir.join(format!("{name}.json"))
     }
 }
 
@@ -265,6 +268,48 @@ impl MetadataStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `?v=../../escaped` used to write `escaped.json` two folders above the
+    /// metadata folder (any `.json` the user could write).
+    #[tokio::test]
+    async fn a_hostile_video_id_cannot_write_outside_the_metadata_folder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("a").join("b");
+        let manager = MetadataManager::new(&base);
+        let hostile = "../../escaped";
+        let metadata = VideoMetadata {
+            video_id: hostile.to_string(),
+            title: "t".to_string(),
+            url: format!("https://example.com/watch?v={hostile}"),
+            source_platform: "Web".to_string(),
+            duration: None,
+            resolution: "1080p".to_string(),
+            format: "mp4".to_string(),
+            file_size: 1,
+            download_date: Utc::now(),
+            channel: None,
+            uploader: None,
+            description: None,
+            thumbnail_url: None,
+            quality_tier: "High-Quality".to_string(),
+            content_type: "Video".to_string(),
+            tags: vec![],
+            favorite: false,
+            watch_count: 0,
+            last_accessed: Utc::now(),
+        };
+
+        let saved = manager
+            .save_metadata(hostile, &metadata)
+            .await
+            .expect("save");
+
+        assert_eq!(saved.parent(), Some(base.join(".metadata").as_path()));
+        assert!(!temp.path().join("escaped.json").exists());
+        assert!(!temp.path().join("a").join("escaped.json").exists());
+        let loaded = manager.load_metadata(hostile).await.expect("load");
+        assert_eq!(loaded.video_id, hostile, "the ID itself is kept as data");
+    }
 
     #[tokio::test]
     async fn test_metadata_roundtrip() {

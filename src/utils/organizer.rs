@@ -249,12 +249,12 @@ impl FileOrganizer {
         let title = Self::truncate_title(&title, 150); // Leave room for other parts
         parts.push(title);
 
-        // Add quality indicator
-        parts.push(format!("[{}]", quality));
+        // Add quality indicator (from the site's format notes, so sanitized)
+        parts.push(format!("[{}]", Self::sanitize_filename(quality)));
 
         // Add video ID if available (for duplicate detection)
         if let Some(id) = video_id.or_else(|| Self::extract_video_id(&video_info.url)) {
-            parts.push(format!("[{}]", id));
+            parts.push(format!("[{}]", Self::safe_id_component(id)));
         }
 
         // Join parts and add extension
@@ -291,6 +291,14 @@ impl FileOrganizer {
             .unwrap_or("mp4");
 
         let filename = self.generate_filename(video_info, quality, video_id, ext);
+        // Built from site data: it must name one file inside `target_dir`.
+        let mut parts = Path::new(&filename).components();
+        if !matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            anyhow::bail!("refusing to organize into a path outside {target_dir:?}: {filename:?}");
+        }
         let target_path = target_dir.join(&filename);
 
         eprintln!("📦 [ORGANIZER] Target path: {:?}", target_path);
@@ -447,6 +455,28 @@ impl FileOrganizer {
         }
     }
 
+    /// `id` as one inert file-name part. IDs come from the download URL
+    /// (`v=`) or from the site's metadata, so either can hold `/`, `\`, `..`
+    /// or a Windows device name. A plain ID (ASCII letters, digits, `-`, `_`,
+    /// at most 64; every YouTube ID is one) is kept; anything else becomes a
+    /// stable hash of it, so the same ID always maps to the same name. The
+    /// `+` in the hashed form can't occur in a kept ID, so the two never meet.
+    pub fn safe_id_component(id: &str) -> String {
+        let plain = (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !is_windows_device_name(id);
+        if plain {
+            return id.to_string();
+        }
+        // FNV-1a: stable across releases and platforms, unlike DefaultHasher.
+        let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        format!("id+{hash:016x}")
+    }
+
     /// Extract video ID from URL for duplicate detection
     pub fn extract_video_id(url: &str) -> Option<&str> {
         // YouTube
@@ -488,9 +518,109 @@ impl FileOrganizer {
     }
 }
 
+/// Whether Windows reserves `name` for a device (`CON`, `NUL`, `COM1`…).
+fn is_windows_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_become_one_inert_name_part() {
+        // Kept as is; a hashed name contains `+`, so none of these can ever
+        // equal one, even the one shaped like a hash.
+        for plain in ["dQw4w9WgXcQ", "abc_123-XYZ", "id-0123456789abcdef"] {
+            assert_eq!(FileOrganizer::safe_id_component(plain), plain);
+        }
+        let long = "a".repeat(65);
+        for hostile in [
+            "../../../.docker/config",
+            "/etc/passwd",
+            "..\\..\\x",
+            "C:\\Windows\\x",
+            "\\\\server\\share",
+            "a/b",
+            "..",
+            ".",
+            "",
+            "фильм",
+            "con",
+            "LPT1",
+            "COM0",
+            "x\0y",
+            long.as_str(),
+        ] {
+            let name = FileOrganizer::safe_id_component(hostile);
+            assert!(
+                name.len() == 19
+                    && name.starts_with("id+")
+                    && name[3..].bytes().all(|b| b.is_ascii_hexdigit()),
+                "{hostile:?} -> {name}"
+            );
+        }
+        assert_eq!(
+            FileOrganizer::safe_id_component("a/b"),
+            FileOrganizer::safe_id_component("a/b")
+        );
+        assert_ne!(
+            FileOrganizer::safe_id_component("a/b"),
+            FileOrganizer::safe_id_component("a/c")
+        );
+    }
+
+    /// A crafted `v=` value used to become part of the organized file name.
+    /// On Windows, which resolves `..` in the text of a path, that moved the
+    /// download out of its folder; elsewhere the move failed. Either way the
+    /// file must land in its quality folder.
+    #[tokio::test]
+    async fn a_hostile_url_id_cannot_move_the_download_out_of_its_folder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base_dir = temp.path().join("rustloader");
+        let organizer = FileOrganizer {
+            base_dir: base_dir.clone(),
+            settings: OrganizationSettings::default(),
+        };
+        let video = VideoInfo {
+            title: "clip".to_string(),
+            url: "https://example.com/watch?v=../../../../escaped".to_string(),
+            ..Default::default()
+        };
+        let target = organizer
+            .determine_target_directory(&video, "1080p", &ContentType::Video)
+            .expect("target dir");
+        let source = temp.path().join("in.mp4");
+        tokio::fs::write(&source, b"media").await.expect("write");
+
+        let organized = organizer
+            .organize_file(&source, &video, "1080p", &ContentType::Video)
+            .await
+            .expect("organize");
+
+        assert_eq!(organized.parent(), Some(target.as_path()));
+        assert_eq!(tokio::fs::read(&organized).await.expect("read"), b"media");
+    }
+
+    #[test]
+    fn hostile_quality_strings_stay_inside_the_name() {
+        let organizer = FileOrganizer {
+            base_dir: PathBuf::from("/base"),
+            settings: OrganizationSettings::default(),
+        };
+        let video = VideoInfo {
+            title: "clip".to_string(),
+            url: "https://example.com/x".to_string(),
+            ..Default::default()
+        };
+        let name = organizer.generate_filename(&video, "../../evil\\x", Some("../../id"), "mp4");
+        assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+        assert!(!name.contains(".."), "{name}");
+    }
 
     // ============================================================
     // NON-ASCII TITLE TRUNCATION
