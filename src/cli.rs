@@ -38,7 +38,8 @@ pub struct Cli {
     #[arg(short = 'q', long, value_parser = ["480", "720", "1080"])]
     pub quality: Option<String>,
 
-    /// Output type: `mp4` (video, default) or `mp3` (audio only).
+    /// Output type: `mp4` (video remuxed into MP4; needs ffmpeg) or `mp3`
+    /// (audio only). Without it, video keeps the source's container.
     #[arg(short = 'f', long, value_parser = ["mp4", "mp3"])]
     pub format: Option<String>,
 
@@ -126,9 +127,9 @@ impl Cli {
             // The CLI's format choice is the `quality`/`audio_only` knobs;
             // the verbatim selector override is the queue path's (PageFallback).
             format_spec: None,
-            // Container remux is a GUI (B-GUI-005) knob; the CLI keeps its
-            // historical mp4/mp3 surface unchanged.
-            remux_video: None,
+            // AUD-07: `-f mp4` asks for an MP4 file, so remux into one, as
+            // the GUI's MP4 choice does; otherwise sites often deliver WebM.
+            remux_video: (self.format.as_deref() == Some("mp4")).then(|| "mp4".to_string()),
             audio_only,
             audio_format: if audio_only {
                 Some("mp3".to_string())
@@ -443,6 +444,19 @@ mod tests {
         assert_eq!(opts.start_time.as_deref(), Some("00:00:10"));
         assert_eq!(opts.end_time.as_deref(), Some("00:00:20"));
         assert_eq!(opts.audio_bitrate.as_deref(), Some("128K"));
+    }
+
+    #[test]
+    fn format_mp4_remuxes_into_mp4_and_only_then() {
+        let mp4 = Cli::try_parse_from(["rustloader", "URL", "-f", "mp4"]).unwrap();
+        assert_eq!(mp4.to_ytdlp_options().remux_video.as_deref(), Some("mp4"));
+        for args in [
+            &["rustloader", "URL"][..],
+            &["rustloader", "URL", "-f", "mp3"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.to_ytdlp_options().remux_video, None, "{args:?}");
+        }
     }
 
     #[test]
