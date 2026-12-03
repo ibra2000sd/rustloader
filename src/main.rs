@@ -34,6 +34,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // The GUI keeps its database, event log and bridge cookies in the data
+    // directory; refuse to start rather than use one that isn't safe.
+    if let Err(message) = rustloader::utils::check_app_data_ready() {
+        eprintln!("ERROR: {message}");
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Rustloader can't start")
+            .set_description(message.as_str())
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+        std::process::exit(1);
+    }
+
     // Start the GUI application (synchronous entrypoint). Startup warnings are
     // passed in as flags so the GUI can surface them as a banner.
     gui::RustloaderApp::run(iced::Settings {

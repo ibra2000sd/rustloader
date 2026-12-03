@@ -17,7 +17,7 @@ use crate::utils::update_check::{self, UpdateInfo};
 use anyhow::Result;
 use iced::{executor, Application, Command, Element, Subscription, Theme};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -103,6 +103,8 @@ pub struct RustloaderApp {
     // Flags
     is_extracting: bool,
     url_error: Option<String>,
+    /// Why the chosen download folder was refused (shown in Settings).
+    location_error: Option<String>,
 }
 
 /// Application view
@@ -518,6 +520,10 @@ impl Application for RustloaderApp {
             }
         });
 
+        // A saved download folder inside the data directory is left as the
+        // user set it, but reported; downloads stay refused until it changes.
+        let location_conflict = crate::utils::download_dir_conflict(&settings.download_location);
+
         let app = Self {
             backend_sender: cmd_tx,
             backend_receiver: Arc::new(Mutex::new(Some(event_rx))),
@@ -557,7 +563,8 @@ impl Application for RustloaderApp {
             update_available: None,
             update_skip_version,
             is_extracting: false,
-            url_error: None,
+            url_error: location_conflict.clone(),
+            location_error: location_conflict,
         };
 
         // Fire the once-per-launch update check as an async Command so
@@ -664,54 +671,67 @@ impl Application for RustloaderApp {
                         self.is_extracting = false;
                         match result {
                             Ok(video_info) => {
-                                // Auto-start download logic
-                                let output_path = PathBuf::from(&self.download_location)
-                                    .join(format!("{}.mp4", sanitize_filename(&video_info.title)));
+                                if let Some(reason) = crate::utils::download_dir_conflict(
+                                    Path::new(&self.download_location),
+                                ) {
+                                    // Refused before anything is queued; the
+                                    // engine refuses this directory as well.
+                                    // The one-shot unsafe-TLS opt-in ends here
+                                    // too, so it can't carry over.
+                                    self.url_error = Some(reason);
+                                    self.status_message = "Download not started".to_string();
+                                    self.insecure_tls = false;
+                                } else {
+                                    // Auto-start download logic
+                                    let output_path = PathBuf::from(&self.download_location).join(
+                                        format!("{}.mp4", sanitize_filename(&video_info.title)),
+                                    );
 
-                                self.url_input.clear();
-                                self.url_error = None;
-                                self.status_message =
-                                    format!("Starting download: {}", video_info.title);
+                                    self.url_input.clear();
+                                    self.url_error = None;
+                                    self.status_message =
+                                        format!("Starting download: {}", video_info.title);
 
-                                // A bridge-initiated extraction may carry its
-                                // own quality/format choice; anything absent
-                                // or unparsable falls back to the settings.
-                                let (quality, output_format) = match &self.bridge_active {
-                                    Some(req) => (
-                                        req.quality
-                                            .as_deref()
-                                            .map(bridge_quality)
-                                            .unwrap_or_else(|| self.quality.clone()),
-                                        req.output_format
-                                            .as_deref()
-                                            .map(OutputFormat::from_key)
-                                            .unwrap_or_else(|| self.output_format.clone()),
-                                    ),
-                                    None => (self.quality.clone(), self.output_format.clone()),
-                                };
+                                    // A bridge-initiated extraction may carry its
+                                    // own quality/format choice; anything absent
+                                    // or unparsable falls back to the settings.
+                                    let (quality, output_format) = match &self.bridge_active {
+                                        Some(req) => (
+                                            req.quality
+                                                .as_deref()
+                                                .map(bridge_quality)
+                                                .unwrap_or_else(|| self.quality.clone()),
+                                            req.output_format
+                                                .as_deref()
+                                                .map(OutputFormat::from_key)
+                                                .unwrap_or_else(|| self.output_format.clone()),
+                                        ),
+                                        None => (self.quality.clone(), self.output_format.clone()),
+                                    };
 
-                                // The unsafe-TLS opt-in is one-shot and
-                                // manual-only: bridge-initiated downloads
-                                // never inherit the checkbox (a webpage-
-                                // adjacent surface must not request insecure
-                                // TLS), and the checkbox resets after use so
-                                // it can't linger as a de-facto global.
-                                let insecure_tls =
-                                    self.insecure_tls && self.bridge_active.is_none();
-                                self.insecure_tls = false;
+                                    // The unsafe-TLS opt-in is one-shot and
+                                    // manual-only: bridge-initiated downloads
+                                    // never inherit the checkbox (a webpage-
+                                    // adjacent surface must not request insecure
+                                    // TLS), and the checkbox resets after use so
+                                    // it can't linger as a de-facto global.
+                                    let insecure_tls =
+                                        self.insecure_tls && self.bridge_active.is_none();
+                                    self.insecure_tls = false;
 
-                                // Send start command
-                                self.send_command(BackendCommand::StartDownload {
-                                    video_info: Box::new(video_info),
-                                    output_path,
-                                    // No explicit format: the backend picks
-                                    // one honouring the quality choice
-                                    // (B-GUI-003 — it used to be ignored).
-                                    format_id: None,
-                                    quality,
-                                    output_format,
-                                    insecure_tls,
-                                });
+                                    // Send start command
+                                    self.send_command(BackendCommand::StartDownload {
+                                        video_info: Box::new(video_info),
+                                        output_path,
+                                        // No explicit format: the backend picks
+                                        // one honouring the quality choice
+                                        // (B-GUI-003 — it used to be ignored).
+                                        format_id: None,
+                                        quality,
+                                        output_format,
+                                        insecure_tls,
+                                    });
+                                }
                             }
                             Err(e) => {
                                 self.url_error = Some(make_error_user_friendly(&e));
@@ -1052,6 +1072,7 @@ impl Application for RustloaderApp {
             // Settings
             Message::DownloadLocationChanged(location) => {
                 self.download_location = location;
+                self.location_error = None;
                 Command::none()
             }
 
@@ -1075,7 +1096,10 @@ impl Application for RustloaderApp {
 
             Message::DownloadLocationPicked(picked) => {
                 if let Some(path) = picked {
-                    self.download_location = path;
+                    self.location_error = crate::utils::download_dir_conflict(Path::new(&path));
+                    if self.location_error.is_none() {
+                        self.download_location = path;
+                    }
                 }
                 Command::none()
             }
@@ -1323,6 +1347,11 @@ impl Application for RustloaderApp {
             }
 
             Message::SaveSettings => {
+                self.location_error =
+                    crate::utils::download_dir_conflict(Path::new(&self.download_location));
+                if self.location_error.is_some() {
+                    return Command::none();
+                }
                 let settings = AppSettings {
                     download_location: PathBuf::from(&self.download_location),
                     segments: self.segments_per_download,
@@ -1366,6 +1395,7 @@ impl Application for RustloaderApp {
                 match result {
                     Ok(()) => {
                         self.status_message = "Settings saved".to_string();
+                        self.url_error = None;
                         self.current_view = View::Main;
                     }
                     Err(e) => {
@@ -1589,6 +1619,7 @@ impl Application for RustloaderApp {
                     self.bridge_error.as_deref(),
                     self.bridge_pairing.status(),
                     &self.quality.display_label(),
+                    self.location_error.as_deref(),
                 )
             }
             View::History => {

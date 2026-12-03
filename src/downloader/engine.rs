@@ -383,6 +383,9 @@ pub struct DownloadEngine {
     /// Program the yt-dlp path spawns. Always `"yt-dlp"` (resolved via PATH,
     /// unchanged behaviour) except in tests, which point it at a stub script.
     ytdlp_program: String,
+    /// Directory no download may be written into. `None` means Rustloader's
+    /// own data directory; tests substitute a temporary one.
+    protected_dir: Option<PathBuf>,
 }
 
 /// Upper bound on establishing a connection (TCP + TLS handshake) for the
@@ -485,6 +488,7 @@ impl DownloadEngine {
             config,
             ytdlp_options: YtDlpOptions::default(),
             ytdlp_program: "yt-dlp".to_string(),
+            protected_dir: None,
         }
     }
 
@@ -517,6 +521,7 @@ impl DownloadEngine {
                 ..self.ytdlp_options.clone()
             },
             ytdlp_program: self.ytdlp_program.clone(),
+            protected_dir: self.protected_dir.clone(),
         }
     }
 
@@ -526,6 +531,14 @@ impl DownloadEngine {
     #[cfg(test)]
     fn with_ytdlp_program(mut self, program: &str) -> Self {
         self.ytdlp_program = program.to_string();
+        self
+    }
+
+    /// Test-only: guard a temporary directory instead of the real data
+    /// directory, so tests never write next to the user's database.
+    #[cfg(test)]
+    fn with_protected_dir(mut self, dir: &Path) -> Self {
+        self.protected_dir = Some(dir.to_path_buf());
         self
     }
 
@@ -580,7 +593,11 @@ impl DownloadEngine {
         // "No such file or directory (os error 2)" that the friendly-error mapper
         // then reported as the misleading "Unable to process this URL" — a
         // filesystem problem masquerading as a bad URL (B-DL-007).
-        ensure_output_dir(output_path)?;
+        let protected = match &self.protected_dir {
+            Some(dir) => Some(dir.clone()),
+            None => crate::utils::protected_data_dir(),
+        };
+        ensure_output_dir(output_path, protected.as_deref())?;
 
         // Send a conservative initial progress so GUI can show a task entry immediately
         debug!("📤 [ENGINE] Sending initial progress (Initializing)...");
@@ -1696,7 +1713,18 @@ fn extension_from_url(url: &str) -> Option<String> {
 /// failing per-segment with a bare `No such file or directory` (B-DL-007). A
 /// filesystem failure is surfaced truthfully (the directory path + io error),
 /// not flattened into a "bad URL" message.
-fn ensure_output_dir(output_path: &Path) -> Result<()> {
+///
+/// Refuses, before anything is created or written, a directory that is
+/// `protected` (Rustloader's data directory) or inside it: every writer on
+/// both download paths works in this directory, and a file there named like
+/// the database's WAL or journal would be read back as part of the database.
+fn ensure_output_dir(output_path: &Path, protected: Option<&Path>) -> Result<()> {
+    if let Some(protected) = protected {
+        let dir = output_path.parent().unwrap_or_else(|| Path::new(""));
+        if let Some(reason) = crate::utils::download_dir_conflict_with(dir, protected) {
+            anyhow::bail!(reason);
+        }
+    }
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -2413,6 +2441,15 @@ mod tests {
     async fn spawn_ranged_media_server(
         body: Vec<u8>,
     ) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        spawn_ranged_server_with_headers(body, "").await
+    }
+
+    /// [`spawn_ranged_media_server`] that also sends `extra_headers` (each
+    /// line ending in `\r\n`) with every response.
+    async fn spawn_ranged_server_with_headers(
+        body: Vec<u8>,
+        extra_headers: &'static str,
+    ) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let body = Arc::new(body);
@@ -2468,11 +2505,12 @@ mod tests {
 
                     let slice = &body[start..=end];
                     let headers = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n{}Connection: close\r\n\r\n",
                         start,
                         end,
                         body.len(),
-                        slice.len()
+                        slice.len(),
+                        extra_headers
                     );
                     if socket.write_all(headers.as_bytes()).await.is_err() {
                         return;
@@ -2489,6 +2527,76 @@ mod tests {
 
     fn write_stub_part(path: &Path, data: &[u8]) {
         std::fs::write(path, data).expect("write stub part file");
+    }
+
+    const WAL_NAMED: &str = "Content-Disposition: attachment; filename=\"rustloader.db-wal\"\r\n";
+
+    fn named_body() -> Vec<u8> {
+        (0..(2 * 1024 * 1024) as u32)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+
+    /// A server names its file like the database's WAL and the download
+    /// targets Rustloader's data directory: SQLite would apply that file on
+    /// the next launch. Nothing may be written there — not the named file,
+    /// not a `.partN`, not a subdirectory.
+    #[tokio::test]
+    async fn a_server_named_wal_file_is_never_written_into_the_data_dir() {
+        let (base_url, _served, _server) =
+            spawn_ranged_server_with_headers(named_body(), WAL_NAMED).await;
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            DownloadEngine::new(DownloadConfig::default()).with_protected_dir(data_dir.path());
+
+        for output_path in [
+            data_dir.path().join("download.mp4"),
+            data_dir.path().join("sub").join("download.mp4"),
+        ] {
+            let (tx, mut rx) = mpsc::channel(100);
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let result = engine
+                .download(&format!("{base_url}/download"), &output_path, tx)
+                .await;
+            let err = result.expect_err("a download into the data directory must be refused");
+            assert!(err.to_string().contains("output directory"), "{err}");
+        }
+
+        let left: Vec<_> = std::fs::read_dir(data_dir.path())
+            .expect("read data dir")
+            .collect();
+        assert!(
+            left.is_empty(),
+            "nothing may appear in the data directory: {left:?}"
+        );
+    }
+
+    /// Control for the test above: outside the data directory the same
+    /// response is saved under the server's name, so the refusal is the
+    /// guard, not the fixture.
+    #[tokio::test]
+    async fn the_same_named_download_outside_the_data_dir_still_works() {
+        let body = named_body();
+        let (base_url, _served, _server) =
+            spawn_ranged_server_with_headers(body.clone(), WAL_NAMED).await;
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let downloads = tempfile::tempdir().expect("tempdir");
+        let engine =
+            DownloadEngine::new(DownloadConfig::default()).with_protected_dir(data_dir.path());
+
+        let (tx, mut rx) = mpsc::channel(100);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let saved = engine
+            .download(
+                &format!("{base_url}/download"),
+                &downloads.path().join("download.mp4"),
+                tx,
+            )
+            .await
+            .expect("a download outside the data directory works");
+
+        assert_eq!(saved, downloads.path().join("rustloader.db-wal"));
+        assert_eq!(std::fs::read(&saved).expect("read saved"), body);
     }
 
     #[tokio::test]
@@ -3252,10 +3360,10 @@ mod tests {
         let nested = base.join("a").join("b");
         let output = nested.join("video.mp4");
         assert!(!nested.exists());
-        ensure_output_dir(&output).expect("create dir");
+        ensure_output_dir(&output, None).expect("create dir");
         assert!(nested.is_dir(), "missing parent directory must be created");
         // Idempotent: a second call on an existing dir is fine.
-        ensure_output_dir(&output).expect("idempotent");
+        ensure_output_dir(&output, None).expect("idempotent");
         let _ = std::fs::remove_dir_all(&base);
     }
 

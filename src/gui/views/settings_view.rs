@@ -21,6 +21,7 @@ pub fn settings_view(
     bridge_error: Option<&str>,
     pairing_status: crate::bridge::PairingStatus,
     quality: &str,
+    location_error: Option<&str>,
 ) -> Element<'static, crate::gui::app::Message> {
     // Header with back button
     let header = row![
@@ -64,6 +65,11 @@ pub fn settings_view(
         .spacing(10)
         .align_items(Alignment::Center),
     ]
+    .push_maybe(location_error.map(|reason| {
+        text(reason.to_string())
+            .size(12)
+            .style(iced::theme::Text::Color(crate::gui::theme::DANGER))
+    }))
     .spacing(10);
 
     // Performance section

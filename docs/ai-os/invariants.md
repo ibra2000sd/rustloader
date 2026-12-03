@@ -65,6 +65,18 @@ Documented prior failure mode. Every claimed SHA/CI/test result is backed by a
 real command. (Operating rule #2 in CLAUDE.md, repeated here because it is a
 correctness invariant for this project, not just etiquette.)
 
+## I-12 — Downloads never land in the data directory
+The data directory (`utils::try_app_support_dir`) holds the SQLite database,
+the journal/WAL files SQLite keeps beside it, the event log and the bridge's
+cookie files. SQLite reads a sibling `-wal`/`-journal` back as part of the
+database, so a downloaded file with such a name would rewrite it. The engine
+refuses any output directory that is, or resolves into, the data directory
+(`ensure_output_dir`, symlinks/`..`/case resolved); the GUI refuses it
+earlier with the same check. There is no fallback data directory: if no
+private per-user location can be established, the GUI does not start, and it
+also refuses to open the database while a `rustloader.db-wal` exists, since
+Rustloader never uses WAL mode.
+
 ---
 
 ### Formerly-tracked gap, now closed
