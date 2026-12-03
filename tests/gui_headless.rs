@@ -498,7 +498,7 @@ impl Harness {
         });
         // The backend writes softbuffer's 0RGB words: B, G, R, A in memory.
         let mut rgba = pixmap.take();
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }
@@ -1582,48 +1582,55 @@ fn gui_scenarios() {
         "and it can be skipped here"
     );
 
-    // Download compatibility: no component names or versions on this page.
-    // Update Now is never pressed here, since it downloads; outcomes are
-    // handed in.
-    h.handle(Message::EngineChecked(Ok((
-        "2026.11.01".to_string(),
-        "2099.01.02".to_string(),
-    ))));
-    h.scroll_down(Point::new(560.0, 400.0));
-    assert!(h.shows("An update is available to improve download compatibility."));
-    assert!(h.shows("Update Now"), "the update is offered");
-    assert!(
-        !h.shows("2099.01.02") && !h.shows("2026.11.01") && !h.shows("yt-dlp"),
-        "no versions or component names in Updates"
-    );
-    let over = h.overlapping();
-    assert!(over.is_empty(), "Updates: text drawn over text: {over:?}");
-    h.shot("11-engine-available");
-    h.handle(Message::EngineInstalled(Ok("2099.01.02".to_string())));
-    assert!(
-        h.shows("Update complete. It takes effect the next time you open Rustloader."),
-        "installed, honestly"
-    );
-    // The technical part, and the way back, are under Diagnostics.
-    h.click("Advanced");
-    h.scroll_down(Point::new(560.0, 400.0));
-    assert!(h.shows("Video engine: yt-dlp 2099.01.02 is installed and checked"));
-    h.click("Use the included version");
-    assert!(h.shows("Video engine: the included yt-dlp is used from the next launch."));
-    h.click("Updates");
-    h.scroll_down(Point::new(560.0, 400.0));
-    assert!(h.shows("Rustloader goes back to its included version the next time it opens."));
-    h.handle(Message::EngineChecked(Err(
-        "no internet connection".to_string()
-    )));
-    assert!(h.shows("Unable to update: no internet connection."));
-    assert!(
-        !h.shows("Try Again"),
-        "a failed check isn't a failed install"
-    );
-    let over = h.overlapping();
-    assert!(over.is_empty(), "Updates: text drawn over text: {over:?}");
-    h.shot("11-updates-available");
+    // Engine updates exist only in the macOS app; elsewhere the page says so.
+    if cfg!(target_os = "macos") {
+        // Download compatibility: no component names or versions on this page.
+        // Update Now is never pressed here, since it downloads; outcomes are
+        // handed in.
+        h.handle(Message::EngineChecked(Ok((
+            "2026.11.01".to_string(),
+            "2099.01.02".to_string(),
+        ))));
+        h.scroll_down(Point::new(560.0, 400.0));
+        assert!(h.shows("An update is available to improve download compatibility."));
+        assert!(h.shows("Update Now"), "the update is offered");
+        assert!(
+            !h.shows("2099.01.02") && !h.shows("2026.11.01") && !h.shows("yt-dlp"),
+            "no versions or component names in Updates"
+        );
+        let over = h.overlapping();
+        assert!(over.is_empty(), "Updates: text drawn over text: {over:?}");
+        h.shot("11-engine-available");
+        h.handle(Message::EngineInstalled(Ok("2099.01.02".to_string())));
+        assert!(
+            h.shows("Update complete. It takes effect the next time you open Rustloader."),
+            "installed, honestly"
+        );
+        // The technical part, and the way back, are under Diagnostics.
+        h.click("Advanced");
+        h.scroll_down(Point::new(560.0, 400.0));
+        assert!(h.shows("Video engine: yt-dlp 2099.01.02 is installed and checked"));
+        h.click("Use the included version");
+        assert!(h.shows("Video engine: the included yt-dlp is used from the next launch."));
+        h.click("Updates");
+        h.scroll_down(Point::new(560.0, 400.0));
+        assert!(h.shows("Rustloader goes back to its included version the next time it opens."));
+        h.handle(Message::EngineChecked(Err(
+            "no internet connection".to_string()
+        )));
+        assert!(h.shows("Unable to update: no internet connection."));
+        assert!(
+            !h.shows("Try Again"),
+            "a failed check isn't a failed install"
+        );
+        let over = h.overlapping();
+        assert!(over.is_empty(), "Updates: text drawn over text: {over:?}");
+        h.shot("11-updates-available");
+    } else {
+        h.scroll_down(Point::new(560.0, 400.0));
+        assert!(h.shows("On this system it is updated together with Rustloader."));
+        assert!(!h.shows("Update Now"), "no engine update offered here");
+    }
 
     // Diagnostics runs the tools the app would use: here, the stub yt-dlp.
     h.click("Advanced");
