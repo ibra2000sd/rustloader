@@ -1659,7 +1659,9 @@ fn gui_scenarios() {
     h.click("New Download");
 
     // New Download offers both updates, in plain words: Rustloader's own
-    // (notify only) and download compatibility (installed in the app).
+    // (notify only) and download compatibility (installed in the app, macOS
+    // only: elsewhere a check never finds one).
+    let mac = cfg!(target_os = "macos");
     let release = || {
         Message::UpdateCheckCompleted(Ok(Some(rustloader::utils::update_check::UpdateInfo {
             version: "9.9.9".to_string(),
@@ -1675,7 +1677,8 @@ fn gui_scenarios() {
         h.shows_exact("A newer version of Rustloader is available."),
         "the banner offers the new version"
     );
-    assert!(h.shows("Update available") && h.shows("Update Now"));
+    assert!(h.shows("Update available"));
+    assert_eq!(h.shows_exact("Update Now"), mac);
     assert!(
         h.shows_exact("Download Update") && !h.shows("Install"),
         "Rustloader's own update is downloaded, never claimed to install itself"
@@ -1693,11 +1696,13 @@ fn gui_scenarios() {
     let offered = |h: &mut Harness| h.shows_exact("A newer version of Rustloader is available.");
     h.click_in_row("Update available", "Later");
     assert!(!offered(&mut h), "Later hides Rustloader's banner");
-    assert!(
-        h.shows("An update is available to improve download compatibility."),
-        "and only that one"
-    );
-    h.click_in_row("Update available", "Later");
+    if mac {
+        assert!(
+            h.shows("An update is available to improve download compatibility."),
+            "and only that one"
+        );
+        h.click_in_row("Update available", "Later");
+    }
     assert!(
         !h.shows("An update is available to improve download compatibility."),
         "Later hides the compatibility banner"
