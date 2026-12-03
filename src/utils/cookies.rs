@@ -77,7 +77,10 @@ impl CookieConfig {
         let from_browser = from_browser
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let file = file.filter(|p| !p.as_os_str().is_empty());
+        // Absolute: yt-dlp runs from its own private working directory.
+        let file = file
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| std::path::absolute(&p).unwrap_or(p));
         Self { from_browser, file }
     }
 
@@ -111,6 +114,16 @@ impl CookieConfig {
 mod tests {
     use super::*;
 
+    /// yt-dlp runs from a private working directory, so a cookies file given
+    /// relative to ours must reach it as an absolute path.
+    #[test]
+    fn a_relative_cookies_file_is_made_absolute() {
+        let c = CookieConfig::new(None, Some(PathBuf::from("cookies.txt")));
+        let file = c.file.expect("set");
+        assert!(file.is_absolute(), "{file:?}");
+        assert!(file.ends_with("cookies.txt"));
+    }
+
     #[test]
     fn default_is_unset_and_emits_nothing() {
         let c = CookieConfig::default();
@@ -136,11 +149,31 @@ mod tests {
 
     #[test]
     fn file_emits_flag() {
-        let c = CookieConfig::new(None, Some(PathBuf::from("/tmp/cookies.txt")));
+        // Absolute on every platform: `/tmp/...` has no drive on Windows.
+        let file = std::env::temp_dir().join("cookies.txt");
+        let c = CookieConfig::new(None, Some(file.clone()));
         assert_eq!(
             c.to_args(),
-            vec!["--cookies".to_string(), "/tmp/cookies.txt".to_string()]
+            vec!["--cookies".to_string(), file.to_string_lossy().to_string()]
         );
+    }
+
+    /// On Windows a root path without a drive isn't absolute: it gets the
+    /// current drive, as yt-dlp (running from its own folder) would resolve it.
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_less_path_gets_the_current_drive() {
+        let c = CookieConfig::new(None, Some(PathBuf::from("/tmp/c.txt")));
+        let file = c.file.expect("set");
+        assert!(file.is_absolute(), "{file:?}");
+        assert!(
+            matches!(
+                file.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ),
+            "{file:?}"
+        );
+        assert!(file.ends_with("tmp/c.txt"), "{file:?}");
     }
 
     #[test]
@@ -174,17 +207,15 @@ mod tests {
 
     #[test]
     fn both_emit_both_flags() {
-        let c = CookieConfig::new(
-            Some("firefox".to_string()),
-            Some(PathBuf::from("/tmp/c.txt")),
-        );
+        let file = std::env::temp_dir().join("c.txt");
+        let c = CookieConfig::new(Some("firefox".to_string()), Some(file.clone()));
         assert_eq!(
             c.to_args(),
             vec![
                 "--cookies-from-browser".to_string(),
                 "firefox".to_string(),
                 "--cookies".to_string(),
-                "/tmp/c.txt".to_string(),
+                file.to_string_lossy().to_string(),
             ]
         );
     }

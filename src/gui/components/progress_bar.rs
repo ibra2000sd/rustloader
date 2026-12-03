@@ -1,58 +1,68 @@
-//! Progress bar component
+//! A Queue row's progress: a thin bar, then how far, how fast, how long.
 
-use iced::widget::{column, progress_bar as iced_progress_bar, text};
-use iced::{Color, Element, Length};
+use iced::widget::{progress_bar as iced_progress_bar, row, text};
+use iced::{Alignment, Element, Length};
 use std::time::Duration;
 
-/// Create a progress bar with percentage and ETA
-/// v0.6.0: Added is_stalled parameter for stall detection
+/// `speed` is shown while active ("2.1 MB/s"); `idle` while nothing moves
+/// ("Paused", "Waiting to start").
 pub fn progress_bar(
     progress: f32,
     eta_seconds: Option<u64>,
     is_active: bool,
     is_stalled: bool,
+    idle: &str,
+    speed: &str,
 ) -> Element<'static, crate::gui::app::Message> {
+    use crate::gui::theme;
     let style = if progress >= 1.0 {
-        iced::theme::ProgressBar::Custom(Box::new(crate::gui::theme::ProgressBarCompleted))
+        iced::theme::ProgressBar::Custom(Box::new(theme::ProgressBarCompleted))
     } else if is_stalled {
-        // v0.6.0: Stalled downloads get warning color
-        iced::theme::ProgressBar::Custom(Box::new(crate::gui::theme::ProgressBarStalled))
+        iced::theme::ProgressBar::Custom(Box::new(theme::ProgressBarStalled))
     } else if is_active {
-        iced::theme::ProgressBar::Custom(Box::new(crate::gui::theme::ProgressBarStyle))
+        iced::theme::ProgressBar::Custom(Box::new(theme::ProgressBarStyle))
     } else {
-        iced::theme::ProgressBar::Custom(Box::new(crate::gui::theme::ProgressBarDimmed))
+        iced::theme::ProgressBar::Custom(Box::new(theme::ProgressBarDimmed))
     };
 
-    let bar = iced_progress_bar(0.0..=1.0, progress).style(style);
-
-    let eta_text = if progress >= 1.0 {
-        // The row's status label already says "Completed"; keep the bar caption
-        // empty to avoid repeating it three times in one row.
+    let eta = if progress >= 1.0 || is_stalled {
         String::new()
-    } else if is_stalled {
-        "⚠ Stalled - No progress".to_string()
     } else if let Some(seconds) = eta_seconds {
         if seconds == 0 {
-            "Almost done...".to_string()
+            "almost done".to_string()
         } else {
-            let duration = Duration::from_secs(seconds);
-            format!("{} remaining", format_duration(duration))
+            format!("{} left", format_duration(Duration::from_secs(seconds)))
         }
     } else if is_active {
-        "Calculating...".to_string()
+        "estimating…".to_string()
     } else {
-        "Paused".to_string()
+        idle.to_string()
     };
+    let percent = format!("{:.0}%", (progress.clamp(0.0, 1.0) * 100.0).floor());
+    let speed = if is_active { speed } else { "" };
+    let caption = [percent.as_str(), speed, eta.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
 
-    column![
-        bar,
-        // ETA is data — Geist Mono per the design system.
-        text(eta_text)
+    row![
+        iced_progress_bar(0.0..=1.0, progress)
+            .height(Length::Fixed(6.0))
+            .width(Length::Fill)
+            .style(style),
+        // Live data: Geist Mono, per the design system.
+        text(caption)
             .size(12)
-            .font(crate::gui::theme::FONT_MONO)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
+            .font(theme::FONT_MONO)
+            .style(if is_active {
+                theme::data_hot()
+            } else {
+                theme::fg_2()
+            }),
     ]
-    .spacing(6)
+    .spacing(12)
+    .align_items(Alignment::Center)
     .into()
 }
 

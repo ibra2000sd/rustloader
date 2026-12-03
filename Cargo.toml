@@ -1,6 +1,6 @@
 [package]
 name = "rustloader"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 license = "MIT"
 
@@ -10,9 +10,12 @@ tokio = { version = "1.40", features = ["full"] }
 
 # HTTP client
 reqwest = { version = "0.12", features = ["stream", "rustls-tls"] }
+# RSA signature checks for engine updates (utils::openpgp). Already in the
+# tree through rustls; listed so the code can name it.
+ring = "0.17"
 
 # GUI framework
-iced = { version = "0.12", features = ["tokio", "image", "advanced"] }
+iced = { version = "0.12", features = ["tokio", "image", "advanced", "svg"] }
 
 # Image loading for application icon
 image = "0.24"
@@ -23,7 +26,7 @@ serde_json = "1.0"
 
 # Database - ONLY enable sqlite feature to avoid pulling in MySQL/Postgres (RSA vulnerability RUSTSEC-2023-0071)
 # default-features = false prevents automatic inclusion of all database backends
-sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio-rustls", "chrono"], default-features = false }
+sqlx = { version = "0.9.1", features = ["sqlite-bundled", "sqlite-unlock-notify", "runtime-tokio", "chrono"], default-features = false }
 
 # Async utilities
 futures = "0.3"
@@ -42,6 +45,9 @@ tokio-util = { version = "0.7", features = ["io"] }
 
 # CLI argument parsing (for yt-dlp)
 which = "6.0"
+# SHA-256 of video-engine updates (M5b). Already built for sqlx; no
+# default features, so nothing new is pulled in.
+sha2 = { version = "0.11", default-features = false }
 
 # Release-version comparison for the launch-time update check
 semver = "1"
@@ -82,12 +88,22 @@ strip = true             # Strip symbols
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["winuser", "shellapi"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = "3"
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.4"
 rand = "0.8"
+# Headless GUI test (tests/gui_headless.rs); keep in step with iced.
+iced_runtime = "0.12"
+iced_tiny_skia = "0.12"
+tiny-skia = "0.11"
 
 [[bench]]
 name = "segment_benchmarks"
@@ -96,3 +112,14 @@ harness = false
 [[bench]]
 name = "organizer_benchmarks"
 harness = false
+
+# sqlx 0.9 lists every database backend in Cargo.lock even when its feature is
+# off, and sqlx-postgres 0.9.1 needs whoami 2 -> web-sys >= 0.3.77, which
+# iced 0.12 (web-sys = 0.3.67) cannot share. Rustloader uses SQLite only, so
+# the never-compiled postgres backend is replaced by an empty crate that fails
+# the build if anything ever enables it. Remove this with the iced upgrade.
+[patch.crates-io]
+sqlx-postgres = { path = "patches/sqlx-postgres-unused" }
+# iced_wgpu 0.12.1 with one upstream bug fixed (patches/iced_wgpu/PATCHED.md).
+# Remove this with the iced upgrade too.
+iced_wgpu = { path = "patches/iced_wgpu" }

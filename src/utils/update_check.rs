@@ -3,13 +3,14 @@
 //! One GET to `/repos/ibra2000sd/rustloader/releases/latest` per launch, run
 //! asynchronously so startup is never delayed. That endpoint already excludes
 //! drafts and pre-releases, so rc tags never notify stable users. The banner
-//! this feeds only *links* to the release page — the app never downloads or
-//! replaces its own binary (in-app updating is a later Sparkle/axoupdater
-//! step).
+//! this feeds hands a release address to the browser (the file to download,
+//! or the release page) — the app never fetches, installs or replaces its own
+//! binary (in-app updating is a later Sparkle/axoupdater step).
 //!
-//! Every failure mode — opted out, offline, timeout, 403/429 rate limit,
-//! unexpected body, `304 Not Modified` — is a silent no-op logged at debug.
-//! The check must never surface an error or nag.
+//! Opting out makes no request at all. A `304 Not Modified` answers "still
+//! up to date". Every failure (offline, timeout, 403/429 rate limit,
+//! unexpected body) is debug-logged and reported once as a short reason that
+//! Settings › Updates shows; nothing is retried and nothing nags.
 
 use serde::Deserialize;
 use std::time::Duration;
@@ -29,11 +30,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct UpdateInfo {
     /// Normalized version (tag with any leading `v`/`V` stripped), e.g. "1.2.0".
     pub version: String,
-    /// The release page URL — the banner's Download opens this in the
-    /// browser; nothing is fetched or installed by the app itself.
+    /// The release page URL: Settings' View Update opens it in the browser,
+    /// and Download Update falls back to it.
     pub html_url: String,
-    /// Direct asset URLs (`assets[].browser_download_url`). Unused by the
-    /// banner today; carried so a later platform-aware download step has them.
+    /// Direct asset URLs (`assets[].browser_download_url`); Download Update
+    /// hands this platform's to the browser (`gui::app::update_target`).
     pub asset_urls: Vec<String>,
 }
 
@@ -63,22 +64,52 @@ struct ReleaseAsset {
 }
 
 /// Run the update check, unless the user opted out — in which case return
-/// immediately without building a client or touching the network.
+/// immediately without building a client or touching the network. A failure
+/// comes back as a short reason for Settings to show; it is never retried.
 pub async fn check_if_enabled(
     enabled: bool,
     api_url: &str,
     current_version: &str,
     prior_etag: Option<String>,
-) -> Option<CheckOutcome> {
+) -> Option<Result<CheckOutcome, &'static str>> {
     if !enabled {
         return None;
     }
-    match check(api_url, current_version, prior_etag).await {
-        Ok(outcome) => Some(outcome),
-        Err(e) => {
-            tracing::debug!("update check skipped: {e:#}");
-            None
+    Some(
+        check(api_url, current_version, prior_etag)
+            .await
+            .map_err(|e| {
+                tracing::debug!("update check failed: {e:#}");
+                failure_reason(&e)
+            }),
+    )
+}
+
+/// The ETag to keep from an answer: only an up-to-date one's, so a pending
+/// update keeps getting a full answer (and its banner) while an up-to-date
+/// check costs a free `304` next time.
+pub fn etag_to_store(outcome: &CheckOutcome) -> Option<&str> {
+    match outcome.update {
+        None => outcome.etag.as_deref(),
+        Some(_) => None,
+    }
+}
+
+/// Why a check failed, in words for Settings.
+fn failure_reason(e: &anyhow::Error) -> &'static str {
+    if let Some(e) = e.downcast_ref::<reqwest::Error>() {
+        if e.is_timeout() {
+            return "GitHub didn't answer in time";
         }
+        if e.is_connect() {
+            return "no internet connection";
+        }
+    }
+    let text = e.to_string();
+    if text.starts_with("HTTP 403") || text.starts_with("HTTP 429") {
+        "GitHub is limiting update checks right now; try again later"
+    } else {
+        "GitHub gave an unexpected answer"
     }
 }
 
@@ -104,7 +135,12 @@ async fn check(
     let response = request.send().await?;
     let status = response.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
-        anyhow::bail!("304 Not Modified — nothing published since the last check");
+        // Nothing published since the last up-to-date answer, whose ETag
+        // this was: still up to date.
+        return Ok(CheckOutcome {
+            update: None,
+            etag: None,
+        });
     }
     if !status.is_success() {
         // 403/429 are GitHub's rate-limit answers; respecting the limit means
@@ -133,6 +169,11 @@ async fn check(
 /// Pure (no I/O) so the decision is unit-testable against real API fixtures.
 fn evaluate(body: &str, current_version: &str) -> anyhow::Result<Option<UpdateInfo>> {
     let release: LatestRelease = serde_json::from_str(body)?;
+    // "Up to date" is a claim: a tag that isn't a version proves nothing.
+    for version in [strip_v(&release.tag_name), current_version.trim()] {
+        semver::Version::parse(version)
+            .map_err(|e| anyhow::anyhow!("not a version: {version:?} ({e})"))?;
+    }
     if !is_newer(&release.tag_name, current_version) {
         return Ok(None);
     }
@@ -291,6 +332,7 @@ mod tests {
 
         let outcome = check_if_enabled(true, &url, "0.9.0", Some("W/\"old\"".to_string()))
             .await
+            .expect("enabled")
             .expect("200 with newer tag must yield an outcome");
         let update = outcome.update.expect("v9.9.9 > 0.9.0");
         assert_eq!(update.version, "9.9.9");
@@ -312,27 +354,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn not_modified_and_rate_limit_and_garbage_are_silent_noops() {
-        for response in [
-            "HTTP/1.1 304 Not Modified\r\ncontent-length: 0\r\n\r\n",
-            "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1783280232\r\ncontent-length: 0\r\n\r\n",
-            "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nnot json!",
+    async fn not_modified_is_up_to_date_and_failures_say_why() {
+        let (url, server) =
+            one_shot_server("HTTP/1.1 304 Not Modified\r\ncontent-length: 0\r\n\r\n".to_string());
+        let outcome = check_if_enabled(true, &url, "0.9.0", Some("W/\"x\"".to_string()))
+            .await
+            .expect("enabled")
+            .expect("304 is an answer");
+        assert!(outcome.update.is_none(), "304 means still up to date");
+        assert!(outcome.etag.is_none(), "a 304 brings no new ETag to keep");
+        server.join().expect("server thread");
+
+        for (response, reason) in [
+            (
+                "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1783280232\r\ncontent-length: 0\r\n\r\n",
+                "GitHub is limiting update checks right now; try again later",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nnot json!",
+                "GitHub gave an unexpected answer",
+            ),
         ] {
             let (url, server) = one_shot_server(response.to_string());
             let outcome = check_if_enabled(true, &url, "0.9.0", None).await;
-            assert!(outcome.is_none(), "expected silent no-op for {response:?}");
+            assert_eq!(outcome.map(|o| o.err()), Some(Some(reason)), "{response:?}");
+            server.join().expect("server thread");
+        }
+
+        // A tag that isn't a version can't show "up to date".
+        let body = release_body("nightly");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (url, server) = one_shot_server(response);
+        let outcome = check_if_enabled(true, &url, "0.9.0", None).await;
+        assert_eq!(
+            outcome.map(|o| o.err()),
+            Some(Some("GitHub gave an unexpected answer"))
+        );
+        server.join().expect("server thread");
+    }
+
+    /// A development build is its version plus commits: the release it grew
+    /// from (or an older one) is no news, a newer official release is.
+    #[test]
+    fn a_development_build_is_offered_only_newer_releases() {
+        assert!(!is_newer("v0.11.0", "0.11.0+dev.6a0287a"));
+        assert!(!is_newer("v0.11.0", "0.12.0+dev.1"));
+        assert!(is_newer("v0.11.1", "0.11.0+dev.6a0287a"));
+    }
+
+    #[tokio::test]
+    async fn rate_limits_api_failures_and_bad_metadata_say_why() {
+        for (response, reason) in [
+            (
+                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 60\r\ncontent-length: 0\r\n\r\n"
+                    .to_string(),
+                "GitHub is limiting update checks right now; try again later",
+            ),
+            (
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n".to_string(),
+                "GitHub gave an unexpected answer",
+            ),
+            (
+                // A release without a tag: nothing to compare.
+                "HTTP/1.1 200 OK\r\ncontent-length: 28\r\n\r\n{\"html_url\": \"https://x/y\"}"
+                    .to_string(),
+                "GitHub gave an unexpected answer",
+            ),
+        ] {
+            let (url, server) = one_shot_server(response.clone());
+            let outcome = check_if_enabled(true, &url, "0.9.0", None).await;
+            assert_eq!(outcome.map(|o| o.err()), Some(Some(reason)), "{response:?}");
             server.join().expect("server thread");
         }
     }
 
     #[tokio::test]
-    async fn offline_connection_refused_is_a_silent_noop() {
+    async fn offline_connection_refused_says_so() {
         // Bind then drop to get a port with nothing listening.
         let port = {
             let l = TcpListener::bind("127.0.0.1:0").expect("bind");
             l.local_addr().expect("addr").port()
         };
         let url = format!("http://127.0.0.1:{port}/");
-        assert!(check_if_enabled(true, &url, "0.9.0", None).await.is_none());
+        let outcome = check_if_enabled(true, &url, "0.9.0", None).await;
+        assert_eq!(
+            outcome.map(|o| o.err()),
+            Some(Some("no internet connection"))
+        );
+    }
+
+    #[test]
+    fn only_an_up_to_date_answer_keeps_its_etag() {
+        let etag = Some("W/\"e\"".to_string());
+        let up_to_date = CheckOutcome {
+            update: None,
+            etag: etag.clone(),
+        };
+        assert_eq!(etag_to_store(&up_to_date), Some("W/\"e\""));
+        let pending = CheckOutcome {
+            update: Some(UpdateInfo {
+                version: "9.9.9".to_string(),
+                html_url: String::new(),
+                asset_urls: Vec::new(),
+            }),
+            etag,
+        };
+        assert_eq!(
+            etag_to_store(&pending),
+            None,
+            "a pending update must re-fetch"
+        );
+        let not_modified = CheckOutcome {
+            update: None,
+            etag: None,
+        };
+        assert_eq!(etag_to_store(&not_modified), None);
     }
 }

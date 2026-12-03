@@ -19,6 +19,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
@@ -29,12 +30,18 @@ use tracing::{debug, error, info, warn};
 pub struct QueueManager {
     queue: Arc<Mutex<VecDeque<DownloadTask>>>,
     active_downloads: Arc<Mutex<HashMap<String, DownloadHandle>>>,
-    max_concurrent: usize,
+    max_concurrent: AtomicUsize,
+    /// Segments for downloads that start from now on; changed by
+    /// [`QueueManager::set_limits`].
+    segments: AtomicUsize,
     engine: Arc<DownloadEngine>,
     file_organizer: Arc<FileOrganizer>,
     metadata_manager: Arc<MetadataManager>,
     event_log: Arc<EventLog>,
 }
+
+/// The most segments a download is split into: the GUI sliders' upper bound.
+const MAX_SEGMENTS: usize = 32;
 
 /// Download task
 #[derive(Debug, Clone)]
@@ -88,11 +95,64 @@ impl QueueManager {
         Self {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             active_downloads: Arc::new(Mutex::new(HashMap::new())),
-            max_concurrent,
-            engine: Arc::new(engine),
+            max_concurrent: AtomicUsize::new(max_concurrent),
+            segments: AtomicUsize::new(engine.segments()),
+            // Stopping a task stops the ffmpeg its yt-dlp started, too.
+            engine: Arc::new(engine.with_ytdlp_process_group()),
             file_organizer: Arc::new(file_organizer),
             metadata_manager: Arc::new(metadata_manager),
             event_log,
+        }
+    }
+
+    /// New limits from the GUI (UI-02). They govern downloads that start from
+    /// now on: running downloads keep their segments and are never stopped.
+    pub async fn set_limits(&self, max_concurrent: usize, segments: usize) {
+        self.max_concurrent
+            .store(max_concurrent.max(1), Ordering::SeqCst);
+        self.segments
+            .store(segments.clamp(1, MAX_SEGMENTS), Ordering::SeqCst);
+        info!(
+            "[QUEUE] limits for new downloads: max_concurrent={} segments={}",
+            self.max_concurrent.load(Ordering::SeqCst),
+            self.segments.load(Ordering::SeqCst)
+        );
+        // A higher limit may let queued tasks start now.
+        self.process_queue().await;
+    }
+
+    /// The shared download engine (its probe tells a direct file from a page).
+    pub fn engine(&self) -> &DownloadEngine {
+        &self.engine
+    }
+
+    /// The engine a task runs on: the shared one, or a copy with its own TLS
+    /// opt-in and the current segment count.
+    async fn engine_for(&self, task: &DownloadTask) -> Arc<DownloadEngine> {
+        let engine = if task.insecure_tls {
+            warn!(
+                "⚠️ [QUEUE] Task {} runs with TLS certificate validation DISABLED (per-download opt-in)",
+                task.id
+            );
+            Arc::new(self.engine.with_insecure_tls())
+        } else {
+            Arc::clone(&self.engine)
+        };
+        // A download with parts on disk keeps the plan they were written
+        // with: a different segment count fails the resume identity check
+        // and discards them. The sidecar is a file beside the download, so its
+        // count is used only for this URL and within the usual range.
+        let sidecar = crate::downloader::resume_guard::sidecar_path(&task.output_path);
+        let segments = match crate::downloader::resume_guard::read_sidecar(&sidecar).await {
+            Some(identity) if identity.is_for(&task.format.url) => {
+                identity.segment_count().clamp(1, MAX_SEGMENTS)
+            }
+            _ => self.segments.load(Ordering::SeqCst),
+        };
+        if engine.segments() == segments {
+            engine
+        } else {
+            Arc::new(engine.with_segments(segments))
         }
     }
 
@@ -393,6 +453,7 @@ impl QueueManager {
             self.log_cancellation(task_id).await;
 
             // 2. If active, cancel engine
+            let mut stopping = None;
             if was_downloading {
                 let mut active = self.active_downloads.lock().await;
                 if let Some(handle) = active.remove(task_id) {
@@ -401,6 +462,7 @@ impl QueueManager {
                     }
                     handle.join_handle.abort();
                     handle.progress_handle.abort();
+                    stopping = Some(handle.join_handle);
                 }
             }
 
@@ -410,7 +472,9 @@ impl QueueManager {
             // section); pause_task deliberately does NOT do this, so
             // cross-session resume keeps working.
             drop(queue);
+            Self::wait_stopped(stopping).await;
             Self::cleanup_task_artifacts(&output_path).await;
+            Self::clear_task_temp_dir(&output_path, task_id).await;
 
             info!("Cancelled task {}", task_id);
             return Ok(());
@@ -497,6 +561,7 @@ impl QueueManager {
         // re-inserts a placeholder on the next progress event — a phantom
         // `Downloading` entry for a task that no longer exists, which
         // `clear_completed` (Completed-only) can never remove.
+        let mut stopping = None;
         {
             let mut active = self.active_downloads.lock().await;
             if let Some(handle) = active.remove(task_id) {
@@ -508,8 +573,10 @@ impl QueueManager {
                 }
                 handle.join_handle.abort();
                 handle.progress_handle.abort();
+                stopping = Some(handle.join_handle);
             }
         }
+        Self::wait_stopped(stopping).await;
 
         info!("Removed task {} from queue and active downloads", task_id);
 
@@ -526,9 +593,75 @@ impl QueueManager {
         // both at merge time) and for tasks not found in the queue.
         if let Some(output_path) = output_path {
             Self::cleanup_task_artifacts(&output_path).await;
+            Self::clear_task_temp_dir(&output_path, task_id).await;
         }
 
         Ok(())
+    }
+
+    /// Wait, briefly, until an aborted download has been dropped, so its
+    /// yt-dlp and any ffmpeg it started have been killed and have exited
+    /// (the engine's process group) before its files are deleted.
+    async fn wait_stopped(download: Option<JoinHandle<()>>) {
+        if let Some(download) = download {
+            let _ = tokio::time::timeout(Duration::from_secs(5), download).await;
+        }
+    }
+
+    /// Delete what a staged download left in its own folder,
+    /// `<library>/Temp/<task id>/`: its in-flight files (see
+    /// [`is_in_flight_file`]), then the folder once empty.
+    ///
+    /// For a download whose partial data is no longer wanted only — moved to
+    /// the library, cancelled or removed — never on pause or failure, which
+    /// resume from these files. Nothing else is touched: the finished output
+    /// (`<stem>.<ext>`, say one that couldn't be organized) is kept whatever
+    /// the task's status, a path that isn't this task's staging folder (a download
+    /// queued before staging existed) or a folder that is a symlink is left
+    /// alone, symlinks inside are removed rather than followed, and a folder
+    /// still holding anything stays.
+    async fn clear_task_temp_dir(output_path: &Path, task_id: &str) {
+        if crate::utils::staged_library_root(output_path, task_id).is_none() {
+            return;
+        }
+        let (Some(dir), Some(stem)) = (
+            output_path.parent(),
+            output_path.file_stem().and_then(|s| s.to_str()),
+        ) else {
+            return;
+        };
+        let real_dir = tokio::fs::symlink_metadata(dir)
+            .await
+            .is_ok_and(|meta| meta.is_dir());
+        if !real_dir {
+            return;
+        }
+        let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let owned = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_in_flight_file(name, stem));
+            let is_dir = entry.file_type().await.map_or(true, |t| t.is_dir());
+            if owned && !is_dir {
+                if let Err(e) = tokio::fs::remove_file(entry.path()).await {
+                    warn!(
+                        "Failed to remove temporary file {}: {}",
+                        entry.path().display(),
+                        e
+                    );
+                }
+            }
+        }
+        if let Err(e) = tokio::fs::remove_dir(dir).await {
+            warn!(
+                "Kept the temporary folder {} (not empty or not removable): {}",
+                dir.display(),
+                e
+            );
+        }
     }
 
     /// Best-effort removal of a task's on-disk download litter: the
@@ -642,16 +775,17 @@ impl QueueManager {
             .count();
 
         debug!("   - Active downloads (from state): {}", active_count);
-        debug!("   - Max concurrent: {}", self.max_concurrent);
+        let max_concurrent = self.max_concurrent.load(Ordering::SeqCst);
+        debug!("   - Max concurrent: {}", max_concurrent);
 
-        if active_count >= self.max_concurrent {
+        if active_count >= max_concurrent {
             debug!("⚠️  [QUEUE] Max concurrent reached, skipping");
             return;
         }
 
         // Find candidates and ATOMICALLY pre-register them
         let mut tasks_to_start = Vec::new();
-        let slots_available = self.max_concurrent - active_count;
+        let slots_available = max_concurrent - active_count;
         let mut started_count = 0;
 
         for task in queue.iter_mut() {
@@ -803,7 +937,8 @@ impl QueueManager {
                 // re-extraction; a complete format re-selects itself by id.
                 let video_only = task.format.vcodec.as_deref().unwrap_or("none") != "none"
                     && task.format.acodec.as_deref().unwrap_or("none") == "none";
-                PageFallback::new(page_url, &task.format.format_id, video_only)
+                let aac = output_format == crate::utils::OutputFormat::Mp4;
+                PageFallback::new(page_url, &task.format.format_id, video_only, aac)
             })
         };
 
@@ -823,19 +958,10 @@ impl QueueManager {
         // task.status = TaskStatus::Downloading;
         // self.update_task_in_queue(task.clone()).await;
 
-        // Clone engine for the task. A flagged task gets its own
-        // insecure-TLS engine copy (native client + yt-dlp args) — the
-        // shared engine is never mutated, so unflagged tasks keep full
-        // certificate validation.
-        let engine = if task.insecure_tls {
-            warn!(
-                "⚠️ [QUEUE] Task {} runs with TLS certificate validation DISABLED (per-download opt-in)",
-                task_id
-            );
-            Arc::new(self.engine.with_insecure_tls())
-        } else {
-            Arc::clone(&self.engine)
-        };
+        // A flagged task gets its own insecure-TLS engine copy (native client
+        // + yt-dlp args) — the shared engine is never mutated, so unflagged
+        // tasks keep full certificate validation.
+        let engine = self.engine_for(&task).await;
         let active_downloads = Arc::clone(&self.active_downloads);
         let queue = Arc::clone(&self.queue);
         // Clone for progress handler to update active_downloads snapshot
@@ -928,6 +1054,7 @@ impl QueueManager {
                             ).await {
                                 Ok(final_path) => {
                                     info!("✅ [ORGANIZE] File organized at: {:?}", final_path);
+                                    Self::clear_task_temp_dir(&output_path, &task_id_for_closure).await;
                                     task.output_path = final_path.clone();
                                     task.status = TaskStatus::Completed;
                                     info!("Task {} completed and organized successfully", task_id_for_closure);
@@ -950,6 +1077,14 @@ impl QueueManager {
                                     // Don't fail the task, file is still downloaded
                                     task.status = TaskStatus::Completed;
                                     task.output_path = saved_path.clone();  // Keep the engine's saved path
+
+                                    // Logged too, so a restart shows the finished file
+                                    // (in its temporary folder) rather than a Paused task.
+                                    let _ = event_log.log(QueueEvent::TaskCompleted {
+                                        task_id: task_id_for_closure.clone(),
+                                        output_path: saved_path.clone(),
+                                        timestamp: Utc::now()
+                                    }).await;
 
                                     warn!("Task {} completed but organization failed: {}. File at: {:?}",
                                           task_id_for_closure, e, saved_path);
@@ -1045,7 +1180,10 @@ impl QueueManager {
             } else {
                 // The placeholder was inserted by process_queue, so it is gone
                 // only if pause/cancel removed it in the window since — rare,
-                // but reachable from the GUI.
+                // but reachable from the GUI. Dropping a JoinHandle detaches
+                // the task, so stop the download that pause/cancel asked for.
+                join_handle.abort();
+                progress_handler.abort();
                 true
             }
         };
@@ -1060,11 +1198,17 @@ impl QueueManager {
                 task_id
             );
 
-            // Rollback: Mark task as failed in queue
+            // Rollback: mark the task failed, unless pause/cancel already set
+            // the state the user asked for.
             let mut queue = self.queue.lock().await;
             if let Some(task_in_queue) = queue.iter_mut().find(|t| t.id == task_id) {
-                task_in_queue.status =
-                    TaskStatus::Failed("Internal error: pre-registration failed".to_string());
+                if !matches!(
+                    task_in_queue.status,
+                    TaskStatus::Paused | TaskStatus::Cancelled
+                ) {
+                    task_in_queue.status =
+                        TaskStatus::Failed("Internal error: pre-registration failed".to_string());
+                }
             }
             return;
         }
@@ -1157,8 +1301,10 @@ impl QueueManager {
         // Determine content type (default to Video for now)
         let content_type = ContentType::Video;
 
-        // Organize the file (move to proper location)
+        // Organize the file (move to proper location), inside the folder the
+        // user chose for it.
         let final_path = file_organizer
+            .rooted_for(downloaded_file_path, &task.id)
             .organize_file(
                 downloaded_file_path,
                 &task.video_info,
@@ -1271,6 +1417,31 @@ impl DownloadTask {
     }
 }
 
+/// Whether `name` is one of the in-flight files of a download whose output
+/// stem is `stem`: yt-dlp's `<stem>.<ext>.part`, `.ytdl`, `.part-FragN`,
+/// format downloads `<stem>.f<id>.<ext>` and ffmpeg's `<stem>.temp.<ext>`;
+/// the native engine's `<stem>.<ext>.part<N>`, `.merging` and
+/// `.rustloader-resume`. The finished output, `<stem>.<ext>`, never
+/// matches; a differently named file only when it looks like one of these
+/// (`<stem>.f….<ext>`, `<stem>.temp.<ext>`).
+fn is_in_flight_file(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('.')) else {
+        return false;
+    };
+    let numbered_part = rest
+        .rsplit_once(".part")
+        .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    [".part", ".ytdl", ".merging", ".rustloader-resume"]
+        .iter()
+        .any(|suffix| rest.ends_with(suffix))
+        || rest.contains(".part-Frag")
+        || numbered_part
+        || rest.starts_with("temp.")
+        || rest
+            .strip_prefix('f')
+            .is_some_and(|format| format.contains('.'))
+}
+
 #[cfg(test)]
 mod event_log_tests {
     use super::*;
@@ -1314,6 +1485,65 @@ mod event_log_tests {
             output_format: OutputFormat::Best,
             insecure_tls: false,
         }
+    }
+
+    /// UI-02: limits changed in the GUI apply to the next download without a
+    /// restart (the queue used to read them only at launch).
+    #[tokio::test]
+    async fn new_limits_apply_to_downloads_that_start_later() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (manager, _log) = make_manager(tmp.path()).await;
+        let task = probe_task("t", tmp.path().join("out.mp4"));
+        assert_eq!(manager.engine_for(&task).await.segments(), 1);
+
+        manager.set_limits(3, 12).await;
+
+        assert_eq!(manager.max_concurrent.load(Ordering::SeqCst), 3);
+        assert_eq!(manager.engine_for(&task).await.segments(), 12);
+        let insecure = DownloadTask {
+            insecure_tls: true,
+            ..task.clone()
+        };
+        assert_eq!(manager.engine_for(&insecure).await.segments(), 12);
+
+        // A paused download with parts on disk keeps its plan, or resuming
+        // it would throw the parts away.
+        let paused = probe_task("p", tmp.path().join("paused.mp4"));
+        crate::downloader::resume_guard::write_sidecar(
+            &crate::downloader::resume_guard::sidecar_path(&paused.output_path),
+            &crate::downloader::resume_guard::ResumeIdentity::new(&paused.format.url, 1 << 30, 4),
+        )
+        .await
+        .expect("sidecar");
+        assert_eq!(manager.engine_for(&paused).await.segments(), 4);
+
+        // A planted sidecar can't pick the plan: another URL's is ignored,
+        // and an absurd count is clamped.
+        let planted = |url: &str, count| {
+            crate::downloader::resume_guard::ResumeIdentity::new(url, 1 << 40, count)
+        };
+        let sidecar = crate::downloader::resume_guard::sidecar_path(&paused.output_path);
+        crate::downloader::resume_guard::write_sidecar(&sidecar, &planted("http://other/", 7))
+            .await
+            .expect("sidecar");
+        assert_eq!(manager.engine_for(&paused).await.segments(), 12);
+        crate::downloader::resume_guard::write_sidecar(
+            &sidecar,
+            &planted(&paused.format.url, 1_000_000),
+        )
+        .await
+        .expect("sidecar");
+        assert_eq!(manager.engine_for(&paused).await.segments(), MAX_SEGMENTS);
+        manager.set_limits(3, 1_000_000).await;
+        assert_eq!(manager.engine_for(&task).await.segments(), MAX_SEGMENTS);
+        manager.set_limits(3, 12).await;
+
+        manager.set_limits(0, 0).await;
+        assert_eq!(
+            manager.max_concurrent.load(Ordering::SeqCst),
+            1,
+            "never below one"
+        );
     }
 
     /// The regression: `process_queue` logged TaskStarted and then
@@ -1671,5 +1901,1135 @@ mod remove_task_tests {
             manager.active_downloads.lock().await.is_empty(),
             "the removed task must leave no active entry behind"
         );
+    }
+}
+
+#[cfg(test)]
+mod organize_tests {
+    use super::*;
+    use crate::utils::OrganizationSettings;
+
+    /// UI-03: a completed download is organized inside the folder it was saved
+    /// to (the user's Download Location), not the organizer's startup folder.
+    #[tokio::test]
+    async fn a_completed_download_is_organized_in_its_own_folder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let startup_root = FileOrganizer {
+            base_dir: tmp.path().join("startup-root"),
+            settings: OrganizationSettings::default(),
+        };
+        let chosen = tmp.path().join("Media");
+        tokio::fs::create_dir(&chosen).await.expect("mkdir");
+        let saved = chosen.join("clip.mp4");
+        tokio::fs::write(&saved, b"media").await.expect("write");
+        let task = DownloadTask {
+            id: "t".to_string(),
+            video_info: VideoInfo {
+                title: "clip".to_string(),
+                url: "https://example.com/v".to_string(),
+                ..Default::default()
+            },
+            format: Format::default(),
+            output_path: saved.clone(),
+            status: TaskStatus::Downloading,
+            progress: None,
+            added_at: Utc::now(),
+            output_format: OutputFormat::Best,
+            insecure_tls: false,
+        };
+
+        let organized = QueueManager::organize_completed_file_static(
+            Arc::new(startup_root),
+            Arc::new(MetadataManager::new(tmp.path())),
+            &task,
+            &saved,
+        )
+        .await
+        .expect("organize");
+
+        assert!(
+            organized.starts_with(chosen.join("Rustloader")),
+            "{organized:?}"
+        );
+        assert!(!tmp.path().join("startup-root").exists());
+    }
+}
+
+#[cfg(test)]
+mod in_flight_name_tests {
+    use super::is_in_flight_file;
+
+    /// The cleanup deletes yt-dlp's and the native engine's in-flight files
+    /// and never the finished output, `<stem>.<ext>`.
+    #[test]
+    fn only_in_flight_files_are_recognized() {
+        for name in [
+            "clip.mp4.part",
+            "clip.mp4.ytdl",
+            "clip.mp4.part-Frag12",
+            "clip.mp4.part-Frag12.part",
+            "clip.f137.mp4",
+            "clip.fhls-720p.mp4.part",
+            "clip.f1.m4a.ytdl",
+            "clip.temp.mp4",
+            "clip.mp4.part0",
+            "clip.mp4.part15",
+            "clip.mp4.merging",
+            "clip.mp4.rustloader-resume",
+        ] {
+            assert!(is_in_flight_file(name, "clip"), "{name}");
+        }
+        for name in [
+            "clip.mp4",
+            "clip.flac",
+            "clip.webm",
+            "clip.tar.gz",
+            "clip.mp4.evil",
+            "clipper.mp4.part",
+            "other.mp4.part",
+            "clip",
+        ] {
+            assert!(!is_in_flight_file(name, "clip"), "{name}");
+        }
+        assert!(is_in_flight_file("a.b.mp4.part", "a.b"));
+        assert!(!is_in_flight_file("a.b.mp4", "a.b"));
+    }
+}
+
+/// The directory contract, end to end through the queue: a download is
+/// written in `<library>/Temp/<task id>/`, lands in the library's `Videos`
+/// tree when finished, and never puts an unfinished file in the folder the
+/// user chose.
+#[cfg(all(test, unix))]
+mod staging_tests {
+    use super::*;
+    use crate::downloader::DownloadConfig;
+    use crate::utils::{staged_output_path, OrganizationSettings};
+
+    /// A stand-in for yt-dlp that writes what the real one writes, where the
+    /// real one writes it — beside its `-o` (`<folder>/<stem>.%(ext)s`): the
+    /// `.part`, `.ytdl` and a fragment, then two format files merged through
+    /// an ffmpeg-style `.temp` file. While its partial files exist it records
+    /// the `-o` it got and what `chosen` and its own folder hold, and notes a
+    /// `.part` it continued from. The page URL steers it: `hold` waits to be
+    /// killed (a resumed run finishes), `fail` exits with yt-dlp's error
+    /// line (`failonce` only on a first run, so a Retry finishes), `pair`
+    /// waits until two downloads are in flight at once, `ffmpeg` leaves a
+    /// child (its pid in `logs/ffmpeg.<task id>`) re-creating the `.temp`
+    /// file as fast as it can for as long as `logs` exists.
+    fn stub_ytdlp(dir: &Path, chosen: &Path, logs: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(logs).expect("logs");
+        let script = format!(
+            r#"#!/bin/sh
+for a; do [ "$prev" = "-o" ] && out=$a; prev=$a; last=$a; done
+base=${{out%'.%(ext)s'}}
+temp=$(dirname "$(dirname "$out")")
+logs='{logs}'
+printf '%s\n' "$out" >> "$logs/args"
+resumed=
+if [ -e "$base.mp4.part" ]; then printf '%s\n' "$out" >> "$logs/resumed"; resumed=1; fi
+printf 'part' >> "$base.mp4.part"
+printf '{{}}' > "$base.mp4.ytdl"
+printf 'frag' > "$base.mp4.part-Frag1.part"
+case $last in *pair*)
+  i=0
+  while [ $(( $(ls "$temp"/*/*.mp4.part 2>/dev/null | wc -l) )) -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+  ls "$temp" > "$logs/temp-during.$$" ;;
+esac
+ls -A '{chosen}' > "$logs/chosen-during.$$"
+ls -A "$(dirname "$out")" > "$logs/task-during.$$"
+case $last in *ffmpeg*)
+  ( i=0; while [ -d "$logs" ] && [ $i -lt 2000000 ]; do : >> "$base.temp.mp4"; i=$((i+1)); done ) >/dev/null 2>&1 &
+  printf '%s' $! > "$logs/ffmpeg.$(basename "$(dirname "$out")")"
+  wait ;;
+esac
+case $last in *hold*)
+  i=0
+  while [ -z "$resumed" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done ;;
+esac
+case $last in
+  *failonce*) [ -z "$resumed" ] && {{ echo "ERROR: [generic] stub: HTTP Error 500: Internal Server Error" >&2; exit 1; }} ;;
+  *fail*) echo "ERROR: [generic] stub: HTTP Error 500: Internal Server Error" >&2; exit 1 ;;
+esac
+rm -f "$base.mp4.part-Frag1.part"
+printf '%s' "$out" > "$base.f1.mp4"
+printf 'audio' > "$base.f2.m4a"
+cat "$base.f1.mp4" > "$base.temp.mp4"
+mv "$base.temp.mp4" "$base.mp4"
+rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
+"#,
+            logs = logs.display(),
+            chosen = chosen.display(),
+        );
+        let stub = dir.join("yt-dlp-stub");
+        std::fs::write(&stub, script).expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        stub
+    }
+
+    async fn manager(
+        state: &Path,
+        stub: &Path,
+        concurrent: usize,
+        protected: Option<&Path>,
+    ) -> Arc<QueueManager> {
+        std::fs::create_dir_all(state).expect("state");
+        let event_log = Arc::new(EventLog::new(state).await.expect("event log"));
+        let mut engine = DownloadEngine::new(DownloadConfig {
+            segments: 1,
+            ..Default::default()
+        })
+        .with_ytdlp_program(stub.to_str().expect("utf-8 path"));
+        if let Some(dir) = protected {
+            engine = engine.with_protected_dir(dir);
+        }
+        // Never used: a staged download is organized into its own library.
+        let organizer = FileOrganizer {
+            base_dir: state.join("not-used"),
+            settings: OrganizationSettings::default(),
+        };
+        Arc::new(QueueManager::new(
+            concurrent,
+            engine,
+            organizer,
+            MetadataManager::new(state),
+            event_log,
+        ))
+    }
+
+    async fn manager_at(state: &Path, stub: &Path) -> Arc<QueueManager> {
+        manager(state, stub, 1, None).await
+    }
+
+    /// A task as the backend queues it: saving `clip.mp4` to `chosen`,
+    /// staged in `chosen/Rustloader/Temp/<id>/`. The direct URL refuses at
+    /// once, so the engine takes the yt-dlp path with the page URL.
+    fn staged_task(id: &str, chosen: &Path, page: &str, direct: &str) -> DownloadTask {
+        DownloadTask {
+            id: id.to_string(),
+            video_info: VideoInfo {
+                title: "clip".to_string(),
+                url: page.to_string(),
+                ..Default::default()
+            },
+            format: Format {
+                url: direct.to_string(),
+                ..Default::default()
+            },
+            output_path: staged_output_path(&chosen.join("clip.mp4"), id).expect("staged"),
+            status: TaskStatus::Queued,
+            progress: None,
+            added_at: Utc::now(),
+            output_format: OutputFormat::Best,
+            insecure_tls: false,
+        }
+    }
+
+    const REFUSED: &str = "http://127.0.0.1:1/never.mp4";
+
+    fn task_dir(chosen: &Path, id: &str) -> PathBuf {
+        chosen.join("Rustloader").join("Temp").join(id)
+    }
+
+    fn finished(status: &TaskStatus) -> bool {
+        matches!(
+            status,
+            TaskStatus::Completed | TaskStatus::Failed(_) | TaskStatus::Cancelled
+        )
+    }
+
+    async fn wait_for(manager: &QueueManager, id: &str) -> DownloadTask {
+        for _ in 0..400 {
+            if let Some(task) = manager
+                .get_all_tasks()
+                .await
+                .into_iter()
+                .find(|t| t.id == id)
+            {
+                if finished(&task.status) {
+                    return task;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("task {id} never finished");
+    }
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// Every record the stub wrote under `prefix`, one per run.
+    fn records(logs: &Path, prefix: &str) -> Vec<String> {
+        names(logs)
+            .into_iter()
+            .filter(|name| name.starts_with(prefix))
+            .map(|name| std::fs::read_to_string(logs.join(name)).expect("read record"))
+            .collect()
+    }
+
+    fn template(chosen: &Path, id: &str) -> String {
+        task_dir(chosen, id)
+            .join("clip.%(ext)s")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Requirements 1–4, 6 and 8: yt-dlp is pointed into the task's folder,
+    /// its partial files, fragments and merge intermediates stay there, the
+    /// chosen folder holds only the library meanwhile, and the finished file
+    /// is in `Videos` with the temporary folder gone.
+    #[tokio::test]
+    async fn a_download_is_written_in_temp_and_lands_in_videos() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let state = tmp.path().join("state");
+        let manager = manager(&state, &stub, 1, None).await;
+
+        manager
+            .add_task(staged_task(
+                "task-1",
+                &chosen,
+                "https://example.com/clip",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-1").await;
+
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(
+            records(&logs, "args"),
+            [format!("{}\n", template(&chosen, "task-1"))]
+        );
+        let during = records(&logs, "task-during").concat();
+        for partial in ["clip.mp4.part", "clip.mp4.ytdl", "clip.mp4.part-Frag1.part"] {
+            assert!(
+                during.contains(partial),
+                "{partial} not in the task folder: {during}"
+            );
+        }
+        assert_eq!(records(&logs, "chosen-during"), ["Rustloader\n"]);
+
+        assert!(
+            done.output_path
+                .starts_with(chosen.join("Rustloader").join("Videos")),
+            "{:?}",
+            done.output_path
+        );
+        assert_eq!(
+            std::fs::read_to_string(&done.output_path).expect("finished file"),
+            template(&chosen, "task-1")
+        );
+        assert!(!task_dir(&chosen, "task-1").exists());
+        assert!(names(&chosen.join("Rustloader").join("Temp")).is_empty());
+        assert_eq!(names(&chosen), ["Rustloader"]);
+        assert!(!state.join("not-used").exists());
+    }
+
+    /// Requirement 5: pause keeps the partial files; after a restart the
+    /// queue comes back from the event log with the same staged path, and
+    /// the resumed download continues from its own `.part`.
+    #[tokio::test]
+    async fn a_paused_download_resumes_from_its_temp_folder_after_a_restart() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let state = tmp.path().join("state");
+        let staged = task_dir(&chosen, "task-r");
+
+        let first = manager(&state, &stub, 1, None).await;
+        first
+            .add_task(staged_task(
+                "task-r",
+                &chosen,
+                "https://example.com/clip-hold",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        first.process_queue().await;
+        wait_until("the partial files", || {
+            !records(&logs, "task-during").is_empty()
+        })
+        .await;
+        first.pause_task("task-r").await.expect("pause");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            staged.join("clip.mp4.part").exists(),
+            "{:?}",
+            names(&staged)
+        );
+        assert!(
+            staged.join("clip.mp4.ytdl").exists(),
+            "{:?}",
+            names(&staged)
+        );
+        drop(first);
+
+        let second = manager(&state, &stub, 1, None).await;
+        second.rehydrate().await.expect("rehydrate");
+        let restored = second
+            .get_all_tasks()
+            .await
+            .into_iter()
+            .find(|t| t.id == "task-r")
+            .expect("restored");
+        assert_eq!(restored.status, TaskStatus::Paused);
+        assert_eq!(restored.output_path, staged.join("clip.mp4"));
+
+        second.resume_task("task-r").await.expect("resume");
+        let done = wait_for(&second, "task-r").await;
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(
+            records(&logs, "resumed"),
+            [format!("{}\n", template(&chosen, "task-r"))]
+        );
+        assert!(done
+            .output_path
+            .starts_with(chosen.join("Rustloader").join("Videos")));
+        assert!(!staged.exists());
+        assert_eq!(names(&chosen), ["Rustloader"]);
+    }
+
+    /// Requirements 9 and 10: two downloads of one title at once each work
+    /// in their own folder, and finish as two files, neither overwritten.
+    #[tokio::test]
+    async fn two_downloads_with_one_name_never_share_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 2, None).await;
+
+        for id in ["task-a", "task-b"] {
+            manager
+                .add_task(staged_task(
+                    id,
+                    &chosen,
+                    "https://example.com/clip-pair",
+                    REFUSED,
+                ))
+                .await
+                .expect("add");
+        }
+        manager.process_queue().await;
+        let a = wait_for(&manager, "task-a").await;
+        let b = wait_for(&manager, "task-b").await;
+
+        assert!(
+            records(&logs, "temp-during")
+                .iter()
+                .any(|seen| seen.contains("task-a") && seen.contains("task-b")),
+            "the two downloads never ran at the same time"
+        );
+        assert_eq!(
+            (&a.status, &b.status),
+            (&TaskStatus::Completed, &TaskStatus::Completed)
+        );
+        assert_ne!(a.output_path, b.output_path);
+        for (task, id) in [(&a, "task-a"), (&b, "task-b")] {
+            assert_eq!(
+                std::fs::read_to_string(&task.output_path).expect("finished file"),
+                template(&chosen, id),
+                "{id} holds another download's bytes"
+            );
+            assert!(!task_dir(&chosen, id).exists());
+        }
+        assert_eq!(names(&chosen), ["Rustloader"]);
+    }
+
+    /// Requirements 12 and 14: a failure keeps its partial files, and Retry
+    /// continues from them; Cancel and Remove delete the task's own folder
+    /// and nothing else — not a same-named file in the chosen folder, not
+    /// another task's folder, and not what a symlink in the task's folder
+    /// points at.
+    #[tokio::test]
+    async fn cancel_and_remove_clear_only_the_tasks_folder_and_a_failure_keeps_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        std::fs::write(chosen.join("notes.txt"), "mine").expect("notes");
+        std::fs::write(chosen.join("clip.mp4.part"), "older download").expect("legacy");
+        let other = task_dir(&chosen, "other-task");
+        std::fs::create_dir_all(&other).expect("other");
+        std::fs::write(other.join("clip.mp4.part"), "other").expect("other part");
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "keep").expect("outside");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 3, None).await;
+
+        for (id, page) in [
+            ("task-r", "https://example.com/clip-failonce"),
+            ("task-x", "https://example.com/clip-fail"),
+            ("task-c", "https://example.com/clip-hold"),
+        ] {
+            manager
+                .add_task(staged_task(id, &chosen, page, REFUSED))
+                .await
+                .expect("add");
+        }
+        manager.process_queue().await;
+
+        for id in ["task-r", "task-x"] {
+            let failed = wait_for(&manager, id).await;
+            assert!(
+                matches!(failed.status, TaskStatus::Failed(_)),
+                "{id}: {:?}",
+                failed.status
+            );
+            let kept = task_dir(&chosen, id);
+            assert!(
+                kept.join("clip.mp4.part").exists(),
+                "{id}: {:?}",
+                names(&kept)
+            );
+            assert!(
+                kept.join("clip.mp4.ytdl").exists(),
+                "{id}: {:?}",
+                names(&kept)
+            );
+        }
+
+        // Retry continues from the kept `.part` and finishes.
+        manager.resume_task("task-r").await.expect("retry");
+        let retried = wait_for(&manager, "task-r").await;
+        assert_eq!(retried.status, TaskStatus::Completed);
+        assert_eq!(
+            records(&logs, "resumed"),
+            [format!("{}\n", template(&chosen, "task-r"))]
+        );
+        assert!(!task_dir(&chosen, "task-r").exists());
+
+        let cancelled = task_dir(&chosen, "task-c");
+        wait_until("task-c's partial files", || {
+            cancelled.join("clip.mp4.ytdl").exists()
+        })
+        .await;
+        std::os::unix::fs::symlink(&outside, cancelled.join("clip.mp4.part-Frag9.part"))
+            .expect("symlink");
+        manager.cancel_task("task-c").await.expect("cancel");
+        assert!(!cancelled.exists(), "{:?}", names(&cancelled));
+        assert_eq!(std::fs::read_to_string(&outside).expect("outside"), "keep");
+
+        // Remove discards a failed download's partial files.
+        manager.remove_task("task-x").await.expect("remove");
+        assert!(!task_dir(&chosen, "task-x").exists());
+
+        assert_eq!(names(&chosen), ["Rustloader", "clip.mp4.part", "notes.txt"]);
+        assert_eq!(
+            names(&chosen.join("Rustloader").join("Temp")),
+            ["other-task"]
+        );
+        assert_eq!(names(&other), ["clip.mp4.part"]);
+    }
+
+    /// Cancel, Remove and Pause stop the ffmpeg a download's yt-dlp started,
+    /// not only yt-dlp: Cancel and Remove return once it has exited, so
+    /// nothing re-creates a file in the task folder and the folder goes.
+    #[tokio::test]
+    async fn stopping_a_download_stops_the_ffmpeg_its_ytdlp_started() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 3, None).await;
+        let ids = ["task-c", "task-x", "task-p"];
+        for id in ids {
+            manager
+                .add_task(staged_task(
+                    id,
+                    &chosen,
+                    "https://example.com/clip-ffmpeg",
+                    REFUSED,
+                ))
+                .await
+                .expect("add");
+        }
+        manager.process_queue().await;
+        let pid = |id: &str| -> Option<libc::pid_t> {
+            std::fs::read_to_string(logs.join(format!("ffmpeg.{id}")))
+                .ok()?
+                .parse()
+                .ok()
+        };
+        wait_until("three ffmpegs writing", || {
+            ids.iter()
+                .all(|id| pid(id).is_some() && task_dir(&chosen, id).join("clip.temp.mp4").exists())
+        })
+        .await;
+        let alive = |id: &str| unsafe { libc::kill(pid(id).expect("pid"), 0) } == 0;
+
+        manager.cancel_task("task-c").await.expect("cancel");
+        manager.remove_task("task-x").await.expect("remove");
+        for id in ["task-c", "task-x"] {
+            let dir = task_dir(&chosen, id);
+            assert!(!dir.exists(), "{id} kept its folder: {:?}", names(&dir));
+            assert!(!alive(id), "{id}'s ffmpeg outlived the download");
+        }
+
+        // Pause doesn't wait for the download to stop; its files stay.
+        manager.pause_task("task-p").await.expect("pause");
+        wait_until("task-p's ffmpeg to exit", || !alive("task-p")).await;
+        let paused = task_dir(&chosen, "task-p");
+        assert!(
+            paused.join("clip.mp4.part").exists(),
+            "{:?}",
+            names(&paused)
+        );
+    }
+
+    /// A task folder that is a symlink is not followed: cancelling the task
+    /// leaves the files it points at alone.
+    #[tokio::test]
+    async fn a_task_folder_that_is_a_symlink_is_not_followed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(chosen.join("Rustloader").join("Temp")).expect("temp");
+        std::fs::create_dir(&elsewhere).expect("elsewhere");
+        std::fs::write(elsewhere.join("clip.mp4.part"), "not ours").expect("file");
+        std::os::unix::fs::symlink(&elsewhere, task_dir(&chosen, "task-s")).expect("link");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+
+        manager
+            .add_task(staged_task(
+                "task-s",
+                &chosen,
+                "https://example.com/clip",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.cancel_task("task-s").await.expect("cancel");
+
+        assert_eq!(names(&elsewhere), ["clip.mp4.part"]);
+    }
+
+    /// A download queued before staging existed (its output directly in the
+    /// chosen folder) still finishes there and is organized into the
+    /// library beside it, as before; Remove then leaves the folder alone.
+    #[tokio::test]
+    async fn a_download_queued_before_staging_keeps_its_old_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        std::fs::write(chosen.join("notes.txt"), "mine").expect("notes");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+        let mut task = staged_task("task-old", &chosen, "https://example.com/clip", REFUSED);
+        task.output_path = chosen.join("clip.mp4");
+
+        manager.add_task(task).await.expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-old").await;
+
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(
+            records(&logs, "args"),
+            [format!("{}\n", chosen.join("clip.%(ext)s").display())]
+        );
+        assert!(done
+            .output_path
+            .starts_with(chosen.join("Rustloader").join("Videos")));
+        manager.remove_task("task-old").await.expect("remove");
+        assert_eq!(names(&chosen), ["Rustloader", "notes.txt"]);
+        assert!(!chosen.join("Rustloader").join("Temp").exists());
+    }
+
+    /// A finished download that couldn't be organized stays where it was
+    /// finished, in its temporary folder; the event log records it as
+    /// finished there, and Cancel then Remove (which drop the task, not the
+    /// user's file) leave it.
+    #[tokio::test]
+    async fn a_finished_file_that_could_not_be_organized_is_never_deleted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir_all(chosen.join("Rustloader")).expect("library");
+        std::fs::write(chosen.join("Rustloader").join("Videos"), "not a folder").expect("file");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+
+        manager
+            .add_task(staged_task(
+                "task-o",
+                &chosen,
+                "https://example.com/clip",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-o").await;
+
+        assert_eq!(done.status, TaskStatus::Completed);
+        let kept = task_dir(&chosen, "task-o").join("clip.mp4");
+        assert_eq!(done.output_path, kept);
+
+        // A restart shows it finished, where it is — not as a Paused task.
+        let restarted = manager_at(&tmp.path().join("state"), &stub).await;
+        restarted.rehydrate().await.expect("rehydrate");
+        let restored = restarted
+            .get_all_tasks()
+            .await
+            .into_iter()
+            .find(|t| t.id == "task-o")
+            .expect("restored");
+        assert_eq!(
+            (restored.status, restored.output_path),
+            (TaskStatus::Completed, kept.clone())
+        );
+        // Cancel first: the task is no longer Completed when it is removed.
+        restarted.cancel_task("task-o").await.expect("cancel");
+        restarted.remove_task("task-o").await.expect("remove");
+        assert_eq!(
+            std::fs::read_to_string(&kept).expect("the finished file"),
+            template(&chosen, "task-o")
+        );
+    }
+
+    /// Requirement 13: a `Temp` that can't hold the task's folder fails the
+    /// download before anything is written, and the chosen folder is left
+    /// as it was.
+    #[tokio::test]
+    async fn a_temp_folder_that_cannot_be_made_fails_the_download_safely() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir_all(chosen.join("Rustloader")).expect("library");
+        std::fs::write(chosen.join("Rustloader").join("Temp"), "not a folder").expect("file");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+
+        manager
+            .add_task(staged_task(
+                "task-t",
+                &chosen,
+                "https://example.com/clip",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-t").await;
+
+        let TaskStatus::Failed(reason) = &done.status else {
+            panic!("expected a failure, got {:?}", done.status);
+        };
+        assert!(
+            reason.contains("could not create output directory"),
+            "{reason}"
+        );
+        assert!(
+            records(&logs, "args").is_empty(),
+            "yt-dlp must not have run"
+        );
+        assert_eq!(names(&chosen), ["Rustloader"]);
+        assert_eq!(names(&chosen.join("Rustloader")), ["Temp"]);
+    }
+
+    /// Requirement 12: a `Temp` that is a symlink into Rustloader's data
+    /// folder is refused, as the chosen folder itself would be.
+    #[tokio::test]
+    async fn a_temp_folder_leading_into_the_data_folder_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).expect("data");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir_all(chosen.join("Rustloader")).expect("library");
+        std::os::unix::fs::symlink(&data, chosen.join("Rustloader").join("Temp")).expect("link");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, Some(&data)).await;
+
+        manager
+            .add_task(staged_task(
+                "task-d",
+                &chosen,
+                "https://example.com/clip",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-d").await;
+
+        let TaskStatus::Failed(reason) = &done.status else {
+            panic!("expected a refusal, got {:?}", done.status);
+        };
+        assert!(reason.contains("refusing"), "{reason}");
+        assert!(names(&data).is_empty(), "{:?}", names(&data));
+        assert!(
+            records(&logs, "args").is_empty(),
+            "yt-dlp must not have run"
+        );
+    }
+
+    /// Requirement 15: a direct file (the native engine) is staged the same
+    /// way — its in-flight file sits in the task's folder while the chosen
+    /// folder holds only the library — and lands in `Videos` intact.
+    #[tokio::test]
+    async fn a_direct_file_is_staged_then_organized_too() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/clip.mp4", listener.local_addr().expect("addr"));
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let served = body.clone();
+        tokio::spawn(async move {
+            let mut go = Some(go_rx);
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let probe = String::from_utf8_lossy(&request[..n]).contains("bytes=0-0");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    served.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let half = served.len() / 2;
+                let _ = socket.write_all(&served[..half]).await;
+                if !probe {
+                    // Hold the transfer half-way until the test has looked.
+                    if let Some(go) = go.take() {
+                        let _ = go.await;
+                    }
+                }
+                let _ = socket.write_all(&served[half..]).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+        manager
+            .add_task(staged_task("task-n", &chosen, &url, &url))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+
+        let staged = task_dir(&chosen, "task-n");
+        wait_until("the in-flight file", || {
+            staged.join("clip.mp4.part0").exists()
+        })
+        .await;
+        assert_eq!(names(&chosen), ["Rustloader"]);
+        let _ = go_tx.send(());
+        let done = wait_for(&manager, "task-n").await;
+
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert!(
+            records(&logs, "args").is_empty(),
+            "a direct file needs no yt-dlp"
+        );
+        assert!(done
+            .output_path
+            .starts_with(chosen.join("Rustloader").join("Videos")));
+        assert_eq!(
+            std::fs::read(&done.output_path).expect("finished file"),
+            body
+        );
+        assert!(!staged.exists(), "{:?}", names(&staged));
+        assert_eq!(names(&chosen), ["Rustloader"]);
+    }
+
+    /// Requirements 6–8 with the real tools: the bundled yt-dlp downloads an
+    /// HLS stream (fragments) and a split DASH stream (two formats merged by
+    /// ffmpeg) from local fixtures, served slowly enough to watch. Every file
+    /// that appears while they run is inside the task's temporary folder,
+    /// the finished files are in `Videos`, and nothing else is left. Opt-in:
+    /// `RUSTLOADER_REAL_TOOLS=dist/Rustloader.app/Contents/Resources/bin \
+    ///  cargo test --lib staging_tests::real_tools -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs RUSTLOADER_REAL_TOOLS (yt-dlp and ffmpeg)"]
+    async fn real_tools_keep_hls_and_dash_files_in_temp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tools = std::fs::canonicalize(
+            std::env::var("RUSTLOADER_REAL_TOOLS").expect("RUSTLOADER_REAL_TOOLS"),
+        )
+        .expect("tools folder");
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Fixtures: 12 s of test picture and tone, as 1 s HLS segments and as
+        // separate DASH video and audio representations.
+        let fixtures = tmp.path().join("fixtures");
+        for (dir, args) in [
+            (
+                "hls",
+                vec![
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "25",
+                    "-c:a",
+                    "aac",
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    "1",
+                    "-hls_list_size",
+                    "0",
+                    "index.m3u8",
+                ],
+            ),
+            (
+                "dash",
+                vec![
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-g",
+                    "25",
+                    "-c:a",
+                    "aac",
+                    "-f",
+                    "dash",
+                    "-seg_duration",
+                    "1",
+                    "-adaptation_sets",
+                    "id=0,streams=v id=1,streams=a",
+                    "manifest.mpd",
+                ],
+            ),
+        ] {
+            let folder = fixtures.join(dir);
+            std::fs::create_dir_all(&folder).expect("fixture folder");
+            let made = std::process::Command::new(tools.join("ffmpeg"))
+                .current_dir(&folder)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=320x180:rate=25",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100",
+                    "-t",
+                    "12",
+                ])
+                .args(args)
+                .status()
+                .expect("run ffmpeg");
+            assert!(made.success(), "ffmpeg could not make the {dir} fixture");
+        }
+
+        // Serves the fixtures with their media types, 150 ms per segment.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let root = fixtures.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let root = root.clone();
+                tokio::spawn(async move {
+                    let mut request = vec![0u8; 8192];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&request[..n]).to_string();
+                    let path = line.split_whitespace().nth(1).unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or("").trim_start_matches('/');
+                    let file = root.join(path);
+                    let Ok(body) = (if path.contains("..") {
+                        Err(std::io::ErrorKind::NotFound.into())
+                    } else {
+                        tokio::fs::read(&file).await
+                    }) else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let kind = match file.extension().and_then(|e| e.to_str()) {
+                        Some("m3u8") => "application/vnd.apple.mpegurl",
+                        Some("mpd") => "application/dash+xml",
+                        Some("ts") => "video/mp2t",
+                        Some("m4s") => "video/iso.segment",
+                        _ => "application/octet-stream",
+                    };
+                    if matches!(
+                        file.extension().and_then(|e| e.to_str()),
+                        Some("ts" | "m4s")
+                    ) {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        // yt-dlp from the bundle, with the bundle's ffmpeg on its PATH.
+        let wrapper = tmp.path().join("yt-dlp");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nPATH='{tools}':\"$PATH\"\nexec '{tools}/yt-dlp' \"$@\"\n",
+                tools = tools.display()
+            ),
+        )
+        .expect("wrapper");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let manager = manager(&tmp.path().join("state"), &wrapper, 1, None).await;
+
+        for (id, page, format_id, acodec) in [
+            ("task-hls", format!("{base}/hls/index.m3u8"), "best", "mp4a"),
+            (
+                "task-dash",
+                format!("{base}/dash/manifest.mpd"),
+                "bv*",
+                "none",
+            ),
+        ] {
+            let mut task = staged_task(id, &chosen, &page, &page);
+            task.format.format_id = format_id.to_string();
+            task.format.vcodec = Some("avc1".to_string());
+            task.format.acodec = Some(acodec.to_string());
+            manager.add_task(task).await.expect("add");
+            manager.process_queue().await;
+
+            // Everything that appears under the chosen folder while it runs.
+            let mut seen = std::collections::BTreeSet::new();
+            let done = loop {
+                let mut stack = vec![chosen.clone()];
+                while let Some(dir) = stack.pop() {
+                    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            stack.push(path);
+                        } else if let Ok(rel) = path.strip_prefix(&chosen) {
+                            seen.insert(rel.to_path_buf());
+                        }
+                    }
+                }
+                let task = manager
+                    .get_all_tasks()
+                    .await
+                    .into_iter()
+                    .find(|t| t.id == id);
+                match task {
+                    Some(task) if finished(&task.status) => break task,
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+
+            assert_eq!(done.status, TaskStatus::Completed, "{id}");
+            let temp = Path::new("Rustloader").join("Temp").join(id);
+            let videos = Path::new("Rustloader").join("Videos");
+            let stray: Vec<_> = seen
+                .iter()
+                .filter(|p| !p.starts_with(&temp) && !p.starts_with(&videos))
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "{id}: files outside its temp folder: {stray:?}"
+            );
+            let in_flight: Vec<String> = seen
+                .iter()
+                .filter(|p| p.starts_with(&temp))
+                .map(|p| {
+                    p.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            println!("{id}: seen in {}: {in_flight:?}", temp.display());
+            assert!(
+                in_flight
+                    .iter()
+                    .any(|n| n.ends_with(".part") || n.ends_with(".ytdl")),
+                "{id}: {in_flight:?}"
+            );
+            if id == "task-hls" {
+                assert!(
+                    in_flight.iter().any(|n| n.contains("-Frag")),
+                    "{id}: {in_flight:?}"
+                );
+            } else {
+                // Two formats downloaded separately, then merged by ffmpeg.
+                let formats = in_flight
+                    .iter()
+                    .filter(|n| n.starts_with("clip.f") && !n.ends_with(".ytdl"))
+                    .map(|n| n.split('.').nth(1).unwrap_or_default().to_string())
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert!(formats.len() >= 2, "{id}: {in_flight:?}");
+            }
+            assert!(
+                done.output_path.starts_with(chosen.join(&videos)),
+                "{:?}",
+                done.output_path
+            );
+            assert!(
+                std::fs::metadata(&done.output_path)
+                    .expect("finished")
+                    .len()
+                    > 10_000
+            );
+            assert!(!chosen.join(&temp).exists(), "{id}: temp folder left");
+        }
+        assert_eq!(names(&chosen), ["Rustloader"]);
+        assert!(names(&chosen.join("Rustloader").join("Temp")).is_empty());
     }
 }

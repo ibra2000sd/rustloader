@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde_json;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 use tokio::process::Command as AsyncCommand;
 use tracing::{debug, error, info, warn};
 
@@ -19,6 +20,95 @@ use tracing::{debug, error, info, warn};
 /// standalone YouTube extraction is ~6s, so this leaves ~10x headroom. A
 /// constant for now; could be made configurable later.
 const EXTRACTION_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(60);
+
+/// A private, empty directory created for this process, which every yt-dlp
+/// run uses as its working directory.
+///
+/// yt-dlp loads `yt-dlp.conf` from its working directory, so starting it
+/// wherever Rustloader was started (`cd ~/Downloads && rustloader <url>`) let
+/// a downloaded file add options such as `--exec`. The user's own and the
+/// system's yt-dlp configuration are not affected.
+///
+/// It is checked before every use: a temp cleaner may delete it while
+/// Rustloader runs, and in a shared `/tmp` another user could then create a
+/// directory with the same name. Anything that isn't the directory created
+/// here is replaced by a new one.
+fn ytdlp_work_dir() -> Option<PathBuf> {
+    static DIR: Mutex<Option<WorkDir>> = Mutex::new(None);
+    let mut dir = DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !dir.as_ref().is_some_and(WorkDir::is_intact) {
+        *dir = WorkDir::create();
+    }
+    dir.as_ref().map(|d| d.path.clone())
+}
+
+struct WorkDir {
+    path: PathBuf,
+    /// Device and inode at creation, so a look-alike is told apart.
+    #[cfg(unix)]
+    id: (u64, u64),
+}
+
+impl WorkDir {
+    fn create() -> Option<Self> {
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).ok()?;
+        let name: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("rustloader-yt-dlp-{name}"));
+        // Only Unix sets a mode on it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // `create` fails if anything already exists there, so the directory
+        // is new and only ours.
+        builder.create(&path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            Some(Self {
+                path,
+                id: (meta.dev(), meta.ino()),
+            })
+        }
+        #[cfg(not(unix))]
+        Some(Self { path })
+    }
+
+    fn is_intact(&self) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            meta.is_dir()
+                && (meta.dev(), meta.ino()) == self.id
+                && meta.permissions().mode() & 0o777 == 0o700
+        }
+        #[cfg(not(unix))]
+        meta.is_dir()
+    }
+}
+
+/// Keep `cmd`, a yt-dlp invocation, away from configuration files other
+/// people's content could have placed: run it from [`ytdlp_work_dir`], or,
+/// if that can't be created, skip every config file (`--ignore-config`).
+/// Call before adding any other argument.
+pub fn isolate_ytdlp(cmd: &mut AsyncCommand) {
+    match ytdlp_work_dir() {
+        Some(dir) => {
+            cmd.current_dir(dir);
+        }
+        None => {
+            cmd.arg("--ignore-config");
+        }
+    }
+}
 
 /// Run a prepared yt-dlp command and capture its output, bounded by
 /// [`EXTRACTION_TIMEOUT`]. See [`run_bounded`] for the mechanism.
@@ -114,6 +204,7 @@ impl YtDlpExtractor {
         debug!("Extracting video info for URL: {}", url);
 
         let mut cmd = AsyncCommand::new(&self.ytdlp_path);
+        isolate_ytdlp(&mut cmd);
         cmd.args(self.cookies.to_args())
             .arg("--dump-json")
             .arg("--no-download")
@@ -125,6 +216,8 @@ impl YtDlpExtractor {
             // resolving every one of them.
             .arg("--no-playlist")
             .arg("--no-warnings")
+            // Everything after `--` is a URL, never an option.
+            .arg("--")
             .arg(url);
         let output = run_ytdlp_bounded(cmd).await?;
 
@@ -167,10 +260,12 @@ impl YtDlpExtractor {
         debug!("Extracting playlist info for URL: {}", url);
 
         let mut cmd = AsyncCommand::new(&self.ytdlp_path);
+        isolate_ytdlp(&mut cmd);
         cmd.args(self.cookies.to_args())
             .arg("--flat-playlist")
             .arg("--dump-json")
             .arg("--no-warnings")
+            .arg("--")
             .arg(url);
         let output = run_ytdlp_bounded(cmd).await?;
 
@@ -218,9 +313,11 @@ impl YtDlpExtractor {
         let search_query = format!("ytsearch{}:{}", count, query);
 
         let mut cmd = AsyncCommand::new(&self.ytdlp_path);
+        isolate_ytdlp(&mut cmd);
         cmd.args(self.cookies.to_args())
             .arg("--dump-json")
             .arg("--no-warnings")
+            .arg("--")
             .arg(search_query);
         let output = run_ytdlp_bounded(cmd).await?;
 
@@ -242,11 +339,13 @@ impl YtDlpExtractor {
         debug!("Getting direct URL for format {} from {}", format_id, url);
 
         let mut cmd = AsyncCommand::new(&self.ytdlp_path);
+        isolate_ytdlp(&mut cmd);
         cmd.args(self.cookies.to_args())
             .arg("-f")
             .arg(format_id)
             .arg("-g")
             .arg("--no-warnings")
+            .arg("--")
             .arg(url);
         let output = run_ytdlp_bounded(cmd).await?;
 
@@ -311,6 +410,11 @@ impl Default for YtDlpExtractor {
 /// Find yt-dlp binary using platform abstraction
 pub fn find_ytdlp() -> Option<PathBuf> {
     if let Some(path) = crate::utils::platform::ytdlp_path() {
+        // yt-dlp runs from a private working directory, so a relative path
+        // (from a relative PATH entry) is resolved against ours first.
+        if path.is_relative() && path.components().count() > 1 {
+            return Some(std::path::absolute(&path).unwrap_or(path));
+        }
         return Some(path);
     }
 
@@ -594,5 +698,112 @@ mod playlist_tests {
             args.lines().any(|a| a == "--no-playlist"),
             "a video+playlist URL must be extracted as the video, got: {args:?}"
         );
+    }
+}
+
+// ============================================================
+// yt-dlp ISOLATION
+// yt-dlp loads `yt-dlp.conf` from its working directory and reads anything
+// before `--` as options. Rustloader used to start it in its own working
+// directory and to pass the URL without `--`.
+// ============================================================
+
+#[cfg(all(test, unix))]
+mod isolation_tests {
+    use super::*;
+    use std::path::Path;
+
+    const ONE_VIDEO: &str =
+        r#"{"id":"abc","title":"Single video","webpage_url":"https://example.com/watch?v=abc"}"#;
+
+    /// Stub yt-dlp that records its working directory, what that directory
+    /// contains and its arguments, then prints one video.
+    fn recording_stub(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join("recording-yt-dlp.sh");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\npwd -P > {d}/cwd.txt\nls -A > {d}/listing.txt\n\
+                 printf '%s\\n' \"$@\" > {d}/args.txt\ncat <<'JSON'\n{ONE_VIDEO}\nJSON\n",
+                d = dir.display()
+            ),
+        )
+        .expect("write stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    fn recorded(dir: &Path, name: &str) -> String {
+        std::fs::read_to_string(dir.join(name)).expect("stub ran")
+    }
+
+    #[tokio::test]
+    async fn ytdlp_runs_in_a_private_empty_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let extractor = YtDlpExtractor::with_ytdlp_path(recording_stub(tmp.path()));
+
+        extractor
+            .extract_info_impl("https://example.com/watch?v=abc")
+            .await
+            .expect("extract");
+
+        let cwd = PathBuf::from(recorded(tmp.path(), "cwd.txt").trim());
+        let ours = std::env::current_dir()
+            .expect("cwd")
+            .canonicalize()
+            .expect("canon");
+        assert_ne!(
+            cwd, ours,
+            "yt-dlp must not run in Rustloader's working directory"
+        );
+        assert!(
+            cwd.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rustloader-yt-dlp-")),
+            "{cwd:?}"
+        );
+        assert_eq!(
+            recorded(tmp.path(), "listing.txt").trim(),
+            "",
+            "nothing in yt-dlp's working directory can be loaded as config"
+        );
+        let mode = std::fs::metadata(&cwd).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// A temp cleaner removes the directory and something else takes its
+    /// name: the next yt-dlp run must get a fresh directory of its own.
+    #[test]
+    fn a_replaced_work_directory_is_not_reused() {
+        // A WorkDir of its own: the shared one is in use by other tests.
+        let dir = WorkDir::create().expect("work dir");
+        assert!(dir.is_intact());
+
+        std::fs::remove_dir(&dir.path).expect("remove");
+        std::fs::create_dir(&dir.path).expect("look-alike with the same name");
+        assert!(
+            !dir.is_intact(),
+            "a directory created by someone else is not ours"
+        );
+
+        std::fs::remove_dir(&dir.path).expect("clean up");
+        assert!(!dir.is_intact(), "a missing directory is not reused");
+    }
+
+    /// Whatever the user pastes, yt-dlp reads it as a URL, not as options.
+    #[tokio::test]
+    async fn an_option_shaped_url_reaches_ytdlp_after_the_end_of_options() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let extractor = YtDlpExtractor::with_ytdlp_path(recording_stub(tmp.path()));
+        let hostile = "--exec=touch pwned";
+
+        let _ = extractor.extract_info_impl(hostile).await;
+
+        let args = recorded(tmp.path(), "args.txt");
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(args[args.len() - 2..], ["--", hostile]);
     }
 }

@@ -13,6 +13,9 @@ pub async fn run() -> Result<()> {
     settings.window.size = Size::new(800.0, 600.0);
     settings.window.min_size = Some(Size::new(600.0, 400.0));
 
+    // Same refusal as `main`: no unsafe data directory, no stray WAL.
+    crate::utils::check_app_data_ready().map_err(anyhow::Error::msg)?;
+
     // Run the GUI
     RustloaderApp::run(settings)?;
 

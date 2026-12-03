@@ -27,7 +27,7 @@ use crate::utils;
 #[derive(Parser, Debug, Default)]
 #[command(
     name = "rustloader",
-    version,
+    version = crate::utils::version::describe_static(),
     about = "High-performance video downloader (GUI by default; CLI when a URL is given)"
 )]
 pub struct Cli {
@@ -38,7 +38,8 @@ pub struct Cli {
     #[arg(short = 'q', long, value_parser = ["480", "720", "1080"])]
     pub quality: Option<String>,
 
-    /// Output type: `mp4` (video, default) or `mp3` (audio only).
+    /// Output type: `mp4` (video remuxed into MP4; needs ffmpeg) or `mp3`
+    /// (audio only). Without it, video keeps the source's container.
     #[arg(short = 'f', long, value_parser = ["mp4", "mp3"])]
     pub format: Option<String>,
 
@@ -86,15 +87,10 @@ pub struct Cli {
     #[arg(long = "cookies", value_name = "FILE")]
     pub cookies_file: Option<PathBuf>,
 
-    /// EXPERIMENTAL: let yt-dlp delegate to an external `aria2c` (if one is
-    /// found on your system) for its download path. Only ever takes effect
-    /// for plain http/https/ftp transfers routed through yt-dlp — it has no
-    /// effect on HLS/DASH streams, which always use yt-dlp's own downloader
-    /// regardless of this flag. When it does take effect, the progress bar
-    /// will not update incrementally: yt-dlp only reports aria2c's progress
-    /// once the transfer completes, so it will appear frozen until then.
-    /// Off by default; requires `aria2c` to be installed separately (never
-    /// bundled with Rustloader).
+    /// DISABLED (has no effect): every released `aria2c`, 1.37.0 and
+    /// earlier, accepts TLS certificates issued for other purposes
+    /// (CVE-2026-8367), so downloads always use yt-dlp's own downloader.
+    /// Accepted so existing scripts keep working; a warning is printed.
     #[arg(long = "experimental-aria2c")]
     pub experimental_aria2c: bool,
 }
@@ -126,9 +122,9 @@ impl Cli {
             // The CLI's format choice is the `quality`/`audio_only` knobs;
             // the verbatim selector override is the queue path's (PageFallback).
             format_spec: None,
-            // Container remux is a GUI (B-GUI-005) knob; the CLI keeps its
-            // historical mp4/mp3 surface unchanged.
-            remux_video: None,
+            // AUD-07: `-f mp4` asks for an MP4 file, so remux into one, as
+            // the GUI's MP4 choice does; otherwise sites often deliver WebM.
+            remux_video: (self.format.as_deref() == Some("mp4")).then(|| "mp4".to_string()),
             audio_only,
             audio_format: if audio_only {
                 Some("mp3".to_string())
@@ -141,11 +137,9 @@ impl Cli {
             end_time: self.end_time.clone(),
             audio_bitrate: self.bitrate.clone(),
             cookies: self.cookie_config(),
-            // F-DL-001b: --experimental-aria2c is the explicit, labelled
-            // opt-in for F-DL-001's dormant aria2c support. Absent the flag
-            // this is `false`, so the resolved args are unchanged from
-            // before this option existed.
-            use_aria2c: self.experimental_aria2c,
+            // AUD-10: --experimental-aria2c is ignored until an aria2 release
+            // fixes CVE-2026-8367; `run` warns when it is given.
+            use_aria2c: false,
             // The per-download unsafe-TLS opt-in is a GUI surface only in
             // this PR; the CLI has no flag for it.
             no_check_certificates: false,
@@ -228,10 +222,16 @@ pub fn sanitize_filename(title: &str) -> String {
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
             c if c.is_control() => '_',
+            // yt-dlp expands `%(field)s`, `%VAR%` and `$VAR` in the literal
+            // part of its output template, where this title ends up; the
+            // full-width forms look the same and mean nothing to it.
+            '%' => '％',
+            '$' => '＄',
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
+    // Dots and spaces together, so ". .zshrc" can't come out as ".zshrc".
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
         "rustloader_download".to_string()
     } else {
@@ -251,6 +251,7 @@ fn is_local_output_error(raw: &str) -> bool {
         || e.contains("no such file or directory")
         || e.contains("read-only file system")
         || e.contains("no space left")
+        || e.contains("not enough disk space")
 }
 
 /// Run a single headless download (or print the plan when `--dry-run`).
@@ -263,6 +264,13 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .context("no URL provided for CLI download")?
         .to_string();
     let options = cli.to_ytdlp_options();
+    if cli.experimental_aria2c {
+        eprintln!(
+            "warning: --experimental-aria2c is disabled and has no effect: every released \
+             aria2c (1.37.0 and earlier) accepts TLS certificates issued for other purposes \
+             (CVE-2026-8367). Downloading with yt-dlp's own downloader."
+        );
+    }
 
     // `--dry-run` resolves the plan without any network I/O. It uses the same
     // argument builder the engine uses, proving the flags reach A's engine path.
@@ -292,10 +300,16 @@ pub async fn run(cli: &Cli) -> Result<()> {
     );
     let extractor = HybridExtractor::new(Vec::new(), ytdlp);
 
+    // Configure the existing engine with the CLI-derived options.
+    let engine = DownloadEngine::default().with_ytdlp_options(options);
+
     // Resolve a title for the output filename (best-effort; playlists skip this
-    // and let yt-dlp name each entry via the output template).
+    // and let yt-dlp name each entry via the output template). A direct file
+    // is named from its URL: starting yt-dlp only to learn that costs seconds.
     let title = if cli.playlist {
         "playlist".to_string()
+    } else if let Some(title) = engine.direct_download_title(&url).await {
+        title
     } else {
         match extractor.extract_info(&url).await {
             Ok(info) => info.title,
@@ -306,9 +320,6 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
     };
     let output_path = cli.output_path(&title);
-
-    // Configure the existing engine with the CLI-derived options and run it.
-    let engine = DownloadEngine::default().with_ytdlp_options(options);
 
     // Heads-up rather than silent no-op: -q/-f/--subs/section flags only affect
     // the yt-dlp (streaming-site) path; a direct media-file URL is downloaded
@@ -437,6 +448,19 @@ mod tests {
     }
 
     #[test]
+    fn format_mp4_remuxes_into_mp4_and_only_then() {
+        let mp4 = Cli::try_parse_from(["rustloader", "URL", "-f", "mp4"]).unwrap();
+        assert_eq!(mp4.to_ytdlp_options().remux_video.as_deref(), Some("mp4"));
+        for args in [
+            &["rustloader", "URL"][..],
+            &["rustloader", "URL", "-f", "mp3"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.to_ytdlp_options().remux_video, None, "{args:?}");
+        }
+    }
+
+    #[test]
     fn use_aria2c_defaults_false_without_the_flag() {
         let cli = Cli::try_parse_from(["rustloader", "URL"]).unwrap();
         assert!(!cli.experimental_aria2c);
@@ -444,10 +468,10 @@ mod tests {
     }
 
     #[test]
-    fn experimental_aria2c_flag_maps_to_use_aria2c() {
+    fn experimental_aria2c_flag_is_accepted_but_ignored() {
         let cli = Cli::try_parse_from(["rustloader", "URL", "--experimental-aria2c"]).unwrap();
         assert!(cli.experimental_aria2c);
-        assert!(cli.to_ytdlp_options().use_aria2c);
+        assert!(!cli.to_ytdlp_options().use_aria2c);
     }
 
     #[test]
@@ -464,6 +488,14 @@ mod tests {
     fn sanitize_filename_strips_separators() {
         assert_eq!(sanitize_filename("a/b:c?"), "a_b_c_");
         assert_eq!(sanitize_filename("   "), "rustloader_download");
+        // Never a dotfile, however dots and spaces are mixed.
+        assert_eq!(sanitize_filename(". .zshrc"), "zshrc");
+        assert_eq!(sanitize_filename(" ..x. ."), "x");
+        // Nothing yt-dlp's output template would expand.
+        assert_eq!(
+            sanitize_filename("100% $HOME %(id)s %APPDATA%"),
+            "100％ ＄HOME ％(id)s ％APPDATA％"
+        );
     }
 
     #[test]

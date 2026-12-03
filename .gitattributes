@@ -1,0 +1,2 @@
+# The signed yt-dlp checksum file must keep its exact bytes on every OS.
+src/utils/testdata/** -text

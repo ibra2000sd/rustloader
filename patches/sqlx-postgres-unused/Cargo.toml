@@ -1,0 +1,23 @@
+# Stand-in for sqlx-postgres; see [patch.crates-io] in the root Cargo.toml.
+# It only has to satisfy Cargo's resolver: the version sqlx pins and the
+# features sqlx and sqlx-macros-core name on it.
+[package]
+name = "sqlx-postgres"
+version = "0.9.1"
+edition = "2021"
+publish = false
+
+[features]
+any = []
+bigdecimal = []
+bit-vec = []
+chrono = []
+ipnet = []
+ipnetwork = []
+json = []
+mac_address = []
+migrate = []
+offline = []
+rust_decimal = []
+time = []
+uuid = []

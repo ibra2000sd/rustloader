@@ -34,6 +34,26 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // The GUI keeps its database, event log and bridge cookies in the data
+    // directory; refuse to start rather than use one that isn't safe.
+    if let Err(message) = rustloader::utils::check_app_data_ready() {
+        eprintln!("ERROR: {message}");
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Rustloader can't start")
+            .set_description(message.as_str())
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+        std::process::exit(1);
+    }
+
+    // A database that can't be opened used to panic inside the GUI before any
+    // window appeared; ask here instead, where a dialog can still explain.
+    if let Err(message) = ensure_database_opens() {
+        eprintln!("ERROR: {message}");
+        std::process::exit(1);
+    }
+
     // Start the GUI application (synchronous entrypoint). Startup warnings are
     // passed in as flags so the GUI can surface them as a banner.
     gui::RustloaderApp::run(iced::Settings {
@@ -74,6 +94,68 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Open the database once before the GUI does. When its contents are not a
+/// usable database, let the user either move it aside (it is renamed, never
+/// deleted) and start with an empty one, or quit. Any other failure is shown
+/// and nothing is changed. Err when Rustloader should not start.
+fn ensure_database_opens() -> Result<(), String> {
+    let db_path = rustloader::utils::get_database_path();
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let Err(failure) = runtime.block_on(rustloader::database::verify_database(&db_path)) else {
+        return Ok(());
+    };
+    eprintln!("ERROR: {}", failure.message);
+    let dialog = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Rustloader can't open its database");
+    let unchanged = || "the database could not be opened; nothing was changed".to_string();
+    if !failure.bad_contents {
+        dialog
+            .set_description(failure.message.as_str())
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+        return Err(unchanged());
+    }
+    // Plain OK/Cancel: custom button labels aren't shown on every platform.
+    let choice = dialog
+        .set_description(format!(
+            "{}\n\nChoose OK to move it aside: the file is renamed (nothing is deleted) \
+             and Rustloader starts with an empty download history and default settings.\n\n\
+             Choose Cancel to quit and leave everything as it is.",
+            failure.message
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show();
+    if choice != rfd::MessageDialogResult::Ok {
+        return Err(unchanged());
+    }
+    let moved = rustloader::database::move_aside(&db_path)
+        .map_err(|e| format!("could not move {} aside: {e}", db_path.display()))?;
+    eprintln!("Moved the unreadable database to {}", moved.display());
+    runtime
+        .block_on(rustloader::database::verify_database(&db_path))
+        .map_err(|f| f.message)?;
+    // The dialog started AppKit, and winit refuses to start its event loop in
+    // a process where that already happened: open the window in a fresh one.
+    if cfg!(target_os = "macos") {
+        relaunch();
+    }
+    Ok(())
+}
+
+/// Start this program again with the same arguments, then exit.
+fn relaunch() -> ! {
+    match std::env::current_exe()
+        .and_then(|exe| Command::new(exe).args(std::env::args_os().skip(1)).spawn())
+    {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("ERROR: Rustloader could not restart after moving the database aside: {e}. Start it again.");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Prepend the .app bundle's `Contents/Resources/bin` (yt-dlp, ffmpeg,
 /// ffprobe, deno) to `PATH` when running from the macOS bundle.
 ///
@@ -86,16 +168,26 @@ fn main() -> Result<()> {
 /// tools (e.g. `/usr/bin/security` for Chrome cookie decryption), so those
 /// must stay reachable.
 ///
-/// Outside a bundle (dev build, release archive, CLI) `bundled_bin_dir()` is
-/// `None` and this is a no-op.
+/// A video-engine update the user installed and chose (Settings › Updates)
+/// goes before the bundle. Outside a bundle (dev build, release archive, CLI)
+/// with no such update, this is a no-op.
 fn setup_bundled_tools_path() {
-    let Some(bin_dir) = rustloader::utils::platform::bundled_bin_dir() else {
+    // A verified video-engine update the user installed comes first.
+    #[cfg(target_os = "macos")]
+    let update = rustloader::utils::engine_update::in_use().map(|a| a.bin_dir.clone());
+    #[cfg(not(target_os = "macos"))]
+    let update: Option<std::path::PathBuf> = None;
+    let bundled = rustloader::utils::platform::bundled_bin_dir();
+    if update.is_none() && bundled.is_none() {
         return;
-    };
+    }
     let base = std::env::var_os("PATH")
         .filter(|path| !path.is_empty())
         .unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
-    let paths = std::iter::once(bin_dir).chain(std::env::split_paths(&base));
+    let paths = update
+        .into_iter()
+        .chain(bundled)
+        .chain(std::env::split_paths(&base));
     match std::env::join_paths(paths) {
         Ok(joined) => std::env::set_var("PATH", joined),
         Err(e) => eprintln!("WARNING: cannot put the bundled tools on PATH: {e}"),
@@ -209,6 +301,18 @@ fn check_ytdlp_installed() -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Every test here takes this for its whole run. On Linux, a test that
+    /// forks while another is still writing its stub leaks the stub's write
+    /// fd into the child, and exec then fails with ETXTBSY
+    /// (rust-lang/rust#114554) — the probe sees that as "not installed".
+    static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+        SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Write an executable stub script and return its path.
     #[cfg(unix)]
     fn stub(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
@@ -224,6 +328,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_returns_the_reported_version() {
+        let _guard = spawn_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = stub(tmp.path(), "ok-yt-dlp.sh", "echo 2026.07.04");
 
@@ -235,6 +340,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_returns_none_for_a_failing_binary() {
+        let _guard = spawn_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = stub(tmp.path(), "broken-yt-dlp.sh", "exit 1");
 
@@ -249,6 +355,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_gives_up_on_a_binary_that_never_answers() {
+        let _guard = spawn_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = stub(tmp.path(), "hanging-yt-dlp.sh", "sleep 60");
 
@@ -266,6 +373,7 @@ mod tests {
 
     #[test]
     fn probe_returns_none_when_the_binary_does_not_exist() {
+        let _guard = spawn_lock();
         assert_eq!(
             probe_version_bounded("definitely-not-a-real-yt-dlp-binary", PROBE_TIMEOUT),
             None

@@ -3,14 +3,16 @@
 > Update at the end of any session that lands work. This file — not `ROADMAP.md`
 > or `README.md` — is the live source of truth for "where are we".
 
-**As of:** 2026-11-28
-**Released version:** v0.11.0 (tagged 2026-07-06)
-**main HEAD:** `0e3d23c` (the #98 merge)
-**CI on main:** `Test` and `Runtime smoke` green on ubuntu/macOS/Windows at
-`0e3d23c` (run 46108123223). `Security Audit` fails on one advisory only,
-RUSTSEC-2026-0459 (bundled SQLite, AUD-05); #103 fixes it without upgrading iced.
-**Open PRs:** #101 (test-only Linux flake fix), #75 (extension per-tab pause,
-maintainer decision), #1 (empty bot draft; recommend close)
+**As of:** 2026-12-03
+**Released version:** v0.11.1 (security release, published 2026-12-03 from
+`main` `d86a172`; advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and
+GHSA-q7xh-gc3c-6v45). **v0.12.0** (the redesigned app from
+`dev/next-generation`) is the release candidate proposed to `main`; see
+`CHANGELOG.md`.
+**Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
+
+The sections below are earlier status, kept as history: the 2026-11-28 audit,
+then the 2026-07-03 status.
 
 ## 2026-11-28 — recovery and full audit
 
@@ -50,6 +52,10 @@ closed:
 `F-DL-001` (Shape A: opt-in aria2c for the yt-dlp download path) also landed,
 shipped default-off after live-testing found a real progress-contract
 regression for the one case it would have changed anything (see "Done" below).
+Since AUD-10 (2026-11-30) `--experimental-aria2c` is accepted but ignored with a
+warning: every released aria2c (1.37.0 and earlier) accepts TLS certificates
+with the wrong Extended Key Usage (CVE-2026-8367). The `use_aria2c` plumbing is
+kept for when a fixed aria2 release exists.
 
 ## Done (recent)
 

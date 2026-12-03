@@ -1,401 +1,680 @@
-//! Settings view implementation
+//! Settings, in sections: one shown at a time, chosen from the tabs.
+//! Technical choices live under Advanced.
 
+use crate::gui::app::{EngineStatus, Message, SettingsSection, UpdateStatus};
+use crate::gui::components::ui::{action, Kind};
+use crate::gui::icons::{icon, Icon};
+use crate::gui::theme;
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, slider, text, text_input, toggler, Space,
+    button, column, container, pick_list, radio, row, scrollable, slider, text, text_input,
+    toggler, Column, Space,
 };
 use iced::{Alignment, Element, Length};
 
-/// Create the settings view
-#[allow(clippy::too_many_arguments)]
-pub fn settings_view(
-    download_location: &str,
-    max_concurrent: usize,
-    segments: usize,
-    cookies_from_browser: &str,
-    detected_browsers: &[String],
-    clipboard_monitoring: bool,
-    check_updates_on_launch: bool,
-    browser_bridge: bool,
-    bridge_token: Option<&str>,
-    bridge_port: Option<u16>,
-    bridge_error: Option<&str>,
-    pairing_status: crate::bridge::PairingStatus,
-    quality: &str,
-) -> Element<'static, crate::gui::app::Message> {
-    // Header with back button
-    let header = row![
-        button(text("← Back").size(16))
-            .on_press(crate::gui::app::Message::SwitchToMain)
-            .padding([8, 16])
-            .style(iced::theme::Button::Custom(Box::new(
-                crate::gui::theme::SecondaryButton
-            ))),
-        Space::with_width(Length::Fill),
+/// The widest the page grows; wider windows centre it.
+const PAGE_WIDTH: f32 = 720.0;
+
+/// What Settings draws; all of it is app state.
+pub struct SettingsProps<'a> {
+    pub section: SettingsSection,
+    pub show_advanced: bool,
+    pub light: bool,
+    pub download_location: &'a str,
+    pub location_error: Option<&'a str>,
+    pub max_concurrent: usize,
+    pub segments: usize,
+    pub quality: &'a str,
+    pub cookies_from_browser: &'a str,
+    pub detected_browsers: &'a [String],
+    pub clipboard_monitoring: bool,
+    pub check_updates_on_launch: bool,
+    pub browser_bridge: bool,
+    pub bridge_token: Option<&'a str>,
+    pub bridge_port: Option<u16>,
+    pub bridge_error: Option<&'a str>,
+    pub pairing_status: crate::bridge::PairingStatus,
+    pub update_status: &'a UpdateStatus,
+    /// The available version is one the user skipped.
+    pub update_skipped: bool,
+    pub diagnostics: Option<&'a str>,
+    pub diagnostics_running: bool,
+    pub engine_status: &'a EngineStatus,
+    pub engine_update_in_use: Option<&'a str>,
+}
+
+pub fn settings_view(p: SettingsProps<'_>) -> Element<'static, Message> {
+    let header = column![
         text("Settings")
             .size(24)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-        Space::with_width(Length::Fill),
-        Space::with_width(Length::Fixed(80.0)), // Balance the back button
+            .font(theme::FONT_UI_SEMIBOLD)
+            .style(theme::fg_1()),
+        text("How Rustloader downloads, looks and keeps you informed.")
+            .size(13)
+            .style(theme::fg_3()),
     ]
-    .spacing(10)
+    .spacing(4);
+
+    // Labels only: with icons the six tabs overflow an 800-point window, and
+    // each card below has its own icon heading.
+    let mut tabs = row![].spacing(2);
+    for section in SettingsSection::ALL {
+        tabs = tabs.push(
+            button(text(section.label()).size(13))
+                .on_press(Message::SettingsSectionSelected(section))
+                .padding([6, 12])
+                .style(iced::theme::Button::Custom(Box::new(
+                    if section == p.section {
+                        theme::SegmentButton::Selected
+                    } else {
+                        theme::SegmentButton::Unselected
+                    },
+                ))),
+        );
+    }
+    let tabs = container(tabs)
+        .padding(3)
+        .style(iced::theme::Container::Custom(Box::new(
+            theme::SegmentTrack,
+        )));
+
+    let content = match p.section {
+        SettingsSection::General => general(&p),
+        SettingsSection::Downloads => downloads(&p),
+        SettingsSection::Appearance => appearance(&p),
+        SettingsSection::Updates => updates(&p),
+        SettingsSection::Privacy => privacy(&p),
+        SettingsSection::Advanced => advanced(&p),
+    };
+
+    // Saving is one quiet line under the cards, not a banner.
+    let save_bar = row![
+        note("Switches and sliders apply at once; Save Settings keeps everything for next launch.")
+            .width(Length::Fill),
+        action(
+            Icon::Check,
+            "Save Settings",
+            Kind::Primary,
+            Some(Message::SaveSettings)
+        ),
+    ]
+    .spacing(12)
     .align_items(Alignment::Center);
 
-    // Download location section
-    let download_location_section = column![
-        text("Download Location")
-            .size(16)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-        row![
-            text_input("", download_location)
-                .on_input(crate::gui::app::Message::DownloadLocationChanged)
-                .font(crate::gui::theme::FONT_MONO) // paths are data
-                .padding(12)
-                .width(Length::Fill)
-                .style(iced::theme::TextInput::Custom(Box::new(
-                    crate::gui::theme::InputStyle
-                ))),
-            button(text("Browse...").size(14))
-                .on_press(crate::gui::app::Message::BrowseDownloadLocation)
-                .padding([10, 16])
-                .style(iced::theme::Button::Custom(Box::new(
-                    crate::gui::theme::SecondaryButton
-                ))),
-        ]
-        .spacing(10)
-        .align_items(Alignment::Center),
+    // The tabs and Save stay in view; only the section scrolls.
+    let page = column![
+        header,
+        tabs,
+        scrollable(container(content.spacing(12)).padding([0, 12, 0, 0]))
+            .height(Length::Fill)
+            .style(iced::theme::Scrollable::Custom(Box::new(
+                theme::ScrollableStyle
+            ))),
+        save_bar,
     ]
-    .spacing(10);
+    .spacing(16)
+    .height(Length::Fill);
 
-    // Performance section
-    let performance_section = column![
-        text("Performance")
-            .size(16)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-        // Max concurrent downloads
-        column![
-            row![
-                text("Max concurrent downloads")
-                    .size(14)
-                    .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-                Space::with_width(Length::Fill),
-                text(format!("{}", max_concurrent))
-                    .size(14)
-                    .font(crate::gui::theme::FONT_MONO)
-                    .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-            ],
-            slider(1..=10, max_concurrent as u8, |v| {
-                crate::gui::app::Message::MaxConcurrentChanged(v as usize)
-            })
-            .width(Length::Fill),
-        ]
-        .spacing(8),
-        // Segments per download
-        column![
-            row![
-                text("Segments per download")
-                    .size(14)
-                    .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-                Space::with_width(Length::Fill),
-                text(format!("{}", segments))
-                    .size(14)
-                    .font(crate::gui::theme::FONT_MONO)
-                    .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-            ],
-            slider(4..=32, segments as u8, |v| {
-                crate::gui::app::Message::SegmentsChanged(v as usize)
-            })
-            .width(Length::Fill),
-            // B-DOC-003: honest scope note — size-capped, native-path-only,
-            // not quality.
-            text(
-                "Parallel connections per direct download. An upper limit — small files \
-                 automatically use fewer (the full value applies only above 500 MB). \
-                 YouTube/streaming (yt-dlp) downloads don't use it, and it doesn't affect \
-                 video quality."
-            )
-            .size(11)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-        ]
-        .spacing(8),
+    container(container(page).max_width(PAGE_WIDTH).height(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([12, 12])
+        .center_x()
+        .into()
+}
+
+/// One group of settings on its own card.
+fn group(content: Column<'static, Message>) -> Element<'static, Message> {
+    container(content.spacing(10))
+        .padding(18)
+        .width(Length::Fill)
+        .style(iced::theme::Container::Custom(Box::new(
+            theme::GlassContainer,
+        )))
+        .into()
+}
+
+fn heading(glyph: Icon, label: &str) -> Element<'static, Message> {
+    row![
+        icon(glyph, 16.0, theme::accent()),
+        text(label.to_string())
+            .size(15)
+            .font(theme::FONT_UI_SEMIBOLD)
+            .style(theme::fg_1()),
     ]
-    .spacing(20);
+    .spacing(8)
+    .align_items(Alignment::Center)
+    .into()
+}
 
-    // Quality section
-    // Owned strings, matching the main view's picker: the selection is derived
-    // from the live setting, so it cannot be a `&'static str`.
+fn note(label: &str) -> iced::widget::Text<'static> {
+    text(label.to_string()).size(12).style(theme::fg_3())
+}
+
+/// A labelled switch spanning the card: the label left, the switch right.
+fn switch(
+    label: &str,
+    on: bool,
+    message: impl Fn(bool) -> Message + 'static,
+) -> iced::widget::Toggler<'static, Message> {
+    toggler(Some(label.to_string()), on, message)
+        .width(Length::Fill)
+        .text_size(14)
+        .spacing(12)
+        .style(theme::toggler_style())
+}
+
+fn general(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    // Owned strings: the selection comes from the live setting.
     let quality_options: Vec<String> = ["Best Available", "1080p", "720p", "480p"]
         .iter()
         .map(|option| option.to_string())
         .collect();
-    let quality_section = column![
-        text("Quality")
-            .size(16)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-        pick_list(quality_options, Some(quality.to_string()), |quality| {
-            crate::gui::app::Message::QualityChanged(quality.to_string())
-        },)
-        .width(Length::Fill)
-        .padding(10),
+    column![
+        group(column![
+            heading(Icon::Video, "Video quality"),
+            note("Used for new downloads; New Download offers the qualities each video has."),
+            pick_list(
+                quality_options,
+                Some(p.quality.to_string()),
+                Message::QualityChanged
+            )
+            .width(Length::Fill)
+            .text_size(14)
+            .padding([9, 12])
+            .style(theme::pick_list_style()),
+        ]),
+        group(column![
+            heading(Icon::Advanced, "Advanced options"),
+            note(
+                "Shows extra choices: connections and the certificate option on New \
+                 Download, and Start Over for failed downloads in the Queue. Remembered \
+                 right away."
+            ),
+            switch("Show advanced options", p.show_advanced, |_| {
+                Message::ToggleAdvancedOptions
+            }),
+        ]),
     ]
-    .spacing(10);
+}
 
-    // Cookies section — for sites that need authentication (e.g. YouTube's
-    // "Sign in to confirm you're not a bot"). A dropdown of detected browsers
-    // (plus "None") replaces free-text so the value is always valid for yt-dlp.
-    const NONE_LABEL: &str = "None";
-    let mut cookie_options: Vec<String> = vec![NONE_LABEL.to_string()];
-    cookie_options.extend(detected_browsers.iter().cloned());
-    // Keep a previously-saved browser selectable even if detection missed it.
-    if !cookies_from_browser.is_empty() && !cookie_options.iter().any(|o| o == cookies_from_browser)
-    {
-        cookie_options.push(cookies_from_browser.to_string());
+fn downloads(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    let location = column![
+        heading(Icon::FolderDown, "Save downloads to"),
+        row![
+            crate::gui::components::clip(
+                text_input("", p.download_location)
+                    .on_input(Message::DownloadLocationChanged)
+                    .font(theme::FONT_MONO) // paths are data
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(iced::theme::TextInput::Custom(Box::new(theme::InputStyle)))
+            ),
+            action(
+                Icon::OpenFolder,
+                "Browse…",
+                Kind::Secondary,
+                Some(Message::BrowseDownloadLocation)
+            )
+            .padding([10, 14]),
+        ]
+        .spacing(10)
+        .align_items(Alignment::Center),
+        note("Each download goes into a Rustloader folder inside it, sorted by type and month."),
+    ]
+    .push_maybe(p.location_error.map(|reason| {
+        text(reason.to_string())
+            .size(12)
+            .style(iced::theme::Text::Color(theme::danger()))
+    }));
+
+    let limit = column![
+        row![
+            text("Max concurrent downloads")
+                .size(14)
+                .style(iced::theme::Text::Color(theme::fg_2())),
+            Space::with_width(Length::Fill),
+            text(format!("{}", p.max_concurrent))
+                .size(14)
+                .font(theme::FONT_MONO)
+                .style(iced::theme::Text::Color(theme::fg_1())),
+        ],
+        slider(1..=10, p.max_concurrent as u8, |v| {
+            Message::MaxConcurrentChanged(v as usize)
+        })
+        .on_release(Message::ApplyLimits)
+        .width(Length::Fill)
+        .style(theme::slider_style()),
+        note("Applies to the queue when you let go; Save Settings keeps it for next launch."),
+    ];
+
+    column![group(location), group(column![limit.spacing(8)])]
+}
+
+fn appearance(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    column![group(column![
+        heading(Icon::Appearance, "Theme"),
+        note("Applies at once and is remembered."),
+        row![
+            icon(Icon::Moon, 15.0, theme::fg_2()),
+            radio("Dark", false, Some(p.light), Message::AppearanceChanged)
+                .size(16)
+                .spacing(8)
+                .style(theme::radio_style()),
+            Space::with_width(Length::Fixed(16.0)),
+            icon(Icon::Sun, 15.0, theme::fg_2()),
+            radio("Light", true, Some(p.light), Message::AppearanceChanged)
+                .size(16)
+                .spacing(8)
+                .style(theme::radio_style()),
+        ]
+        .spacing(8)
+        .align_items(Alignment::Center),
+    ])]
+}
+
+fn updates(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    column![
+        group(rustloader_updates(p)),
+        group(compatibility(p)),
+        group(column![
+            heading(Icon::Clock, "Automatic checks"),
+            switch(
+                "Check for updates on launch",
+                p.check_updates_on_launch,
+                Message::CheckUpdatesToggled,
+            ),
+            // Say exactly what leaves the machine and what never happens.
+            text(
+                "A check asks GitHub whether newer releases exist: one request for \
+                 Rustloader and one for its download component, to api.github.com, so \
+                 GitHub can see your IP address. Nothing else is shared, and nothing \
+                 installs until you choose Update Now."
+            )
+            .size(13)
+            .style(theme::fg_2()),
+            note(
+                "When off, nothing is requested at launch. The choice applies from the \
+                 next launch."
+            ),
+        ]),
+    ]
+}
+
+/// Rustloader itself: notify only; installing is the user's step.
+fn rustloader_updates(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    // Only what the last check really found.
+    let status = match p.update_status {
+        UpdateStatus::NotChecked => "Not checked yet.".to_string(),
+        UpdateStatus::Checking => "Checking for updates…".to_string(),
+        UpdateStatus::UpToDate { at } => format!("Up to date (checked at {at})."),
+        UpdateStatus::Available { version, at, .. } if p.update_skipped => {
+            format!(
+                "Rustloader {version} is available (checked at {at}). You skipped this version."
+            )
+        }
+        UpdateStatus::Available { version, at, .. } => {
+            format!("Rustloader {version} is available (checked at {at}).")
+        }
+        UpdateStatus::Failed { reason, at } => format!("Unable to check at {at}: {reason}."),
+    };
+    let checking =
+        *p.update_status == UpdateStatus::Checking || *p.engine_status == EngineStatus::Checking;
+    let mut actions = row![action(
+        Icon::Updates,
+        "Check Now",
+        Kind::Secondary,
+        (!checking).then_some(Message::CheckForUpdatesNow)
+    )]
+    .spacing(8);
+    if matches!(p.update_status, UpdateStatus::Available { .. }) {
+        actions = actions.push(action(
+            Icon::ExternalLink,
+            "View Update",
+            Kind::Primary,
+            Some(Message::OpenUpdateDownloadPage),
+        ));
+        if !p.update_skipped {
+            actions = actions.push(action(
+                Icon::Clear,
+                "Skip This Version",
+                Kind::Ghost,
+                Some(Message::SkipUpdateVersion),
+            ));
+        }
     }
-    let selected = if cookies_from_browser.is_empty() {
+    column![
+        heading(Icon::Updates, "Rustloader"),
+        text(format!(
+            "This is Rustloader {}.",
+            crate::utils::version::describe()
+        ))
+        .size(14)
+        .style(theme::fg_1()),
+        text(status).size(14).style(theme::fg_2()),
+        actions,
+        note(
+            "Rustloader doesn't install itself. When a new version is found, Download \
+             Update on New Download has your browser download it from GitHub, and you \
+             install it as before; View Update opens its release page."
+        ),
+    ]
+}
+
+/// The download component, in words for anyone: no names, no versions
+/// (those are in Settings › Advanced › Diagnostics).
+fn compatibility(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    let mut section = column![heading(Icon::Globe, "Download compatibility")];
+    if !cfg!(target_os = "macos") {
+        return section.push(note(
+            "On this system it is updated together with Rustloader.",
+        ));
+    }
+    let status = match p.engine_status {
+        EngineStatus::Idle => "Not checked yet.".to_string(),
+        EngineStatus::Checking => "Checking for updates…".to_string(),
+        EngineStatus::UpToDate { .. } => "Up to date.".to_string(),
+        EngineStatus::Available { .. } => {
+            "An update is available to improve download compatibility.".to_string()
+        }
+        EngineStatus::Installing { .. } => "Updating…".to_string(),
+        EngineStatus::Installed { .. } => {
+            "Update complete. It takes effect the next time you open Rustloader.".to_string()
+        }
+        EngineStatus::IncludedNextLaunch => {
+            "Rustloader goes back to its included version the next time it opens.".to_string()
+        }
+        EngineStatus::Failed { reason, retry } => format!(
+            "Unable to update: {}.",
+            crate::gui::app::plain_update_reason(reason, retry.is_some())
+        ),
+    };
+    section = section.push(text(status).size(14).style(theme::fg_2()));
+    match p.engine_status {
+        EngineStatus::Available { .. } => {
+            section = section.push(action(
+                Icon::Download,
+                "Update Now",
+                Kind::Primary,
+                Some(Message::InstallEngineUpdate),
+            ));
+        }
+        EngineStatus::Failed { retry: Some(_), .. } => {
+            section = section.push(action(
+                Icon::Retry,
+                "Try Again",
+                Kind::Secondary,
+                Some(Message::InstallEngineUpdate),
+            ));
+        }
+        _ => {}
+    }
+    section.push(note(
+        "Sites change often; an update can fix downloads that stopped working. Updates \
+         come only from the official source, and each is used only after its signature \
+         and checksum are verified. The included version stays, so you can go back to it \
+         in Settings › Advanced.",
+    ))
+}
+
+fn privacy(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    // Opt-in (default off): it reads everything the user copies.
+    let clipboard = column![
+        heading(Icon::Paste, "Copied links"),
+        text(
+            "While Rustloader is running, offer to download a web link (http/https) when \
+             you copy one. Nothing downloads automatically, and clipboard contents are never \
+             stored or sent anywhere."
+        )
+        .size(13)
+        .style(iced::theme::Text::Color(theme::fg_2())),
+        switch(
+            "Offer to download links I copy",
+            p.clipboard_monitoring,
+            Message::ClipboardMonitoringToggled,
+        ),
+        note("Takes effect immediately; Save Settings keeps it for next launch."),
+    ];
+
+    // A list of detected browsers (plus None), so the value is always valid.
+    const NONE_LABEL: &str = "None";
+    let mut options: Vec<String> = vec![NONE_LABEL.to_string()];
+    options.extend(p.detected_browsers.iter().cloned());
+    // A saved browser stays selectable even if detection missed it.
+    if !p.cookies_from_browser.is_empty() && !options.iter().any(|o| o == p.cookies_from_browser) {
+        options.push(p.cookies_from_browser.to_string());
+    }
+    let selected = if p.cookies_from_browser.is_empty() {
         NONE_LABEL.to_string()
     } else {
-        cookies_from_browser.to_string()
+        p.cookies_from_browser.to_string()
     };
-    let detected_note = if detected_browsers.is_empty() {
-        "No browsers detected — choose None, or install/sign in to a browser.".to_string()
+    let detected = if p.detected_browsers.is_empty() {
+        "No browsers found on this computer.".to_string()
     } else {
-        format!("Detected: {}.", detected_browsers.join(", "))
+        format!("Found: {}.", p.detected_browsers.join(", "))
     };
-    let cookies_section = column![
-        text("YouTube / Authenticated Sites")
-            .size(16)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-        text("Read cookies from this browser so logged-in / age-restricted videos work. Applies on next launch.")
-            .size(13)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-        pick_list(cookie_options, Some(selected), |s| {
-            crate::gui::app::Message::CookiesFromBrowserChanged(if s == NONE_LABEL {
+    let sign_in = column![
+        heading(Icon::Privacy, "Sign in through a browser"),
+        text(
+            "Some sites only allow a download when you're signed in. Choose a browser you \
+             are signed in with, and Rustloader will use that browser's cookies for those \
+             sites when it checks or downloads a link. With None, it never reads them. \
+             Applies from the next launch."
+        )
+        .size(13)
+        .style(iced::theme::Text::Color(theme::fg_2())),
+        pick_list(options, Some(selected), |choice| {
+            Message::CookiesFromBrowserChanged(if choice == NONE_LABEL {
                 String::new()
             } else {
-                s
+                choice
             })
         })
         .width(Length::Fill)
-        .padding(10),
-        text(detected_note)
-            .size(11)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-    ]
-    .spacing(10);
+        .text_size(14)
+        .padding([9, 12])
+        .style(theme::pick_list_style()),
+        note(&detected),
+    ];
 
-    // Clipboard monitoring section — explicit opt-in (default OFF) because it
-    // reads everything the user copies. The plain-language label spells out
-    // exactly what it does and what it never does.
-    let clipboard_section = column![
-        text("Clipboard Monitoring")
-            .size(16)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-        text(
-            "Watch the clipboard while Rustloader is running. When you copy a web link \
-             (http/https), you'll be asked whether to download it — nothing downloads \
-             automatically, and clipboard contents are never stored or sent anywhere."
-        )
-        .size(13)
-        .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-        toggler(
-            Some("Detect copied URLs".to_string()),
-            clipboard_monitoring,
-            crate::gui::app::Message::ClipboardMonitoringToggled,
-        )
-        .width(Length::Shrink)
-        .spacing(8),
-        text("Takes effect immediately; Save Settings keeps it for next launch.")
-            .size(11)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-    ]
-    .spacing(10);
+    column![group(clipboard), group(sign_in)]
+}
 
-    // Updates section — same privacy-honest tone as the clipboard toggle:
-    // say exactly what leaves the machine and what never happens.
-    let updates_section = column![
-        text("Updates")
-            .size(16)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-        text(
-            "On launch, ask GitHub whether a newer Rustloader release exists and show a \
-             dismissible banner if so. This sends one request to api.github.com, so GitHub \
-             can see your IP address — nothing else is shared, and nothing downloads or \
-             installs automatically."
-        )
-        .size(13)
-        .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-        toggler(
-            Some("Check for updates on launch".to_string()),
-            check_updates_on_launch,
-            crate::gui::app::Message::CheckUpdatesToggled,
-        )
-        .width(Length::Shrink)
-        .spacing(8),
-        text("When off, no request is made. Save Settings keeps the choice; the check runs at the next launch.")
-            .size(11)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-    ]
-    .spacing(10);
+fn advanced(p: &SettingsProps<'_>) -> Column<'static, Message> {
+    let connections = column![
+        row![
+            text("Connections per download")
+                .size(14)
+                .style(iced::theme::Text::Color(theme::fg_2())),
+            Space::with_width(Length::Fill),
+            text(format!("{}", p.segments))
+                .size(14)
+                .font(theme::FONT_MONO)
+                .style(iced::theme::Text::Color(theme::fg_1())),
+        ],
+        slider(4..=32, p.segments as u8, |v| Message::SegmentsChanged(
+            v as usize
+        ))
+        .on_release(Message::ApplyLimits)
+        .width(Length::Fill)
+        .style(theme::slider_style()),
+        // B-DOC-003: size-capped, direct files only, not quality.
+        note(
+            "Parallel connections for a direct file download. An upper limit: small files \
+             use fewer, and the full value applies only above 500 MB. Video-site downloads \
+             don't use it, and it doesn't change video quality. Applies when you let go; \
+             Save Settings keeps it for next launch."
+        ),
+    ];
 
-    // Browser integration (F-EXT-001) — same privacy-honest tone as the
-    // clipboard/updates toggles: say exactly what runs and who can reach it.
-    let bridge_status: Element<'static, crate::gui::app::Message> = if browser_bridge {
-        if let Some(err) = bridge_error {
-            text(format!("Bridge error: {err}"))
-                .size(11)
-                .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY))
-                .into()
-        } else if let Some(port) = bridge_port {
+    // Say exactly what runs and who can reach it.
+    let status: Element<'static, Message> = if p.browser_bridge {
+        if let Some(err) = p.bridge_error {
+            note(&format!("Couldn't start: {err}")).into()
+        } else if let Some(port) = p.bridge_port {
             text(format!("Listening on 127.0.0.1:{port}"))
-                .size(11)
-                .font(crate::gui::theme::FONT_MONO)
-                .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY))
+                .size(12)
+                .font(theme::FONT_MONO)
+                .style(theme::fg_3())
                 .into()
         } else {
-            text("Starting…")
-                .size(11)
-                .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY))
-                .into()
+            note("Starting…").into()
         }
     } else {
-        text("Off — nothing is listening.")
-            .size(11)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY))
-            .into()
+        note("Off: nothing is listening.").into()
     };
-
-    let mut bridge_section = column![
-        text("Browser Integration")
-            .size(16)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
+    let mut bridge = column![
+        heading(Icon::ExternalLink, "Browser extension"),
         text(
             "Let the Rustloader browser extension send downloads here. This runs a local \
-             server on this computer only (127.0.0.1 — never reachable from the network), \
+             server on this computer only (127.0.0.1, never reachable from the network), \
              and only an extension paired with the token below can use it. Nothing is \
              sent anywhere."
         )
         .size(13)
-        .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-        toggler(
-            Some("Browser integration (local bridge)".to_string()),
-            browser_bridge,
-            crate::gui::app::Message::BrowserBridgeToggled,
-        )
-        .width(Length::Shrink)
-        .spacing(8),
-        bridge_status,
-    ]
-    .spacing(10);
-
-    if browser_bridge {
-        if let Some(token) = bridge_token {
-            // Auto-pairing (single-use ~120 s window, design doc §8.2): the
-            // Pair button arms it; while armed the extension's "Pair
-            // automatically" fetches the token once via GET /api/v1/pair.
-            // Manual copy-paste stays as the fallback.
-            let pairing_line: Element<'static, crate::gui::app::Message> = match pairing_status {
-                crate::bridge::PairingStatus::Armed { seconds_left } => text(format!(
-                    "Pairing window open — {seconds_left}s left. Click “Pair automatically” \
-                         in the extension's options page."
-                ))
-                .size(11)
-                .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY))
-                .into(),
+        .style(iced::theme::Text::Color(theme::fg_2())),
+        switch(
+            "Browser integration (local bridge)",
+            p.browser_bridge,
+            Message::BrowserBridgeToggled,
+        ),
+        status,
+    ];
+    if p.browser_bridge {
+        if let Some(token) = p.bridge_token {
+            // Pair opens a single-use 120 s window in which the extension's
+            // "Pair automatically" fetches the token once; copying it by hand
+            // stays the fallback.
+            let pairing = match p.pairing_status {
+                crate::bridge::PairingStatus::Armed { seconds_left } => format!(
+                    "Pairing window open: {seconds_left}s left. Click “Pair automatically” in \
+                     the extension's options page."
+                ),
                 crate::bridge::PairingStatus::Delivered => {
-                    text("Token delivered to the extension. Use its “Test connection” to confirm.")
-                        .size(11)
-                        .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY))
-                        .into()
+                    "Token delivered to the extension. Use its “Test connection” to confirm."
+                        .to_string()
                 }
-                crate::bridge::PairingStatus::Idle => text(
-                    "Pair opens a 120-second one-time window the extension can fetch the token in.",
-                )
-                .size(11)
-                .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY))
-                .into(),
+                crate::bridge::PairingStatus::Idle => {
+                    "Pair opens a 120-second one-time window the extension can fetch the token in."
+                        .to_string()
+                }
             };
-            bridge_section = bridge_section.push(
+            bridge = bridge.push(
                 column![
-                    text("Pairing token — paste it into the extension's options page:")
+                    text("Pairing token, to paste into the extension's options page:")
                         .size(13)
-                        .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
+                        .style(iced::theme::Text::Color(theme::fg_2())),
                     row![
-                        text(token.to_string())
+                        text(crate::gui::app::breakable(token))
                             .size(14)
-                            .font(crate::gui::theme::FONT_MONO)
-                            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_PRIMARY)),
-                        button(text("Copy").size(13))
-                            .on_press(crate::gui::app::Message::CopyBridgeToken)
-                            .padding([6, 12])
-                            .style(iced::theme::Button::Custom(Box::new(
-                                crate::gui::theme::SecondaryButton
-                            ))),
-                        button(text("Pair").size(13))
-                            .on_press(crate::gui::app::Message::ArmBridgePairing)
-                            .padding([6, 12])
-                            .style(iced::theme::Button::Custom(Box::new(
-                                crate::gui::theme::SecondaryButton
-                            ))),
+                            .font(theme::FONT_MONO)
+                            .shaping(theme::SHAPING_CONTENT)
+                            .width(Length::Fill)
+                            .style(iced::theme::Text::Color(theme::fg_1())),
+                        action(
+                            Icon::Copy,
+                            "Copy",
+                            Kind::Secondary,
+                            Some(Message::CopyBridgeToken)
+                        ),
+                        action(
+                            Icon::Link,
+                            "Pair",
+                            Kind::Secondary,
+                            Some(Message::ArmBridgePairing)
+                        ),
                     ]
                     .spacing(12)
                     .align_items(Alignment::Center),
-                    pairing_line,
+                    note(&pairing),
                 ]
                 .spacing(8),
             );
         }
     }
-    let bridge_section = bridge_section.push(
-        text("Takes effect immediately; Save Settings keeps it (and the token) for next launch.")
-            .size(11)
-            .style(iced::theme::Text::Color(crate::gui::theme::TEXT_SECONDARY)),
-    );
+    let bridge = bridge.push(note(
+        "Takes effect immediately; Save Settings keeps it (and the token) for next launch.",
+    ));
 
-    // Save button
-    let save_button = button(text("Save Settings").size(16))
-        .on_press(crate::gui::app::Message::SaveSettings)
-        .padding([12, 24])
-        .width(Length::Fill)
-        .style(iced::theme::Button::Custom(Box::new(
-            crate::gui::theme::PrimaryButton,
-        )));
-
-    // Main content: header pinned at the top, the settings sections in a
-    // scroll area, and the Save button pinned at the bottom so it is always
-    // visible regardless of window height (previously it sat below the fold).
-    let content = column![
-        header,
-        scrollable(
-            container(
-                column![
-                    download_location_section,
-                    performance_section,
-                    quality_section,
-                    cookies_section,
-                    clipboard_section,
-                    updates_section,
-                    bridge_section,
-                ]
-                .spacing(24)
-            )
-            .padding(24)
-            .width(Length::Fill)
-            .style(iced::theme::Container::Custom(Box::new(
-                crate::gui::theme::GlassContainer
-            )))
+    let mut diagnostics = column![
+        heading(Icon::Diagnostics, "Diagnostics"),
+        text(match (p.engine_update_in_use, p.engine_status) {
+            (_, EngineStatus::Installed { version }) => format!(
+                "Video engine: yt-dlp {version} is installed and checked; it is used from the next launch."
+            ),
+            (_, EngineStatus::IncludedNextLaunch) => {
+                "Video engine: the included yt-dlp is used from the next launch.".to_string()
+            }
+            (Some(version), _) => {
+                format!("Video engine: yt-dlp {version}, updated from its official release.")
+            }
+            (None, _) => "Video engine: the yt-dlp included with Rustloader.".to_string(),
+        })
+        .size(13)
+        .shaping(theme::SHAPING_CONTENT)
+        .style(theme::fg_2()),
+        text(match p.engine_status {
+            EngineStatus::Failed { reason, .. } => format!("Last update attempt: {reason}."),
+            _ => String::new(),
+        })
+        .size(13)
+        .shaping(theme::SHAPING_CONTENT)
+        .style(theme::fg_2()),
+        note(
+            "The tools Rustloader runs, where they are and the versions they report. \
+             Nothing is sent anywhere."
+        ),
+    ];
+    let mut run = row![action(
+        Icon::Diagnostics,
+        if p.diagnostics_running {
+            "Running…"
+        } else {
+            "Run diagnostics"
+        },
+        Kind::Secondary,
+        (!p.diagnostics_running).then_some(Message::RunDiagnostics)
+    )]
+    .spacing(8);
+    if p.diagnostics.is_some() {
+        run = run.push(action(
+            Icon::Copy,
+            "Copy",
+            Kind::Secondary,
+            Some(Message::CopyDiagnostics),
+        ));
+    }
+    // The way back from an engine update: the included version stays.
+    let updated = p.engine_update_in_use.is_some()
+        || matches!(p.engine_status, EngineStatus::Installed { .. });
+    if cfg!(target_os = "macos")
+        && updated
+        && !matches!(
+            p.engine_status,
+            EngineStatus::Installing { .. } | EngineStatus::IncludedNextLaunch
         )
-        .height(Length::Fill),
-        save_button,
-    ]
-    .spacing(24)
-    .padding(32)
-    .width(Length::Fill)
-    .height(Length::Fill);
+    {
+        run = run.push(action(
+            Icon::StartOver,
+            "Use the included version",
+            Kind::Ghost,
+            Some(Message::UseIncludedEngine),
+        ));
+    }
+    diagnostics = diagnostics.push(run);
+    if let Some(report) = p.diagnostics {
+        diagnostics = diagnostics.push(
+            text(crate::gui::app::breakable(report))
+                .size(12)
+                .font(theme::FONT_MONO)
+                .shaping(theme::SHAPING_CONTENT)
+                .style(theme::fg_2()),
+        );
+    }
 
-    container(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(iced::theme::Container::Custom(Box::new(
-            crate::gui::theme::WindowContainer,
-        )))
-        .into()
+    column![
+        group(column![connections.spacing(8)]),
+        group(bridge),
+        group(diagnostics)
+    ]
 }

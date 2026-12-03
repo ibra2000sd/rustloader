@@ -7,17 +7,19 @@ use crate::database::{initialize_database, DatabaseManager, DownloadRecord};
 use crate::extractor::VideoInfo;
 use crate::gui::clipboard;
 use crate::gui::clipboard_monitor::ClipboardWatch;
-use std::time::Instant;
+use crate::gui::icons::{self, Icon};
+use std::time::{Duration, Instant};
 // DownloadProgressData defined below
 use crate::cli::sanitize_filename;
 use crate::queue::TaskStatus;
 use crate::utils::config::{AppSettings, OutputFormat, VideoQuality};
 use crate::utils::update_check::{self, UpdateInfo};
+use crate::utils::{classify_error, ErrorKind};
 
 use anyhow::Result;
-use iced::{executor, Application, Command, Element, Subscription, Theme};
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use iced::{executor, Alignment, Application, Command, Element, Subscription, Theme};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -54,11 +56,6 @@ pub struct RustloaderApp {
     segments_per_download: usize,
     quality: VideoQuality,
     output_format: OutputFormat,
-    /// Per-download "Ignore certificate errors (unsafe)" opt-in. In-memory
-    /// only (never persisted — no global setting by design) and one-shot: it
-    /// applies to the next manually started download, then resets to false.
-    /// Bridge-initiated downloads never use it.
-    insecure_tls: bool,
     /// Browser to read cookies from for authenticated sites (yt-dlp
     /// `--cookies-from-browser`); empty = none.
     cookies_from_browser: String,
@@ -92,86 +89,196 @@ pub struct RustloaderApp {
     bridge_pairing: Arc<bridge::PairingState>,
 
     // Launch-time update check (utils::update_check; opt-out, notify-only).
-    // `update_available` drives a dismissible banner whose Download button
-    // opens the release page in the browser — the app never self-updates.
+    // `update_available` drives a dismissible banner whose Download Update
+    // hands the release's file to the browser — the app never fetches,
+    // installs or replaces its own binary.
     check_updates_on_launch: bool,
     update_available: Option<UpdateInfo>,
     /// Version the user chose "Skip this version" for (persisted); a check
     /// result matching it stays silent.
     update_skip_version: Option<String>,
+    update_status: UpdateStatus,
+    /// When the last check started; checks are at least a minute apart.
+    update_checked_at: Option<Instant>,
+    /// The ETag of the last up-to-date answer (a free `304` next time).
+    update_etag: Option<String>,
+    /// Thumbnails fetched this session, by the video's page address.
+    thumbnails: HashMap<String, iced::widget::image::Handle>,
+    /// Settings › Advanced › Diagnostics: None until run.
+    diagnostics: Option<String>,
+    diagnostics_running: bool,
+    engine_status: EngineStatus,
+    engine_checked_at: Option<Instant>,
+    /// New Download shows the download-compatibility update (and its
+    /// progress) until Later or OK.
+    engine_banner: bool,
+    /// The installed engine update this launch uses, if any.
+    engine_update_in_use: Option<String>,
 
     // Flags
     is_extracting: bool,
+    /// UI-04: a download the user started whose start the backend hasn't
+    /// confirmed: the field's text then, and the extracted URL. The field
+    /// keeps the text until that download is queued, so a failure leaves it.
+    pending_start: Option<(String, String)>,
+    /// A link whose check was asked for while another extraction ran; it is
+    /// checked when that ends, if the field still holds it.
+    check_queued: Option<String>,
+    analysis: Analysis,
+    /// Advanced options shown on New Download (remembered across launches).
+    show_advanced: bool,
+    show_error_details: bool,
+    settings_section: SettingsSection,
     url_error: Option<String>,
+    /// Why the chosen download folder was refused (shown in Settings).
+    location_error: Option<String>,
 }
 
 /// Application view
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     Main,
+    Queue,
     Settings,
     History,
 }
 
-/// v0.7.0: Failure category for UI display and recovery hints
-#[derive(Debug, Clone, PartialEq)]
-pub enum FailureCategory {
-    NetworkError,
-    AuthError,
-    DiskError,
-    ParseError,
-    UnknownError,
+/// What Settings › Updates says about Rustloader's own updates: only what
+/// the last check really found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    NotChecked,
+    Checking,
+    UpToDate {
+        at: String,
+    },
+    Available {
+        version: String,
+        page: String,
+        at: String,
+    },
+    Failed {
+        reason: &'static str,
+        at: String,
+    },
 }
 
-impl FailureCategory {
-    /// Classify error string into category (pure UI logic)
-    pub fn from_error(error: &str) -> Self {
-        let lower = error.to_lowercase();
-        if lower.contains("timeout")
-            || lower.contains("connection")
-            || lower.contains("dns")
-            || lower.contains("503")
-            || lower.contains("network")
-            || lower.contains("reset")
-        {
-            FailureCategory::NetworkError
-        } else if lower.contains("401")
-            || lower.contains("403")
-            || lower.contains("cookie")
-            || lower.contains("auth")
-            || lower.contains("forbidden")
-            || lower.contains("unauthorized")
-        {
-            FailureCategory::AuthError
-        } else if lower.contains("disk")
-            || lower.contains("permission")
-            || lower.contains("space")
-            || lower.contains("full")
-        {
-            FailureCategory::DiskError
-        } else if lower.contains("extractor")
-            || lower.contains("format")
-            || lower.contains("parse")
-            || lower.contains("unsupported")
-            || lower.contains("yt-dlp")
-        {
-            FailureCategory::ParseError
-        } else {
-            FailureCategory::UnknownError
+/// What Settings › Updates says about the video engine (video site support).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineStatus {
+    Idle,
+    Checking,
+    UpToDate {
+        in_use: String,
+    },
+    Available {
+        in_use: String,
+        latest: String,
+    },
+    Installing {
+        latest: String,
+    },
+    /// Installed and checked; used from the next launch.
+    Installed {
+        version: String,
+    },
+    /// The included engine is used from the next launch.
+    IncludedNextLaunch,
+    Failed {
+        reason: String,
+        /// The version Try Again installs, when the failure was an install.
+        retry: Option<String>,
+    },
+}
+
+/// The part of Settings on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    General,
+    Downloads,
+    Appearance,
+    Updates,
+    Privacy,
+    Advanced,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 6] = [
+        SettingsSection::General,
+        SettingsSection::Downloads,
+        SettingsSection::Appearance,
+        SettingsSection::Updates,
+        SettingsSection::Privacy,
+        SettingsSection::Advanced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsSection::General => "General",
+            SettingsSection::Downloads => "Downloads",
+            SettingsSection::Appearance => "Appearance",
+            SettingsSection::Updates => "Updates",
+            SettingsSection::Privacy => "Privacy",
+            SettingsSection::Advanced => "Advanced",
         }
     }
+}
 
-    /// Get recovery hint for this category
-    pub fn recovery_hint(&self) -> &'static str {
-        match self {
-            FailureCategory::NetworkError => "Check your internet connection or VPN, then retry.",
-            FailureCategory::AuthError => {
-                "This may require refreshing cookies or login credentials."
+/// Where the New Download screen is with the link in the field.
+#[derive(Debug, Clone, Default)]
+pub enum Analysis {
+    #[default]
+    Idle,
+    /// The link that was sent for checking.
+    Checking(String),
+    /// Checked and waiting for Download: the link it was checked for, and
+    /// the "Ignore certificate errors (unsafe)" opt-in ticked on this card.
+    /// The opt-in is never saved and ends with the card, so it applies to
+    /// this one download only; the browser extension's downloads never use it.
+    Ready(String, Box<VideoInfo>, bool),
+    /// Checking or starting failed; `detail` is the cleaned-up raw error.
+    Failed { kind: ErrorKind, detail: String },
+    /// A magnet link, summarised from the link itself (Rustloader doesn't
+    /// download torrents yet). A `.torrent` file's address is an ordinary
+    /// file download.
+    Torrent(TorrentSummary),
+}
+
+/// What a magnet link says about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentSummary {
+    pub name: Option<String>,
+    pub hash: Option<String>,
+    pub trackers: usize,
+}
+
+/// A summary for a magnet link, read from the link alone; anything else is
+/// not a torrent.
+pub fn torrent_summary(url: &str) -> Option<TorrentSummary> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    match parsed.scheme() {
+        "magnet" => {
+            let mut summary = TorrentSummary {
+                name: None,
+                hash: None,
+                trackers: 0,
+            };
+            for (key, value) in parsed.query_pairs() {
+                match key.as_ref() {
+                    "dn" => summary.name = Some(value.into_owned()),
+                    "xt" => {
+                        summary.hash = value
+                            .strip_prefix("urn:btih:")
+                            .map(|h| h.to_ascii_lowercase())
+                    }
+                    "tr" => summary.trackers += 1,
+                    _ => {}
+                }
             }
-            FailureCategory::DiskError => "Free up disk space or change the download directory.",
-            FailureCategory::ParseError => "Try a different format or re-add the URL.",
-            FailureCategory::UnknownError => "Try again or remove and re-add this download.",
+            Some(summary)
         }
+        _ => None,
     }
 }
 
@@ -194,7 +301,22 @@ pub struct DownloadTaskUI {
     pub downloaded_bytes: u64,
     pub last_progress_at: Instant,       // v0.6.0: For stall detection
     pub was_resumed_after_failure: bool, // v0.6.0: Track retry attempts
-    pub error_dismissed: bool,           // v0.7.0: User dismissed error display
+    pub details_open: bool,              // The Queue row's Details are shown
+}
+
+/// Open `path` with the system's default app; the sentence to show when that
+/// fails (UI-06: these errors used to be dropped).
+fn open_error(path: &std::path::Path) -> Option<String> {
+    // For a missing path the launcher's own error is noise (an exit status).
+    if !path.exists() {
+        return Some(format!(
+            "Could not open {}: it no longer exists",
+            path.display()
+        ));
+    }
+    open::that(path)
+        .err()
+        .map(|e| format!("Could not open {}: {e}", path.display()))
 }
 
 /// Hand one command to the backend actor, turning a refusal into the sentence
@@ -245,6 +367,27 @@ impl DownloadTaskUI {
             self.last_progress_at = Instant::now();
         }
     }
+
+    /// Downloading, mid-transfer, and no bytes for 30 s. Before the first byte
+    /// (extraction) and at 100% (ffmpeg merge/remux) nothing is counted, so
+    /// those phases are not stalls; extraction (60 s) and a yt-dlp run (30 min)
+    /// have their own limits.
+    pub fn is_stalled(&self) -> bool {
+        self.status == "Downloading"
+            && self.downloaded_bytes > 0
+            && self.progress < 1.0
+            && self.last_progress_at.elapsed() > Duration::from_secs(30)
+    }
+
+    /// Apply a status from the backend. Entering "Downloading" (a resume, or a
+    /// queued task starting) restarts the stall clock: time spent paused or
+    /// waiting is not a stall.
+    fn set_status(&mut self, status: String) {
+        if status == "Downloading" && self.status != "Downloading" {
+            self.last_progress_at = Instant::now();
+        }
+        self.status = status;
+    }
 }
 
 /// Progress data transfer object
@@ -283,14 +426,22 @@ pub enum Message {
     OpenDownloadFolder(String),
 
     // v0.7.0: Recovery actions
-    ResetTask(String),      // Cancel + Delete + Re-add as new task
-    DismissError(String),   // Hide error display, keep Failed
-    RestartStalled(String), // Pause + Resume for stalled tasks
+    ResetTask(String),         // Start Over: remove it, check its link again
+    ToggleTaskDetails(String), // A Queue row's Details
+    RestartStalled(String),    // Pause + Resume for stalled tasks
 
     // View navigation
     SwitchToMain,
     SwitchToSettings,
     SwitchToHistory,
+    SwitchToQueue,
+    ToggleAdvancedOptions,
+    ToggleErrorDetails,
+    /// The "sign in" recovery: Settings, where a browser's sign-in is chosen.
+    OpenSignInSettings,
+    SettingsSectionSelected(SettingsSection),
+    /// true for the light palette.
+    AppearanceChanged(bool),
 
     // Download history (Shape-3 PR-2)
     RefreshHistory,
@@ -306,6 +457,8 @@ pub enum Message {
     DownloadLocationPicked(Option<String>),
     MaxConcurrentChanged(usize),
     SegmentsChanged(usize),
+    /// A limits slider was released: apply its value to new downloads now.
+    ApplyLimits,
     QualityChanged(String),
     OutputFormatChanged(String),
     InsecureTlsToggled(bool),
@@ -326,10 +479,24 @@ pub enum Message {
     DismissDetectedUrl, // User declined the detected URL
 
     // Update check (launch-time, opt-out)
-    UpdateCheckCompleted(Option<UpdateInfo>), // None covers every no-op case
-    OpenUpdateDownloadPage,                   // Open the release page in the browser
-    DismissUpdateBanner,                      // Hide the banner for this run
-    SkipUpdateVersion,                        // Never offer this version again
+    /// Ok(None): up to date. Err: why the check failed.
+    UpdateCheckCompleted(Result<Option<UpdateInfo>, &'static str>),
+    CheckForUpdatesNow,
+    /// A thumbnail for the video at the page address, or None if it failed.
+    ThumbnailLoaded(String, Option<iced::widget::image::Handle>),
+    RunDiagnostics,
+    DiagnosticsReady(String),
+    CopyDiagnostics,
+    /// (version in use, latest release) or why not.
+    EngineChecked(Result<(String, String), String>),
+    InstallEngineUpdate,
+    EngineInstalled(Result<String, String>),
+    UseIncludedEngine,
+    DownloadUpdate,         // Download the new version's file for this platform
+    OpenUpdateDownloadPage, // Open the release page in the browser
+    DismissUpdateBanner,    // Hide the banner for this run
+    DismissEngineBanner,    // Hide the download-compatibility banner
+    SkipUpdateVersion,      // Never offer this version again
     UpdateSkipSaved(Result<(), String>),
     CheckUpdatesToggled(bool),
 
@@ -356,6 +523,107 @@ impl RustloaderApp {
         }
         self.is_extracting = true;
         self.bridge_active = Some(req);
+    }
+
+    /// Fetch the checked video's thumbnail, once per page address. `checked`
+    /// is the link the user typed; the extractor's own `info.url` is not
+    /// trusted to widen where the thumbnail may come from.
+    fn fetch_thumbnail(&self, info: &VideoInfo, checked: &str) -> Command<Message> {
+        let Some(address) = info.thumbnail.clone() else {
+            return Command::none();
+        };
+        if self.thumbnails.contains_key(&info.url) {
+            return Command::none();
+        }
+        let page = info.url.clone();
+        Command::perform(
+            crate::gui::thumbnail::fetch(address, checked.to_string()),
+            move |result| Message::ThumbnailLoaded(page.clone(), result.ok()),
+        )
+    }
+
+    /// Send the field's link to be checked (New Download's first step).
+    fn check_link(&mut self) {
+        if self.url_input.is_empty() {
+            return;
+        }
+        if let Some(summary) = torrent_summary(&self.url_input) {
+            self.analysis = Analysis::Torrent(summary);
+            self.status_message = "Torrents aren't supported yet".to_string();
+            return;
+        }
+        self.show_error_details = false;
+        self.status_message = "Checking your link…".to_string();
+        if self.is_extracting {
+            // One extraction at a time; a result for an older link is dropped.
+            self.check_queued = Some(self.url_input.clone());
+            return;
+        }
+        // The flag is cleared only by `ExtractionCompleted`, so it must not
+        // be raised for a command the backend never got.
+        if self.send_command(BackendCommand::ExtractInfo {
+            url: self.url_input.clone(),
+            cookies_file: None,
+        }) {
+            self.is_extracting = true;
+            self.analysis = Analysis::Checking(self.url_input.clone());
+        }
+    }
+
+    /// Queue a checked link with the current choices. `insecure_tls` is the
+    /// Ready card's opt-in; the browser extension's starts pass false.
+    fn start_download(&mut self, video_info: VideoInfo, insecure_tls: bool) {
+        if let Some(reason) =
+            crate::utils::download_dir_conflict(Path::new(&self.download_location))
+        {
+            // Refused before anything is queued; the engine refuses this
+            // directory as well.
+            self.url_error = Some(reason);
+            self.status_message = "Download not started".to_string();
+            return;
+        }
+        let output_path = PathBuf::from(&self.download_location)
+            .join(format!("{}.mp4", sanitize_filename(&video_info.title)));
+
+        self.url_error = None;
+        self.status_message = format!("Starting download: {}", video_info.title);
+
+        // A bridge-initiated extraction may carry its own quality/format
+        // choice; anything absent or unparsable falls back to the settings.
+        let (quality, output_format) = match &self.bridge_active {
+            Some(req) => (
+                req.quality
+                    .as_deref()
+                    .map(bridge_quality)
+                    .unwrap_or_else(|| self.quality.clone()),
+                req.output_format
+                    .as_deref()
+                    .map(OutputFormat::from_key)
+                    .unwrap_or_else(|| self.output_format.clone()),
+            ),
+            None => (self.quality.clone(), self.output_format.clone()),
+        };
+
+        // A webpage-adjacent surface must never request insecure TLS.
+        let insecure_tls = insecure_tls && self.bridge_active.is_none();
+
+        let manual = self
+            .bridge_active
+            .is_none()
+            .then(|| (self.url_input.clone(), video_info.url.clone()));
+        let sent = self.send_command(BackendCommand::StartDownload {
+            video_info: Box::new(video_info),
+            output_path,
+            // No explicit format: the backend picks one honouring the quality
+            // choice (B-GUI-003 — it used to be ignored).
+            format_id: None,
+            quality,
+            output_format,
+            insecure_tls,
+        });
+        if sent && manual.is_some() {
+            self.pending_start = manual;
+        }
     }
 
     /// Hand a command to the backend actor, reporting failure rather than
@@ -471,9 +739,15 @@ impl Application for RustloaderApp {
         // Create a single runtime and keep it alive for the app lifetime
         let rt = Runtime::new().expect("Failed to create tokio runtime");
 
-        let db_pool = rt
-            .block_on(initialize_database(&db_url))
-            .expect("Failed to initialize database");
+        // `main` opened this database a moment ago; failing now means it
+        // changed underneath us, and there is no window yet to explain in.
+        let db_pool = match rt.block_on(initialize_database(&db_url)) {
+            Ok(pool) => pool,
+            Err(e) => {
+                eprintln!("ERROR: Rustloader could not open its database {db_path:?}: {e:#}");
+                std::process::exit(1);
+            }
+        };
 
         let db_manager = Arc::new(DatabaseManager::new(db_pool));
 
@@ -499,6 +773,17 @@ impl Application for RustloaderApp {
             .ok()
             .flatten()
             .filter(|s| !s.is_empty());
+        let show_advanced = rt
+            .block_on(db_manager.get_setting(SHOW_ADVANCED_KEY))
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true");
+        crate::gui::theme::set_light(
+            rt.block_on(db_manager.get_setting(APPEARANCE_KEY))
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == "light"),
+        );
 
         // Initialize Backend Actor
         let (cmd_tx, cmd_rx) = mpsc::channel(100);
@@ -518,6 +803,11 @@ impl Application for RustloaderApp {
             }
         });
 
+        // A saved download folder inside the data directory is left as the
+        // user set it, but reported; downloads stay refused until it changes.
+        let location_conflict = crate::utils::download_dir_conflict(&settings.download_location);
+
+        let check_engine_on_launch = settings.check_updates_on_launch && cfg!(target_os = "macos");
         let app = Self {
             backend_sender: cmd_tx,
             backend_receiver: Arc::new(Mutex::new(Some(event_rx))),
@@ -529,7 +819,7 @@ impl Application for RustloaderApp {
             // status banner (non-blocking); otherwise show "Ready".
             status_message: startup_warnings
                 .first()
-                .map(|w| format!("⚠️  {w}"))
+                .map(|w| format!("Warning: {w}"))
                 .unwrap_or_else(|| "Ready".to_string()),
             active_downloads: Vec::new(),
             history: Vec::new(),
@@ -540,7 +830,6 @@ impl Application for RustloaderApp {
             segments_per_download: settings.segments,
             quality: settings.quality,
             output_format: settings.output_format,
-            insecure_tls: false,
             cookies_from_browser: settings.cookies_from_browser.clone().unwrap_or_default(),
             cookie_browser_options: crate::utils::cookies::detect_browsers(),
             clipboard_monitoring: settings.clipboard_monitoring,
@@ -556,38 +845,50 @@ impl Application for RustloaderApp {
             check_updates_on_launch: settings.check_updates_on_launch,
             update_available: None,
             update_skip_version,
+            update_status: if settings.check_updates_on_launch {
+                UpdateStatus::Checking
+            } else {
+                UpdateStatus::NotChecked
+            },
+            update_checked_at: settings.check_updates_on_launch.then(Instant::now),
+            update_etag: update_etag.clone(),
+            thumbnails: HashMap::new(),
+            diagnostics: None,
+            diagnostics_running: false,
+            engine_status: if check_engine_on_launch {
+                EngineStatus::Checking
+            } else {
+                EngineStatus::Idle
+            },
+            engine_checked_at: check_engine_on_launch.then(Instant::now),
+            engine_banner: false,
+            engine_update_in_use: engine_update_in_use(),
             is_extracting: false,
-            url_error: None,
+            pending_start: None,
+            check_queued: None,
+            analysis: Analysis::Idle,
+            show_advanced,
+            show_error_details: false,
+            settings_section: SettingsSection::default(),
+            url_error: location_conflict.clone(),
+            location_error: location_conflict,
         };
 
-        // Fire the once-per-launch update check as an async Command so
-        // startup never waits on the network; when the toggle is OFF,
-        // `check_if_enabled` returns immediately without any request. Every
-        // failure resolves to None (silent, debug-logged in the module).
-        let enabled = settings.check_updates_on_launch;
-        let db_for_etag = Arc::clone(&app.db_manager);
-        let update_check_cmd = Command::perform(
-            async move {
-                let outcome = update_check::check_if_enabled(
-                    enabled,
-                    update_check::LATEST_RELEASE_URL,
-                    env!("CARGO_PKG_VERSION"),
-                    update_etag,
-                )
-                .await?;
-                // Persist the validator only for up-to-date answers, so a
-                // pending update keeps re-fetching a full 200 (and re-offers
-                // the banner) on later launches; up-to-date launches get a
-                // free 304 instead.
-                if outcome.update.is_none() {
-                    if let Some(etag) = &outcome.etag {
-                        let _ = db_for_etag.save_setting("update_check_etag", etag).await;
-                    }
-                }
-                outcome.update
-            },
-            Message::UpdateCheckCompleted,
-        );
+        // The once-per-launch checks (Rustloader, and the download component
+        // where it updates separately) run as async Commands so startup never
+        // waits on the network; with the toggle off nothing is requested.
+        let update_check_cmd = if settings.check_updates_on_launch {
+            Command::batch([
+                update_check_command(Arc::clone(&app.db_manager), update_etag),
+                if check_engine_on_launch {
+                    Command::perform(check_engine(), Message::EngineChecked)
+                } else {
+                    Command::none()
+                },
+            ])
+        } else {
+            Command::none()
+        };
 
         (app, update_check_cmd)
     }
@@ -604,24 +905,33 @@ impl Application for RustloaderApp {
             // Input events
             Message::UrlInputChanged(url) => {
                 self.url_input = url;
-                self.url_error = None; // Clear error when user types
+                self.url_error = None;
+                // A card belongs to the link it was made for; a check still
+                // running for the old link is dropped when it ends.
+                self.analysis = Analysis::Idle;
                 Command::none()
             }
 
+            // Checks the link, or starts the download once it is checked.
             Message::DownloadButtonPressed => {
-                if !self.url_input.is_empty() && !self.is_extracting {
-                    self.status_message = "Extracting video information...".to_string();
-
-                    // Send extract command to backend
-                    let url = self.url_input.clone();
-                    // The flag is cleared only by `ExtractionCompleted`, so it
-                    // must not be raised for a command the backend never got.
-                    if self.send_command(BackendCommand::ExtractInfo {
-                        url,
-                        cookies_file: None,
-                    }) {
-                        self.is_extracting = true;
+                if self.url_input.is_empty() || self.pending_start.is_some() {
+                    return Command::none();
+                }
+                match &self.analysis {
+                    Analysis::Ready(url, info, insecure_tls) if *url == self.url_input => {
+                        // An extension request's extraction owns the start
+                        // path until it ends (`bridge_active`).
+                        if self.is_extracting {
+                            self.status_message =
+                                "Preparing a download from your browser; press Download again in \
+                                 a moment"
+                                    .to_string();
+                        } else {
+                            let (info, insecure_tls) = ((**info).clone(), *insecure_tls);
+                            self.start_download(info, insecure_tls);
+                        }
                     }
+                    _ => self.check_link(),
                 }
                 Command::none()
             }
@@ -633,7 +943,9 @@ impl Application for RustloaderApp {
                         // monitor must not re-offer it on the next tick.
                         self.clipboard_watch.mark_seen(&content);
                         self.url_input = content;
-                        self.status_message = "URL pasted from clipboard".to_string();
+                        self.url_error = None;
+                        self.analysis = Analysis::Idle;
+                        self.check_link();
                     }
                     Err(e) => {
                         self.status_message = format!("Failed to paste from clipboard: {}", e);
@@ -644,6 +956,8 @@ impl Application for RustloaderApp {
 
             Message::ClearUrlInput => {
                 self.url_input.clear();
+                self.url_error = None;
+                self.analysis = Analysis::Idle;
                 Command::none()
             }
 
@@ -655,6 +969,7 @@ impl Application for RustloaderApp {
                 // itself is never mutated directly here — only reloaded from
                 // the `downloads` table (#34 remains the sole writer).
                 let mut should_refresh_history = false;
+                let mut thumbnail_fetch = Command::none();
                 match *event {
                     BackendEvent::ExtractionStarted => {
                         self.is_extracting = true;
@@ -662,60 +977,45 @@ impl Application for RustloaderApp {
                     }
                     BackendEvent::ExtractionCompleted(result) => {
                         self.is_extracting = false;
+                        let manual = self.bridge_active.is_none();
+                        let checked = match std::mem::take(&mut self.analysis) {
+                            Analysis::Checking(url) => Some(url),
+                            other => {
+                                self.analysis = other;
+                                None
+                            }
+                        };
+                        // A manual check answers the field only if it still
+                        // holds the link that was checked.
+                        let current = checked.as_deref() == Some(self.url_input.as_str());
                         match result {
-                            Ok(video_info) => {
-                                // Auto-start download logic
-                                let output_path = PathBuf::from(&self.download_location)
-                                    .join(format!("{}.mp4", sanitize_filename(&video_info.title)));
-
-                                self.url_input.clear();
-                                self.url_error = None;
-                                self.status_message =
-                                    format!("Starting download: {}", video_info.title);
-
-                                // A bridge-initiated extraction may carry its
-                                // own quality/format choice; anything absent
-                                // or unparsable falls back to the settings.
-                                let (quality, output_format) = match &self.bridge_active {
-                                    Some(req) => (
-                                        req.quality
-                                            .as_deref()
-                                            .map(bridge_quality)
-                                            .unwrap_or_else(|| self.quality.clone()),
-                                        req.output_format
-                                            .as_deref()
-                                            .map(OutputFormat::from_key)
-                                            .unwrap_or_else(|| self.output_format.clone()),
-                                    ),
-                                    None => (self.quality.clone(), self.output_format.clone()),
-                                };
-
-                                // The unsafe-TLS opt-in is one-shot and
-                                // manual-only: bridge-initiated downloads
-                                // never inherit the checkbox (a webpage-
-                                // adjacent surface must not request insecure
-                                // TLS), and the checkbox resets after use so
-                                // it can't linger as a de-facto global.
-                                let insecure_tls =
-                                    self.insecure_tls && self.bridge_active.is_none();
-                                self.insecure_tls = false;
-
-                                // Send start command
-                                self.send_command(BackendCommand::StartDownload {
-                                    video_info: Box::new(video_info),
-                                    output_path,
-                                    // No explicit format: the backend picks
-                                    // one honouring the quality choice
-                                    // (B-GUI-003 — it used to be ignored).
-                                    format_id: None,
-                                    quality,
-                                    output_format,
-                                    insecure_tls,
-                                });
+                            // The browser extension's requests start at once.
+                            Ok(video_info) if self.bridge_active.is_some() => {
+                                self.start_download(video_info, false)
+                            }
+                            Ok(video_info) if current => {
+                                self.status_message = format!("Ready: {}", video_info.title);
+                                thumbnail_fetch =
+                                    self.fetch_thumbnail(&video_info, &self.url_input);
+                                self.analysis = Analysis::Ready(
+                                    self.url_input.clone(),
+                                    Box::new(video_info),
+                                    false,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) if self.bridge_active.is_some() || !current => {
+                                if self.bridge_active.is_some() {
+                                    self.url_error = Some(make_error_user_friendly(&e));
+                                    self.status_message = "Extraction failed".to_string();
+                                }
                             }
                             Err(e) => {
-                                self.url_error = Some(make_error_user_friendly(&e));
-                                self.status_message = "Extraction failed".to_string();
+                                self.status_message = "Couldn't prepare this link".to_string();
+                                self.analysis = Analysis::Failed {
+                                    kind: classify_error(&e),
+                                    detail: error_detail(&e),
+                                };
                             }
                         }
                         // Extraction over (either way): the bridge request's
@@ -724,11 +1024,31 @@ impl Application for RustloaderApp {
                         // (Phase-1 limit, see the design doc). Then serve the
                         // next queued bridge request, if any.
                         self.finish_bridge_request();
+                        let queued = self.check_queued.take();
+                        if queued.as_deref() == Some(self.url_input.as_str()) && !current {
+                            // Re-queued if the extension's next request took the slot.
+                            self.check_link();
+                        } else if manual && !current {
+                            // The link changed while it was being checked.
+                            self.status_message = "Ready".to_string();
+                        }
                     }
                     BackendEvent::DownloadStarted {
                         task_id,
                         video_info,
                     } => {
+                        if self
+                            .pending_start
+                            .as_ref()
+                            .is_some_and(|(_, url)| *url == video_info.url)
+                        {
+                            if let Some((text, _)) = self.pending_start.take() {
+                                if self.url_input == text {
+                                    self.url_input.clear();
+                                }
+                                self.analysis = Analysis::Idle;
+                            }
+                        }
                         let task_ui = DownloadTaskUI {
                             id: task_id.clone(),
                             title: video_info.title.clone(),
@@ -744,7 +1064,7 @@ impl Application for RustloaderApp {
                             downloaded_bytes: 0,
                             last_progress_at: Instant::now(),
                             was_resumed_after_failure: false,
-                            error_dismissed: false,
+                            details_open: false,
                         };
                         self.active_downloads.push(task_ui);
                         self.status_message = format!("Added to queue: {}", video_info.title);
@@ -773,7 +1093,7 @@ impl Application for RustloaderApp {
                                 downloaded_bytes: 0,
                                 last_progress_at: Instant::now(),
                                 was_resumed_after_failure: false,
-                                error_dismissed: false,
+                                details_open: false,
                             });
                         }
                         if restored > 0 {
@@ -812,13 +1132,27 @@ impl Application for RustloaderApp {
                         should_refresh_history = true;
                     }
                     BackendEvent::DownloadFailed { task_id, error } => {
+                        // A task the list never showed failed while being
+                        // queued: the pending start, whose URL stays.
+                        if !self.active_downloads.iter().any(|t| t.id == task_id) {
+                            if let Some((text, _)) = self.pending_start.take() {
+                                if text == self.url_input {
+                                    self.analysis = Analysis::Failed {
+                                        kind: classify_error(&error),
+                                        detail: error_detail(&error),
+                                    };
+                                }
+                            }
+                        }
                         if let Some(task) =
                             self.active_downloads.iter_mut().find(|t| t.id == task_id)
                         {
                             task.status = "Failed".to_string();
                             task.error_message = Some(error.clone());
                         }
-                        self.status_message = format!("Failed: {}", error);
+                        // The raw cause stays in Details and the Queue row.
+                        self.status_message =
+                            format!("Download failed: {}", classify_error(&error).message());
                         should_refresh_history = true;
                     }
                     BackendEvent::TaskStatusUpdated { task_id, status } => {
@@ -828,19 +1162,43 @@ impl Application for RustloaderApp {
                         if let Some(task) =
                             self.active_downloads.iter_mut().find(|t| t.id == task_id)
                         {
-                            task.status = status;
+                            task.set_status(status);
                         }
                     }
                     BackendEvent::Error(e) => {
-                        self.status_message = format!("Error: {}", e);
+                        // Errors carry no task; a pending start ends here,
+                        // keeping its URL in the field.
+                        self.status_message = if let Some((text, _)) = self.pending_start.take() {
+                            if text == self.url_input {
+                                self.analysis = Analysis::Failed {
+                                    kind: classify_error(&e),
+                                    detail: error_detail(&e),
+                                };
+                            }
+                            "Couldn't start this download".to_string()
+                        } else {
+                            format!("Download failed: {}", classify_error(&e).message())
+                        };
                     }
                 }
-                if should_refresh_history && self.current_view == View::History {
+                let history = if should_refresh_history && self.current_view == View::History {
                     self.history_loading = true;
                     reload_history_command(&self.db_manager)
                 } else {
                     Command::none()
+                };
+                Command::batch([history, thumbnail_fetch])
+            }
+
+            Message::ThumbnailLoaded(page, handle) => {
+                if let Some(handle) = handle {
+                    // A session's worth; never unbounded.
+                    if self.thumbnails.len() >= 200 {
+                        self.thumbnails.clear();
+                    }
+                    self.thumbnails.insert(page, handle);
                 }
+                Command::none()
             }
 
             // Queue control
@@ -883,14 +1241,14 @@ impl Application for RustloaderApp {
                 if let Some(task) = self.active_downloads.iter_mut().find(|t| t.id == task_id) {
                     if task.status == "Failed" {
                         task.was_resumed_after_failure = true;
-                        task.error_dismissed = false; // Reset dismissed state on retry
+                        task.details_open = false;
                     }
                 }
                 self.send_command(BackendCommand::ResumeDownload(task_id));
                 Command::none()
             }
 
-            // v0.7.0: Reset Task - Cancel, Delete, Re-add as new task
+            // Start Over: cancel and remove the task, then check its link on New Download
             Message::ResetTask(task_id) => {
                 // Find the task and capture URL before removal
                 if let Some(task) = self.active_downloads.iter().find(|t| t.id == task_id) {
@@ -903,29 +1261,31 @@ impl Application for RustloaderApp {
                     // Remove from UI
                     self.active_downloads.retain(|t| t.id != task_id);
 
-                    // Re-add the URL (will trigger extraction and new task creation)
+                    // Start over on New Download: the link is checked again
+                    // and its card offers the download.
                     self.url_input = url;
-                    self.status_message = "Task reset - re-adding...".to_string();
-
-                    // Trigger extraction for the URL
-                    self.send_command(BackendCommand::ExtractInfo {
-                        url: self.url_input.clone(),
-                        cookies_file: None,
-                    });
+                    self.url_error = None;
+                    self.analysis = Analysis::Idle;
+                    self.current_view = View::Main;
+                    self.check_link();
                 }
                 Command::none()
             }
 
-            // v0.7.0: Dismiss Error - Hide error display, keep Failed state
-            Message::DismissError(task_id) => {
+            Message::ToggleTaskDetails(task_id) => {
                 if let Some(task) = self.active_downloads.iter_mut().find(|t| t.id == task_id) {
-                    task.error_dismissed = true;
+                    task.details_open = !task.details_open;
                 }
                 Command::none()
             }
 
             // v0.7.0: Restart Stalled - Pause + Resume to restart engine
             Message::RestartStalled(task_id) => {
+                // The monitor may never see the brief Paused state, so the
+                // status-change reset can't be relied on here.
+                if let Some(task) = self.active_downloads.iter_mut().find(|t| t.id == task_id) {
+                    task.last_progress_at = Instant::now();
+                }
                 // First pause, then resume to restart the engine
                 self.send_command(BackendCommand::PauseDownload(task_id.clone()));
                 self.send_command(BackendCommand::ResumeDownload(task_id));
@@ -942,13 +1302,20 @@ impl Application for RustloaderApp {
                     // For now, construct from download location + title?
                     if let Some(file_path) = &task.file_path {
                         let path = std::path::PathBuf::from(file_path);
-                        let _ = open::that(&path);
+                        if let Some(error) = open_error(&path) {
+                            self.status_message = error;
+                        }
                     } else {
                         // Fallback guess
                         let path = PathBuf::from(&self.download_location)
                             .join(format!("{}.mp4", sanitize_filename(&task.title)));
                         if path.exists() {
-                            let _ = open::that(&path);
+                            if let Some(error) = open_error(&path) {
+                                self.status_message = error;
+                            }
+                        } else {
+                            self.status_message =
+                                format!("Could not find the downloaded file {}", path.display());
                         }
                     }
                 }
@@ -966,11 +1333,66 @@ impl Application for RustloaderApp {
                     .and_then(|t| t.file_path.as_ref())
                     .and_then(|p| PathBuf::from(p).parent().map(PathBuf::from))
                     .unwrap_or_else(|| PathBuf::from(&self.download_location));
-                let _ = open::that(&folder);
+                if let Some(error) = open_error(&folder) {
+                    self.status_message = error;
+                }
                 Command::none()
             }
 
             // View navigation
+            Message::SwitchToQueue => {
+                self.current_view = View::Queue;
+                Command::none()
+            }
+
+            Message::ToggleAdvancedOptions => {
+                self.show_advanced = !self.show_advanced;
+                // The unsafe opt-in never stays on out of sight.
+                if let Analysis::Ready(_, _, insecure_tls) = &mut self.analysis {
+                    *insecure_tls &= self.show_advanced;
+                }
+                let db = Arc::clone(&self.db_manager);
+                let value = if self.show_advanced { "true" } else { "false" };
+                Command::perform(
+                    async move {
+                        if let Err(e) = db.save_setting(SHOW_ADVANCED_KEY, value).await {
+                            tracing::warn!("Could not save {}: {e}", SHOW_ADVANCED_KEY);
+                        }
+                    },
+                    |_| Message::Tick,
+                )
+            }
+
+            Message::ToggleErrorDetails => {
+                self.show_error_details = !self.show_error_details;
+                Command::none()
+            }
+
+            Message::OpenSignInSettings => {
+                self.current_view = View::Settings;
+                self.settings_section = SettingsSection::Privacy;
+                Command::none()
+            }
+
+            Message::SettingsSectionSelected(section) => {
+                self.settings_section = section;
+                Command::none()
+            }
+
+            Message::AppearanceChanged(light) => {
+                crate::gui::theme::set_light(light);
+                let db = Arc::clone(&self.db_manager);
+                let value = if light { "light" } else { "dark" };
+                Command::perform(
+                    async move {
+                        if let Err(e) = db.save_setting(APPEARANCE_KEY, value).await {
+                            tracing::warn!("Could not save {}: {e}", APPEARANCE_KEY);
+                        }
+                    },
+                    |_| Message::Tick,
+                )
+            }
+
             Message::SwitchToMain => {
                 self.current_view = View::Main;
                 Command::none()
@@ -1044,7 +1466,16 @@ impl Application for RustloaderApp {
                         .parent()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from(&self.download_location));
-                    let _ = open::that(&folder);
+                    // A download that never finished was in its own temporary
+                    // folder, which Cancel and Remove delete: show its library.
+                    let folder =
+                        match crate::utils::staged_library_root(&record.output_path, &record.id) {
+                            Some(library) if !folder.exists() => library,
+                            _ => folder,
+                        };
+                    if let Some(error) = open_error(&folder) {
+                        self.status_message = error;
+                    }
                 }
                 Command::none()
             }
@@ -1052,6 +1483,7 @@ impl Application for RustloaderApp {
             // Settings
             Message::DownloadLocationChanged(location) => {
                 self.download_location = location;
+                self.location_error = None;
                 Command::none()
             }
 
@@ -1075,7 +1507,10 @@ impl Application for RustloaderApp {
 
             Message::DownloadLocationPicked(picked) => {
                 if let Some(path) = picked {
-                    self.download_location = path;
+                    self.location_error = crate::utils::download_dir_conflict(Path::new(&path));
+                    if self.location_error.is_none() {
+                        self.download_location = path;
+                    }
                 }
                 Command::none()
             }
@@ -1090,14 +1525,25 @@ impl Application for RustloaderApp {
                 Command::none()
             }
 
+            // UI-02: the backend used to read these only at launch.
+            Message::ApplyLimits => {
+                self.send_command(BackendCommand::UpdateLimits {
+                    max_concurrent: self.max_concurrent,
+                    segments: self.segments_per_download,
+                });
+                Command::none()
+            }
+
             Message::QualityChanged(quality) => {
                 self.quality = match quality.as_str() {
                     "Best Available" => VideoQuality::Best,
-                    "1080p" => VideoQuality::Specific("1080".to_string()),
-                    "720p" => VideoQuality::Specific("720".to_string()),
-                    "480p" => VideoQuality::Specific("480".to_string()),
                     "Worst Available" => VideoQuality::Worst,
-                    _ => VideoQuality::Best,
+                    // "720p" and the like: any height a format really has.
+                    other => other
+                        .strip_suffix('p')
+                        .filter(|h| h.parse::<u32>().is_ok())
+                        .map(|h| VideoQuality::Specific(h.to_string()))
+                        .unwrap_or(VideoQuality::Best),
                 };
                 Command::none()
             }
@@ -1110,7 +1556,9 @@ impl Application for RustloaderApp {
             }
 
             Message::InsecureTlsToggled(enabled) => {
-                self.insecure_tls = enabled;
+                if let Analysis::Ready(_, _, insecure_tls) = &mut self.analysis {
+                    *insecure_tls = enabled;
+                }
                 Command::none()
             }
 
@@ -1244,16 +1692,14 @@ impl Application for RustloaderApp {
 
             Message::ConfirmDetectedUrl => {
                 if let Some(url) = self.detected_url.take() {
-                    // Same add path as DownloadButtonPressed: extraction via
-                    // the backend actor, which then auto-starts the download
-                    // (I-2: GUI never drives the engine directly).
-                    self.status_message = "Extracting video information...".to_string();
-                    if self.send_command(BackendCommand::ExtractInfo {
-                        url,
-                        cookies_file: None,
-                    }) {
-                        self.is_extracting = true;
-                    }
+                    // Same path as a pasted link: checked, then started from
+                    // the New Download screen (I-2: GUI never drives the
+                    // engine directly).
+                    self.url_input = url;
+                    self.url_error = None;
+                    self.analysis = Analysis::Idle;
+                    self.current_view = View::Main;
+                    self.check_link();
                 }
                 Command::none()
             }
@@ -1263,23 +1709,181 @@ impl Application for RustloaderApp {
                 Command::none()
             }
 
-            Message::UpdateCheckCompleted(update) => {
-                // None (failure, 304, up to date, opted out) stays silent —
-                // no status message, no banner. A version the user skipped
-                // stays silent too.
-                if let Some(info) = update {
-                    if self.update_skip_version.as_deref() != Some(info.version.as_str()) {
-                        self.update_available = Some(info);
+            Message::UpdateCheckCompleted(result) => {
+                // Settings shows what was found; the banner only offers a
+                // version the user hasn't skipped. Nothing else speaks up.
+                let at = chrono::Local::now().format("%H:%M").to_string();
+                self.update_status = match result {
+                    Ok(Some(info)) => {
+                        let (version, page) = (info.version.clone(), info.html_url.clone());
+                        if self.update_skip_version.as_deref() != Some(info.version.as_str()) {
+                            self.update_available = Some(info);
+                        }
+                        UpdateStatus::Available { version, page, at }
                     }
+                    Ok(None) => UpdateStatus::UpToDate { at },
+                    Err(reason) => UpdateStatus::Failed { reason, at },
+                };
+                Command::none()
+            }
+
+            Message::CheckForUpdatesNow => {
+                // Both checks, each at most once a minute.
+                let now = Instant::now();
+                let app_check = self.update_status != UpdateStatus::Checking
+                    && !checked_too_recently(self.update_checked_at, now);
+                let engine_check = cfg!(target_os = "macos")
+                    && !matches!(
+                        self.engine_status,
+                        EngineStatus::Checking | EngineStatus::Installing { .. }
+                    )
+                    && !checked_too_recently(self.engine_checked_at, now);
+                if !app_check && !engine_check {
+                    self.status_message =
+                        "Checked less than a minute ago; try again in a moment".to_string();
+                    return Command::none();
+                }
+                let mut commands = Vec::new();
+                if app_check {
+                    self.update_status = UpdateStatus::Checking;
+                    self.update_checked_at = Some(now);
+                    commands.push(update_check_command(
+                        Arc::clone(&self.db_manager),
+                        self.update_etag.clone(),
+                    ));
+                }
+                if engine_check {
+                    self.engine_status = EngineStatus::Checking;
+                    self.engine_checked_at = Some(now);
+                    commands.push(Command::perform(check_engine(), Message::EngineChecked));
+                }
+                Command::batch(commands)
+            }
+
+            Message::RunDiagnostics => {
+                if self.diagnostics_running {
+                    return Command::none();
+                }
+                self.diagnostics_running = true;
+                Command::perform(
+                    crate::utils::diagnostics::report(),
+                    Message::DiagnosticsReady,
+                )
+            }
+
+            Message::DiagnosticsReady(report) => {
+                self.diagnostics_running = false;
+                self.diagnostics = Some(report);
+                Command::none()
+            }
+
+            Message::EngineChecked(result) => {
+                self.engine_status = match result {
+                    // Already installed for the next launch: not news again.
+                    Ok((_, latest)) if chosen_engine().as_deref() == Some(latest.as_str()) => {
+                        EngineStatus::Installed { version: latest }
+                    }
+                    Ok((in_use, latest)) => engine_status_after_check(in_use, latest),
+                    Err(reason) => {
+                        tracing::warn!("download-compatibility check: {reason}");
+                        EngineStatus::Failed {
+                            reason,
+                            retry: None,
+                        }
+                    }
+                };
+                // New Download offers it; a failed check stays in Settings.
+                self.engine_banner = matches!(self.engine_status, EngineStatus::Available { .. });
+                Command::none()
+            }
+
+            Message::InstallEngineUpdate => {
+                let latest = match &self.engine_status {
+                    EngineStatus::Available { latest, .. } => latest.clone(),
+                    EngineStatus::Failed {
+                        retry: Some(latest),
+                        ..
+                    } => latest.clone(),
+                    _ => return Command::none(),
+                };
+                self.engine_banner = true;
+                install_engine_command(&mut self.engine_status, latest)
+            }
+
+            Message::EngineInstalled(result) => {
+                let retry = match &self.engine_status {
+                    EngineStatus::Installing { latest } => Some(latest.clone()),
+                    _ => None,
+                };
+                self.engine_status = match result {
+                    Ok(version) => EngineStatus::Installed { version },
+                    Err(reason) => {
+                        tracing::warn!("download-compatibility update: {reason}");
+                        EngineStatus::Failed { reason, retry }
+                    }
+                };
+                Command::none()
+            }
+
+            Message::DismissEngineBanner => {
+                self.engine_banner = false;
+                Command::none()
+            }
+
+            Message::UseIncludedEngine => {
+                self.engine_status = match use_included_engine() {
+                    Ok(()) => EngineStatus::IncludedNextLaunch,
+                    Err(reason) => EngineStatus::Failed {
+                        reason,
+                        retry: None,
+                    },
+                };
+                Command::none()
+            }
+
+            Message::CopyDiagnostics => {
+                if let Some(report) = &self.diagnostics {
+                    self.status_message = match clipboard::set_clipboard_content(report) {
+                        Ok(()) => "Diagnostics copied".to_string(),
+                        Err(e) => format!("Could not copy the diagnostics: {e}"),
+                    };
                 }
                 Command::none()
             }
 
             Message::OpenUpdateDownloadPage => {
-                // Deliberately just the release page in the browser — the
-                // app never fetches or replaces its own binary.
+                // The release page in the browser. Its address comes from
+                // GitHub's answer, so only this project's releases open.
+                let page = match (&self.update_available, &self.update_status) {
+                    (Some(info), _) => Some(info.html_url.clone()),
+                    (None, UpdateStatus::Available { page, .. }) => Some(page.clone()),
+                    _ => None,
+                };
+                match page.as_deref().and_then(release_address) {
+                    Some(page) => {
+                        if let Err(e) = open::that(&page) {
+                            self.status_message = format!("Could not open the release page: {e}");
+                        }
+                    }
+                    None if page.is_some() => self.status_message = NOT_OURS.to_string(),
+                    None => {}
+                }
+                Command::none()
+            }
+
+            Message::DownloadUpdate => {
+                // The browser downloads the new version's file for this
+                // platform (see `update_target`); installing it stays the
+                // user's step.
                 if let Some(info) = &self.update_available {
-                    let _ = open::that(&info.html_url);
+                    match update_target(info, std::env::consts::OS, std::env::consts::ARCH) {
+                        Some(target) => {
+                            if let Err(e) = open::that(&target) {
+                                self.status_message = format!("Could not start the download: {e}");
+                            }
+                        }
+                        None => self.status_message = NOT_OURS.to_string(),
+                    }
                 }
                 Command::none()
             }
@@ -1290,13 +1894,20 @@ impl Application for RustloaderApp {
             }
 
             Message::SkipUpdateVersion => {
-                if let Some(info) = self.update_available.take() {
-                    self.update_skip_version = Some(info.version.clone());
+                // From the banner or, after Later, from Settings.
+                let version = match (&self.update_available, &self.update_status) {
+                    (Some(info), _) => Some(info.version.clone()),
+                    (None, UpdateStatus::Available { version, .. }) => Some(version.clone()),
+                    _ => None,
+                };
+                if let Some(version) = version {
+                    self.update_available = None;
+                    self.update_skip_version = Some(version.clone());
                     let db_manager = Arc::clone(&self.db_manager);
                     return Command::perform(
                         async move {
                             db_manager
-                                .save_setting("update_skip_version", &info.version)
+                                .save_setting("update_skip_version", &version)
                                 .await
                                 .map_err(|e| e.to_string())
                         },
@@ -1323,6 +1934,11 @@ impl Application for RustloaderApp {
             }
 
             Message::SaveSettings => {
+                self.location_error =
+                    crate::utils::download_dir_conflict(Path::new(&self.download_location));
+                if self.location_error.is_some() {
+                    return Command::none();
+                }
                 let settings = AppSettings {
                     download_location: PathBuf::from(&self.download_location),
                     segments: self.segments_per_download,
@@ -1366,6 +1982,7 @@ impl Application for RustloaderApp {
                 match result {
                     Ok(()) => {
                         self.status_message = "Settings saved".to_string();
+                        self.url_error = None;
                         self.current_view = View::Main;
                     }
                     Err(e) => {
@@ -1494,102 +2111,201 @@ impl Application for RustloaderApp {
         #[cfg(not(target_os = "macos"))]
         let wordmark_padding = iced::Padding::new(20.0);
 
-        // Sidebar
+        let nav = |kind: Icon, label: &str, view: View, message: Message, count: usize| {
+            let selected = self.current_view == view;
+            let mut entry = row![
+                icons::icon(
+                    kind,
+                    18.0,
+                    if selected {
+                        theme::accent()
+                    } else {
+                        theme::fg_2()
+                    }
+                ),
+                text(label.to_string()).size(14).font(if selected {
+                    theme::FONT_UI_SEMIBOLD
+                } else {
+                    theme::FONT_UI
+                }),
+            ]
+            .spacing(12)
+            .align_items(Alignment::Center);
+            if count > 0 {
+                entry = entry.push(Space::with_width(Length::Fill)).push(
+                    container(
+                        text(count.to_string())
+                            .size(11)
+                            .font(theme::FONT_UI_SEMIBOLD)
+                            .style(theme::fg_on_accent()),
+                    )
+                    .padding([1, 7])
+                    .style(iced::theme::Container::Custom(Box::new(theme::Pill(
+                        theme::accent(),
+                    )))),
+                );
+            }
+            button(entry)
+                .style(iced::theme::Button::Custom(Box::new(if selected {
+                    theme::SidebarButtonStyle::Active
+                } else {
+                    theme::SidebarButtonStyle::Inactive
+                })))
+                .width(Length::Fill)
+                .padding([9, 12])
+                .on_press(message)
+        };
+        let active = self
+            .active_downloads
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "Downloading" | "Queued" | "Paused"))
+            .count();
+
+        // Sidebar: the app's icon and name, the four places, the version.
         let sidebar = container(
             column![
-                // App Title / Logo Area
-                // Brand lockup: "Rustloader" wordmark in Geist SemiBold (the
-                // maintainer's capital-R override of the design-system
-                // readme's lowercase suggestion; there is no logo asset
-                // beyond the app icon).
                 container(
-                    text("Rustloader")
-                        .size(24)
-                        .font(theme::FONT_UI_SEMIBOLD)
-                        .style(theme::TEXT_PRIMARY),
+                    row![
+                        iced::widget::image(iced::widget::image::Handle::from_memory(APP_ICON_PNG))
+                            .width(Length::Fixed(28.0))
+                            .height(Length::Fixed(28.0)),
+                        text("Rustloader")
+                            .size(17)
+                            .font(theme::FONT_UI_SEMIBOLD)
+                            .style(theme::fg_1()),
+                    ]
+                    .spacing(10)
+                    .align_items(Alignment::Center),
                 )
                 .padding(wordmark_padding),
-                Space::with_height(20),
-                // Navigation Items
-                button(text("Downloads").size(16))
-                    .style(iced::theme::Button::Custom(Box::new(
-                        if self.current_view == View::Main {
-                            theme::SidebarButtonStyle::Active
-                        } else {
-                            theme::SidebarButtonStyle::Inactive
-                        }
-                    )))
-                    .width(Length::Fill)
-                    .padding(12)
-                    .on_press(Message::SwitchToMain),
-                button(text("History").size(16))
-                    .style(iced::theme::Button::Custom(Box::new(
-                        if self.current_view == View::History {
-                            theme::SidebarButtonStyle::Active
-                        } else {
-                            theme::SidebarButtonStyle::Inactive
-                        }
-                    )))
-                    .width(Length::Fill)
-                    .padding(12)
-                    .on_press(Message::SwitchToHistory),
-                button(text("Settings").size(16))
-                    .style(iced::theme::Button::Custom(Box::new(
-                        if self.current_view == View::Settings {
-                            theme::SidebarButtonStyle::Active
-                        } else {
-                            theme::SidebarButtonStyle::Inactive
-                        }
-                    )))
-                    .width(Length::Fill)
-                    .padding(12)
-                    .on_press(Message::SwitchToSettings),
+                nav(
+                    Icon::NewDownload,
+                    "New Download",
+                    View::Main,
+                    Message::SwitchToMain,
+                    0
+                ),
+                nav(
+                    Icon::Queue,
+                    "Queue",
+                    View::Queue,
+                    Message::SwitchToQueue,
+                    active
+                ),
+                nav(
+                    Icon::History,
+                    "History",
+                    View::History,
+                    Message::SwitchToHistory,
+                    0
+                ),
+                nav(
+                    Icon::Settings,
+                    "Settings",
+                    View::Settings,
+                    Message::SwitchToSettings,
+                    0
+                ),
+                Space::with_height(Length::Fill),
+                container({
+                    use crate::utils::version;
+                    let mut lines = column![text(format!("Version {}", version::VERSION))
+                        .size(11)
+                        .style(theme::fg_3())];
+                    if !version::COMMIT.is_empty() {
+                        lines = lines.push(
+                            text(format!("Development build {}", version::COMMIT))
+                                .size(11)
+                                .style(theme::fg_3()),
+                        );
+                    }
+                    lines.spacing(2)
+                })
+                .padding([12, 12]),
             ]
-            .spacing(10)
-            .padding(10),
+            .spacing(2)
+            .padding(8)
+            .height(Length::Fill),
         )
-        .width(Length::Fixed(250.0))
+        .width(Length::Fixed(196.0))
         .height(Length::Fill)
         .style(iced::theme::Container::Custom(Box::new(
             theme::SidebarContainer,
         )));
 
-        // Main Content Area
         let content = match self.current_view {
             View::Main => {
-                use crate::gui::views::main_view;
-                let quality_str = self.quality.display_label();
-                main_view(
-                    &self.url_input,
-                    &self.active_downloads,
-                    &self.status_message,
-                    self.is_extracting,
-                    self.url_error.as_deref(),
-                    &quality_str,
-                    self.output_format.label(),
-                    self.insecure_tls,
-                    self.segments_per_download,
-                    self.detected_url.as_deref(),
-                    self.update_available.as_ref().map(|u| u.version.as_str()),
-                )
+                use crate::gui::views::{main_view, MainProps};
+                main_view(MainProps {
+                    url: &self.url_input,
+                    url_error: self.url_error.as_deref(),
+                    analysis: &self.analysis,
+                    starting: self.pending_start.is_some(),
+                    show_advanced: self.show_advanced,
+                    show_error_details: self.show_error_details,
+                    quality: self.quality.display_label(),
+                    output_format: self.output_format.label(),
+                    segments: self.segments_per_download,
+                    download_location: &self.download_location,
+                    detected_url: self.detected_url.as_deref(),
+                    update_available: self.update_available.as_ref().map(|u| u.version.as_str()),
+                    component_update: if self.engine_banner {
+                        use crate::gui::views::ComponentUpdate;
+                        match &self.engine_status {
+                            EngineStatus::Available { .. } => Some(ComponentUpdate::Available),
+                            EngineStatus::Installing { .. } => Some(ComponentUpdate::Updating),
+                            EngineStatus::Installed { .. } => Some(ComponentUpdate::Done),
+                            EngineStatus::Failed {
+                                reason,
+                                retry: Some(_),
+                            } => Some(ComponentUpdate::Failed(reason.clone())),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    },
+                    thumbnail: match &self.analysis {
+                        Analysis::Ready(_, info, _) => self.thumbnails.get(&info.url).cloned(),
+                        _ => None,
+                    },
+                })
             }
+            View::Queue => crate::gui::views::queue_view(
+                &self.active_downloads,
+                self.show_advanced,
+                &self.thumbnails,
+            ),
             View::Settings => {
-                use crate::gui::views::settings_view;
-                settings_view(
-                    &self.download_location,
-                    self.max_concurrent,
-                    self.segments_per_download,
-                    &self.cookies_from_browser,
-                    &self.cookie_browser_options,
-                    self.clipboard_monitoring,
-                    self.check_updates_on_launch,
-                    self.browser_bridge,
-                    self.bridge_token.as_deref(),
-                    self.bridge_port,
-                    self.bridge_error.as_deref(),
-                    self.bridge_pairing.status(),
-                    &self.quality.display_label(),
-                )
+                use crate::gui::views::{settings_view, SettingsProps};
+                settings_view(SettingsProps {
+                    section: self.settings_section,
+                    show_advanced: self.show_advanced,
+                    light: crate::gui::theme::is_light(),
+                    download_location: &self.download_location,
+                    location_error: self.location_error.as_deref(),
+                    max_concurrent: self.max_concurrent,
+                    segments: self.segments_per_download,
+                    quality: &self.quality.display_label(),
+                    cookies_from_browser: &self.cookies_from_browser,
+                    detected_browsers: &self.cookie_browser_options,
+                    clipboard_monitoring: self.clipboard_monitoring,
+                    check_updates_on_launch: self.check_updates_on_launch,
+                    browser_bridge: self.browser_bridge,
+                    bridge_token: self.bridge_token.as_deref(),
+                    bridge_port: self.bridge_port,
+                    bridge_error: self.bridge_error.as_deref(),
+                    pairing_status: self.bridge_pairing.status(),
+                    update_status: &self.update_status,
+                    update_skipped: matches!(
+                        &self.update_status,
+                        UpdateStatus::Available { version, .. }
+                            if self.update_skip_version.as_deref() == Some(version.as_str())
+                    ),
+                    diagnostics: self.diagnostics.as_deref(),
+                    diagnostics_running: self.diagnostics_running,
+                    engine_status: &self.engine_status,
+                    engine_update_in_use: self.engine_update_in_use.as_deref(),
+                })
             }
             View::History => {
                 use crate::gui::views::history_view;
@@ -1601,14 +2317,44 @@ impl Application for RustloaderApp {
             }
         };
 
+        // UI-01: one line of feedback under every page. It was set by many
+        // handlers (failed saves, refused commands, startup warnings) but
+        // never drawn.
+        let mut page = column![container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(20)];
+        if !self.status_message.is_empty() || active > 0 {
+            page = page.push(
+                // First line only: a multi-line error would squeeze the page.
+                container(
+                    row![
+                        text(self.status_message.lines().next().unwrap_or_default())
+                            .size(13)
+                            .shaping(theme::SHAPING_CONTENT)
+                            .style(theme::fg_2())
+                            .width(Length::Fill),
+                        text(match active {
+                            0 => String::new(),
+                            1 => "1 active download".to_string(),
+                            n => format!("{n} active downloads"),
+                        })
+                        .size(13)
+                        .style(theme::fg_3()),
+                    ]
+                    .spacing(12),
+                )
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 20.0,
+                    bottom: 12.0,
+                    left: 20.0,
+                }),
+            );
+        }
+
         // Combine Sidebar and Content
-        let main_layout = row![
-            sidebar,
-            container(content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(20)
-        ];
+        let main_layout = row![sidebar, page];
 
         // Wrap in the flat near-black window background
         container(main_layout)
@@ -1619,6 +2365,279 @@ impl Application for RustloaderApp {
             )))
             .into()
     }
+}
+
+/// Ask GitHub whether a newer Rustloader exists, keeping the ETag that
+/// `etag_to_store` allows.
+fn update_check_command(db: Arc<DatabaseManager>, etag: Option<String>) -> Command<Message> {
+    Command::perform(
+        async move {
+            let Some(result) = update_check::check_if_enabled(
+                true,
+                update_check::LATEST_RELEASE_URL,
+                env!("CARGO_PKG_VERSION"),
+                etag,
+            )
+            .await
+            else {
+                return Ok(None);
+            };
+            let outcome = result?;
+            if let Some(etag) = update_check::etag_to_store(&outcome) {
+                let _ = db.save_setting("update_check_etag", etag).await;
+            }
+            Ok(outcome.update)
+        },
+        Message::UpdateCheckCompleted,
+    )
+}
+
+/// The engine update this launch uses: the one put on PATH at startup.
+fn engine_update_in_use() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return crate::utils::engine_update::in_use().map(|a| a.version.clone());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// The engine update chosen for the next launch, if any.
+fn chosen_engine() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return crate::utils::engine_update::chosen_version();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// A failure reason fit for the ordinary interface: the plain ones as they
+/// are, anything technical (paths, versions, component names) as a general
+/// sentence. The full reason is in the log and in Diagnostics.
+pub fn plain_update_reason(reason: &str, installing: bool) -> String {
+    const PLAIN: [&str; 7] = [
+        "no internet connection",
+        "GitHub didn't answer in time",
+        "GitHub is limiting checks right now; try again later",
+        "GitHub gave an unexpected answer",
+        "the update couldn't be verified",
+        "the download didn't match its published checksum",
+        "Rustloader's data folder isn't ready",
+    ];
+    if PLAIN.contains(&reason) || reason.starts_with("GitHub answered ") {
+        reason.to_string()
+    } else if installing {
+        "the update couldn't be installed".to_string()
+    } else {
+        "the check couldn't be completed".to_string()
+    }
+}
+
+/// The version of the engine in use and of the latest official release.
+async fn check_engine() -> Result<(String, String), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::utils::engine_update;
+        let path = crate::utils::platform::ytdlp_path()
+            .ok_or_else(|| "no video engine was found".to_string())?;
+        let in_use = engine_update::version_of(&path)
+            .await
+            .map_err(|e| format!("the engine in use didn't answer: {e}"))?;
+        let latest = engine_update::latest_version(engine_update::RELEASES_API).await?;
+        Ok((in_use, latest))
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("on this system it is updated with Rustloader".to_string())
+}
+
+/// "Up to date" only when both versions are real and the release isn't newer.
+fn engine_status_after_check(in_use: String, latest: String) -> EngineStatus {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::utils::engine_update::{is_newer, is_version};
+        if !is_version(&in_use) {
+            return EngineStatus::Failed {
+                reason: format!("the engine in use reports an unexpected version ({in_use})"),
+                retry: None,
+            };
+        }
+        if is_newer(&latest, &in_use) {
+            return EngineStatus::Available { in_use, latest };
+        }
+        EngineStatus::UpToDate { in_use }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = latest;
+        EngineStatus::UpToDate { in_use }
+    }
+}
+
+fn install_engine_command(status: &mut EngineStatus, latest: String) -> Command<Message> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::utils::engine_update;
+        let Some(root) = engine_update::components_dir() else {
+            *status = EngineStatus::Failed {
+                reason: "Rustloader's data folder isn't ready".to_string(),
+                retry: None,
+            };
+            return Command::none();
+        };
+        *status = EngineStatus::Installing {
+            latest: latest.clone(),
+        };
+        let running = engine_update::in_use().map(|a| a.version.clone());
+        Command::perform(
+            async move {
+                engine_update::install(
+                    engine_update::DOWNLOADS,
+                    &latest,
+                    &root,
+                    running.as_deref(),
+                    engine_update::yt_dlp_key(),
+                )
+                .await
+                .map(|()| latest)
+            },
+            Message::EngineInstalled,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = latest;
+        *status = EngineStatus::Failed {
+            reason: "on this system it is updated with Rustloader".to_string(),
+            retry: None,
+        };
+        Command::none()
+    }
+}
+
+fn use_included_engine() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::utils::engine_update;
+        let root = engine_update::components_dir()
+            .ok_or_else(|| "Rustloader's data folder isn't ready".to_string())?;
+        engine_update::use_bundled(&root).map_err(|e| format!("couldn't switch back ({e})"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(())
+}
+
+/// A minute between checks keeps clicks well inside GitHub's limits for
+/// unauthenticated requests.
+fn checked_too_recently(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(60))
+}
+
+/// Shown instead of opening an update address that isn't this project's.
+const NOT_OURS: &str =
+    "The update's address isn't one of Rustloader's releases, so it wasn't opened";
+
+/// `address` as one the update buttons may open: an
+/// `https://github.com/ibra2000sd/rustloader/releases/…` address once parsed,
+/// so dot segments are resolved, nothing else (port, user) rides along, and
+/// quotes and spaces come back encoded. A text prefix isn't enough: `../`
+/// after `releases/` lands in another repository.
+fn release_address(address: &str) -> Option<String> {
+    let url = reqwest::Url::parse(address).ok()?;
+    let ours = url.scheme() == "https"
+        && url.host_str() == Some("github.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path_segments().is_some_and(|mut segments| {
+            ["ibra2000sd", "rustloader", "releases"]
+                .iter()
+                .all(|want| segments.next() == Some(*want))
+        });
+    ours.then(|| url.to_string())
+}
+
+/// What Download Update opens on `os`/`arch` (`std::env::consts`): the
+/// release's file a person installs from — the disk image on macOS (both
+/// architectures), `rustloader-<os>-<arch>.tar.gz` or `.zip` elsewhere — else
+/// the release page; never an address that isn't this project's release.
+fn update_target(info: &UpdateInfo, os: &str, arch: &str) -> Option<String> {
+    let installable = |url: &&String| {
+        let name = url.rsplit('/').next().unwrap_or("");
+        match os {
+            "macos" => name.to_ascii_lowercase().ends_with(".dmg"),
+            _ => [".tar.gz", ".zip"]
+                .iter()
+                .any(|ext| name == format!("rustloader-{os}-{arch}{ext}")),
+        }
+    };
+    info.asset_urls
+        .iter()
+        .filter(installable)
+        .find_map(|url| release_address(url))
+        .or_else(|| release_address(&info.html_url))
+}
+
+/// The app's icon, shown in the sidebar.
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/icon_128x128.png");
+
+/// Settings key for whether New Download shows its advanced options.
+const SHOW_ADVANCED_KEY: &str = "show_advanced_options";
+/// "light" or "dark"; dark when unset.
+const APPEARANCE_KEY: &str = "appearance";
+
+/// The raw error for the Details panel: query strings dropped from links
+/// (they can carry tokens), and kept short.
+pub(crate) fn error_detail(raw: &str) -> String {
+    // yt-dlp's advice to route around a block ("use a VPN or a proxy server")
+    // is left out: Rustloader never suggests bypassing a site's restrictions.
+    // Both of its phrasings name a VPN; a real proxy error stays.
+    let kept: String = raw
+        .lines()
+        .flat_map(|line| line.split_inclusive(". ").chain([" "]))
+        .filter(|sentence| !sentence.to_lowercase().contains("vpn"))
+        .collect();
+    let cleaned: Vec<&str> = kept
+        .split_whitespace()
+        .map(|word| match word.find("://") {
+            Some(_) => word.split(['?', '#']).next().unwrap_or(word),
+            None => word,
+        })
+        .collect();
+    let joined = cleaned.join(" ");
+    match joined.char_indices().nth(400) {
+        Some((cut, _)) => format!("{}…", &joined[..cut]),
+        None => joined,
+    }
+}
+
+/// iced 0.12 wraps only between words, so a long link would run past its
+/// container: a zero-width space after every 24 characters of an unbroken run.
+pub(crate) fn breakable(detail: &str) -> String {
+    let mut out = String::with_capacity(detail.len() + detail.len() / 8);
+    let mut run = 0;
+    for c in detail.chars() {
+        out.push(c);
+        run = if c.is_whitespace() { 0 } else { run + 1 };
+        if run == 24 {
+            out.push('\u{200B}');
+            run = 0;
+        }
+    }
+    out
+}
+
+/// The quality choices a checked video really has: its video heights, best
+/// first, after "Best Available".
+pub fn quality_choices(info: &VideoInfo) -> Vec<String> {
+    let mut heights: Vec<u32> = info
+        .formats
+        .iter()
+        .filter(|f| f.vcodec.as_deref().is_some_and(|v| v != "none"))
+        .filter_map(|f| f.height)
+        .filter(|h| *h > 0)
+        .collect();
+    heights.sort_unstable_by(|a, b| b.cmp(a));
+    heights.dedup();
+    std::iter::once("Best Available".to_string())
+        .chain(heights.into_iter().map(|h| format!("{h}p")))
+        .collect()
 }
 
 /// Build the `Command` that (re)loads download history from the `downloads`
@@ -1953,7 +2972,7 @@ mod progress_tests {
             downloaded_bytes: downloaded,
             last_progress_at,
             was_resumed_after_failure: false,
-            error_dismissed: false,
+            details_open: false,
         }
     }
 
@@ -2005,6 +3024,47 @@ mod progress_tests {
         assert_eq!(task.downloaded_bytes, 6_000);
     }
 
+    /// AUD-09: a download paused for longer than the stall threshold used to
+    /// read as Stalled the moment it resumed.
+    #[test]
+    fn resuming_restarts_the_stall_clock() {
+        let paused_since = Instant::now() - Duration::from_secs(45);
+        let mut task = row(5_000, paused_since);
+        task.status = "Paused".to_string();
+
+        task.set_status("Downloading".to_string());
+
+        assert_eq!(task.status, "Downloading");
+        assert!(task.last_progress_at.elapsed() < Duration::from_secs(5));
+    }
+
+    /// yt-dlp reports nothing while it extracts, or while ffmpeg merges or
+    /// remuxes after 100%; Restart would kill that work.
+    #[test]
+    fn extraction_and_post_processing_are_not_stalls() {
+        let quiet_since = Instant::now() - Duration::from_secs(45);
+        let mut task = row(5_000, quiet_since);
+        assert!(task.is_stalled(), "mid-transfer silence is a stall");
+
+        task.downloaded_bytes = 0;
+        task.progress = 0.0;
+        assert!(!task.is_stalled(), "nothing received yet");
+
+        task.downloaded_bytes = 10 * 1024 * 1024;
+        task.progress = 1.0;
+        assert!(!task.is_stalled(), "transfer finished, post-processing");
+    }
+
+    #[test]
+    fn a_repeated_downloading_status_keeps_the_stall_clock() {
+        let stalled_since = Instant::now() - Duration::from_secs(45);
+        let mut task = row(5_000, stalled_since);
+
+        task.set_status("Downloading".to_string());
+
+        assert_eq!(task.last_progress_at, stalled_since);
+    }
+
     /// A resumed download re-reports from a lower offset; that is movement,
     /// but not forward movement, so it must not mask a stall on its own.
     #[test]
@@ -2019,5 +3079,270 @@ mod progress_tests {
             task.downloaded_bytes, 1_000,
             "the displayed byte count still follows the engine"
         );
+    }
+}
+
+#[cfg(test)]
+mod error_detail_tests {
+    use super::{breakable, error_detail};
+
+    #[test]
+    fn long_runs_get_break_opportunities() {
+        let url = format!("http://a/{}", "x".repeat(60));
+        let out = breakable(&format!("failed for {url}"));
+        assert_eq!(out.replace('\u{200B}', ""), format!("failed for {url}"));
+        assert!(out
+            .split(|c: char| c.is_whitespace() || c == '\u{200B}')
+            .all(|word| word.chars().count() <= 24));
+        assert_eq!(breakable("short words stay"), "short words stay");
+    }
+
+    /// yt-dlp 2026.11.23 appends route-around advice to geo errors
+    /// (YoutubeDL.py) and to one block page (extractor/common.py).
+    #[test]
+    fn details_leave_out_advice_to_bypass_a_block() {
+        let geo = "ERROR: [youtube] abc: This video is not available from your location due to \
+                   geo restriction\nThis video is available in Germany.\nYou might want to use \
+                   a VPN or a proxy server (with --proxy) to workaround.";
+        let detail = error_detail(geo);
+        assert!(
+            detail.contains("due to geo restriction") && detail.contains("available in Germany"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("VPN") && !detail.contains("proxy"),
+            "{detail}"
+        );
+
+        let blocked = "ERROR: [generic] abc: Access to this webpage has been blocked by Indian \
+                       censorship. Use a VPN or proxy server (with --proxy) to route around it.";
+        let detail = error_detail(blocked);
+        assert!(detail.contains("blocked by Indian censorship."), "{detail}");
+        assert!(!detail.contains("VPN"), "{detail}");
+
+        let own_proxy = "Unable to connect to proxy server 10.0.0.1:8080";
+        assert_eq!(error_detail(own_proxy), own_proxy);
+    }
+
+    #[test]
+    fn details_drop_query_strings_and_stay_short() {
+        let detail = error_detail("failed for https://a.example/v?token=secret#t=1 now");
+        assert_eq!(detail, "failed for https://a.example/v now");
+        let long = "x ".repeat(500);
+        assert!(error_detail(&long).chars().count() <= 401);
+    }
+}
+
+#[cfg(test)]
+mod update_check_pacing_tests {
+    use super::checked_too_recently;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn checks_are_a_minute_apart() {
+        let now = Instant::now();
+        assert!(!checked_too_recently(None, now), "the first check may run");
+        assert!(checked_too_recently(
+            Some(now),
+            now + Duration::from_secs(59)
+        ));
+        assert!(!checked_too_recently(
+            Some(now),
+            now + Duration::from_secs(60)
+        ));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod engine_status_tests {
+    use super::{engine_status_after_check, EngineStatus};
+
+    #[test]
+    fn up_to_date_only_when_both_versions_are_real() {
+        assert_eq!(
+            engine_status_after_check("2026.11.23".into(), "2026.12.01".into()),
+            EngineStatus::Available {
+                in_use: "2026.11.23".into(),
+                latest: "2026.12.01".into()
+            }
+        );
+        assert_eq!(
+            engine_status_after_check("2026.12.01".into(), "2026.12.01".into()),
+            EngineStatus::UpToDate {
+                in_use: "2026.12.01".into()
+            }
+        );
+        assert!(matches!(
+            engine_status_after_check("stable@2026".into(), "2026.12.01".into()),
+            EngineStatus::Failed { .. }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod torrent_tests {
+    use super::{torrent_summary, TorrentSummary};
+
+    #[test]
+    fn magnet_links_are_summarised_and_torrent_files_are_files() {
+        assert_eq!(
+            torrent_summary(
+                "magnet:?xt=urn:btih:ABCDEF0123&dn=Some+Name&tr=udp%3A%2F%2Fa&tr=udp%3A%2F%2Fb"
+            ),
+            Some(TorrentSummary {
+                name: Some("Some Name".to_string()),
+                hash: Some("abcdef0123".to_string()),
+                trackers: 2,
+            })
+        );
+        assert_eq!(
+            torrent_summary("magnet:?xt=urn:sha1:XYZ"),
+            Some(TorrentSummary {
+                name: None,
+                hash: None,
+                trackers: 0,
+            })
+        );
+        // The .torrent file itself downloads like any other file.
+        assert_eq!(
+            torrent_summary("https://example.org/ubuntu.iso.torrent"),
+            None
+        );
+        assert_eq!(torrent_summary("https://www.youtube.com/watch?v=x"), None);
+        assert_eq!(torrent_summary("not a link"), None);
+    }
+}
+
+#[cfg(test)]
+mod update_reason_tests {
+    use super::plain_update_reason;
+
+    #[test]
+    fn technical_reasons_stay_out_of_the_ordinary_interface() {
+        for plain in [
+            "no internet connection",
+            "the update couldn't be verified",
+            "GitHub answered 404 Not Found",
+        ] {
+            assert_eq!(plain_update_reason(plain, true), plain);
+        }
+        assert_eq!(
+            plain_update_reason("the new engine reports 2026.11.22, not 2026.11.23", true),
+            "the update couldn't be installed"
+        );
+        assert_eq!(
+            plain_update_reason(
+                "couldn't create /Users/x/Library/Application Support/Rustloader/components/yt-dlp (denied)",
+                true
+            ),
+            "the update couldn't be installed"
+        );
+        assert_eq!(
+            plain_update_reason("the engine in use didn't answer: it exited with 1", false),
+            "the check couldn't be completed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod update_target_tests {
+    use super::{release_address, update_target};
+    use crate::utils::update_check::UpdateInfo;
+
+    const PAGE: &str = "https://github.com/ibra2000sd/rustloader/releases/tag/v0.11.0";
+
+    /// The assets of the published v0.11.0 release (GitHub API, 2026-12-03).
+    fn v0_11_0(names: &[&str]) -> UpdateInfo {
+        UpdateInfo {
+            version: "0.11.0".to_string(),
+            html_url: PAGE.to_string(),
+            asset_urls: names
+                .iter()
+                .map(|name| {
+                    format!(
+                        "https://github.com/ibra2000sd/rustloader/releases/download/v0.11.0/{name}"
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    const PUBLISHED: [&str; 7] = [
+        "Rustloader-0.11.0.dmg",
+        "rustloader-chrome-extension-v0.11.0.zip",
+        "rustloader-linux-x86_64.tar.gz",
+        "rustloader-macos-arm64.tar.gz",
+        "rustloader-macos-x86_64.tar.gz",
+        "rustloader-windows-x86_64.zip",
+        "SHA256SUMS.txt",
+    ];
+
+    /// Download Update fetches the file a person installs from: the disk
+    /// image on any Mac, the archive named for the system and processor
+    /// elsewhere, and the release page when there is none.
+    #[test]
+    fn download_update_picks_the_installable_file_for_this_platform() {
+        let info = v0_11_0(&PUBLISHED);
+        let picked = |os, arch| update_target(&info, os, arch).expect("an address");
+        let file = |name: &str| {
+            format!("https://github.com/ibra2000sd/rustloader/releases/download/v0.11.0/{name}")
+        };
+        assert_eq!(picked("macos", "x86_64"), file("Rustloader-0.11.0.dmg"));
+        assert_eq!(picked("macos", "aarch64"), file("Rustloader-0.11.0.dmg"));
+        assert_eq!(
+            picked("windows", "x86_64"),
+            file("rustloader-windows-x86_64.zip")
+        );
+        assert_eq!(
+            picked("linux", "x86_64"),
+            file("rustloader-linux-x86_64.tar.gz")
+        );
+        // No archive for these: the page, not a near miss.
+        assert_eq!(picked("linux", "aarch64"), PAGE);
+        assert_eq!(picked("windows", "x86"), PAGE);
+        assert_eq!(
+            update_target(&v0_11_0(&[]), "macos", "x86_64").as_deref(),
+            Some(PAGE)
+        );
+    }
+
+    /// Only this project's release addresses open, whatever GitHub's answer
+    /// held: a file outside them is passed over for the page, and with no
+    /// good page nothing opens.
+    #[test]
+    fn an_address_outside_this_projects_releases_never_opens() {
+        for hostile in [
+            "https://github.com/ibra2000sd/rustloader/releases/../../../evil/repo/releases/download/v1/Rustloader.dmg",
+            "https://github.com/ibra2000sd/rustloader/releases/%2e%2e/%2e%2e/%2e%2e/evil/repo/x.dmg",
+            "https://evil@github.com/ibra2000sd/rustloader/releases/download/v1/Rustloader.dmg",
+            "http://github.com/ibra2000sd/rustloader/releases/download/v1/Rustloader.dmg",
+            "https://github.com.evil.example/ibra2000sd/rustloader/releases/download/v1/Rustloader.dmg",
+            "https://github.com:8443/ibra2000sd/rustloader/releases/download/v1/Rustloader.dmg",
+            "https://github.com/ibra2000sd/rustloader-evil/releases/download/v1/Rustloader.dmg",
+            "https://github.com/ibra2000sd/rustloader/releasesX/download/v1/Rustloader.dmg",
+            "file:///Applications/Rustloader.app",
+            "not a url",
+        ] {
+            assert_eq!(release_address(hostile), None, "{hostile}");
+            let info = UpdateInfo {
+                version: "9.9.9".to_string(),
+                html_url: PAGE.to_string(),
+                asset_urls: vec![hostile.to_string()],
+            };
+            assert_eq!(update_target(&info, "macos", "x86_64").as_deref(), Some(PAGE), "{hostile}");
+            let info = UpdateInfo {
+                html_url: hostile.to_string(),
+                asset_urls: Vec::new(),
+                ..info
+            };
+            assert_eq!(update_target(&info, "macos", "x86_64"), None, "{hostile}");
+        }
+        // A quote can't close the command line `open` builds on Windows.
+        let quoted = release_address(
+            "https://github.com/ibra2000sd/rustloader/releases/x\" & calc & \".dmg",
+        )
+        .expect("still this project's releases");
+        assert!(!quoted.contains('"') && !quoted.contains(' '), "{quoted}");
+        assert_eq!(release_address(PAGE).as_deref(), Some(PAGE));
     }
 }

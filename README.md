@@ -1,6 +1,6 @@
 # 🚀 Rustloader - High-Performance Video Downloader
 
-[![Version](https://img.shields.io/badge/version-0.9.0-blue.svg)](https://github.com/ibra2000sd/rustloader/releases)
+[![Version](https://img.shields.io/badge/version-0.12.0-blue.svg)](https://github.com/ibra2000sd/rustloader/releases)
 [![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](https://github.com/ibra2000sd/rustloader)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -23,6 +23,8 @@ Rustloader is a cross-platform video downloader that combines the extraction cap
 | **v0.7.x** | 🟡 Partial | Enhanced error surfacing (core features done) |
 | **v0.8.x** | ✅ Complete | First published release; byte-level segmented resume, download reliability, cookies support |
 | **v0.9.x** | ✅ Complete | Official Windows & Linux support, download history, orphan cleanup, engine timeout fixes |
+| **v0.10.x–v0.11.x** | ✅ Complete | Browser extension, macOS app with bundled tools, security fixes (0.11.1) |
+| **v0.12.x** | ✅ Complete | Redesigned interface, link preview, update notice, safer download engine |
 | **v1.0.0** | 🔴 Planned | Production release with full test coverage |
 
 See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation status.
@@ -31,14 +33,14 @@ See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation s
 
 ## ✨ What's New
 
-### v0.9.0 Highlights
+### v0.12.0 Highlights
 
-- 🖥️ **Official Windows & Linux support**: pre-built, checksummed binaries for macOS (arm64 + x86_64), Windows x86_64, and Linux x86_64
-- ⏯️ **Byte-level resume**: interrupted segmented downloads resume from the bytes already on disk, guarded by an identity sidecar so stale/foreign partials are never merged
-- 📜 **Download history**: downloads persist to the database and are browsable in a new History view
-- 🧹 **Orphan cleanup**: cancelling/removing a download removes its `.partN` files and resume sidecar
-- ⏱️ **Smarter timeouts**: slow-but-progressing transfers complete; dead connections still abort within a bounded window
-- 🏷️ **Correct file extensions**: the saved extension is derived from the actual content, not the requested mode
+- 🔎 **Check, then download**: New Download shows a link's title, site, length and thumbnail before you download it
+- 🎨 **Redesigned interface** with Light and Dark themes, and failures explained in Queue and History
+- 🔔 **Update notice**: the app tells you when a new release is out; Download Update opens its file in your browser (nothing installs by itself)
+- 🎬 **MP4 that plays everywhere**: H.264 video and AAC audio preferred when the site offers them
+- 🛡️ **Safer engine**: downloads are prepared in a private `Temp` folder and moved into place when done; a damaged database is reported and set aside instead of crashing the app
+- 🔒 **Includes every security fix from 0.11.1**
 
 See the [CHANGELOG](CHANGELOG.md) for the full list.
 
@@ -64,7 +66,7 @@ See the [CHANGELOG](CHANGELOG.md) for the full list.
 
 | Requirement | Minimum |
 |-------------|---------|
-| **Operating System** | macOS 10.15+, Windows 10+, or Linux x86_64 (Ubuntu 22.04+, Fedora 38+) |
+| **Operating System** | macOS 11+, Windows 10+, or Linux x86_64 (Ubuntu 22.04+, Fedora 38+) |
 | **Rust** | 1.70+ (for building from source) |
 | **Disk Space** | ~10 MB for the application (~6.9 MB binary) |
 | **Dependencies** | yt-dlp (required); ffmpeg (required for mp3 extraction and yt-dlp postprocessing); a JavaScript runtime — deno or node — (needed by modern yt-dlp for YouTube) |
@@ -78,6 +80,11 @@ See the [CHANGELOG](CHANGELOG.md) for the full list.
 Pre-built binaries for every supported platform are published on
 [GitHub Releases](https://github.com/ibra2000sd/rustloader/releases), with a
 `SHA256SUMS.txt` for verification.
+
+**macOS app (recommended on a Mac)**: download `Rustloader-<version>.dmg`,
+open it and drag Rustloader to Applications. The app includes yt-dlp,
+ffmpeg and a JavaScript runtime, so nothing else needs installing. The
+archives below contain only the `rustloader` program.
 
 **macOS (Apple Silicon)**
 ```bash
@@ -267,20 +274,19 @@ Access settings through the **Settings** panel in the GUI:
 
 ## 📁 File Organization
 
-Downloads are automatically organized:
+Downloads are automatically organized in a `Rustloader` folder inside the download folder chosen in Settings (by default `~/Downloads`):
 
 ```
 ~/Downloads/Rustloader/
-├── HighQuality/
-│   └── 2025-12-31/
-│       ├── video1.mp4
-│       └── video1.meta.json
-├── Standard/
-│   └── 2025-12-31/
-│       └── video2.mp4
-└── LowQuality/
-    └── 2025-12-31/
-        └── video3.mp4
+├── Videos/
+│   ├── High-Quality/2026-12/   (1080p and above)
+│   ├── Standard/2026-12/       (480p–720p)
+│   └── Low-Quality/2026-12/
+├── Audio/Music/
+│   ├── High-320kbps/
+│   ├── Medium-192kbps/
+│   └── Standard-128kbps/
+└── Temp/                       (downloads in progress, one folder each)
 ```
 
 ---

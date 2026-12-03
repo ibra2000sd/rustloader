@@ -1,6 +1,7 @@
 //! Download engine module
 
 pub mod engine;
+pub mod host_slots;
 pub mod merger;
 pub mod progress;
 pub mod resume_guard;

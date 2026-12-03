@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rustloader target architecture</title>
+  <!-- Font source: system. No font link and no remote assets: this file makes no network requests. -->
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper: #f5f5f5;
+      --color-ink: #2d3142;
+      --color-muted: #4f5d75;
+      --font-sans: 'Geist', system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', serif;
+      --font-mono: 'Geist Mono', ui-monospace, monospace;
+    }
+    body { font-family: var(--font-sans); background: var(--color-paper); color: var(--color-ink); padding: 3rem 2rem; }
+    .frame { max-width: 1320px; margin: 0 auto; }
+    .eyebrow { font-family: var(--font-mono); font-size: 0.66rem; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; color: var(--color-muted); margin-bottom: 0.5rem; }
+    h1 { font-family: var(--font-serif); font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem); font-weight: 400; letter-spacing: -0.02em; line-height: 1.15; margin-bottom: 1.5rem; }
+    .scroll { overflow-x: auto; }
+    svg { width: 100%; min-width: 1280px; display: block; }
+    .notes { margin-top: 1.25rem; font-size: 0.8rem; line-height: 1.5; color: var(--color-muted); max-width: 72ch; }
+    .notes p + p { margin-top: 0.5rem; }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · target</p>
+    <h1>Rustloader target architecture</h1>
+    <div class="scroll">
+    <svg viewBox="0 80 1280 640" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="target-architecture-title target-architecture-desc">
+      <title id="target-architecture-title">Rustloader target architecture</title>
+      <desc id="target-architecture-desc">Target architecture of Rustloader: the native GUI and backend actor keep their command contract, a planned scheduler feeds the task queue, and a planned engine registry routes each download plan to the HTTP, media or planned BitTorrent engine, with state persisted in SQLite and the event log.</desc>
+      <defs>
+        <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+          <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
+        </pattern>
+        <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+        <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+        <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+      </defs>
+
+      <rect x="0" y="80" width="1280" height="640" fill="#f5f5f5"/>
+      <rect x="0" y="80" width="1280" height="640" fill="url(#dots)" opacity="0.55"/>
+      <path d="M 216,324 H 304" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <path d="M 304,372 H 216" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+      <path d="M 480,348 H 568" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <path d="M 656,184 V 300" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+      <path d="M 656,396 V 480" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <path d="M 744,348 H 832" fill="none" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+      <path d="M 1008,324 H 1032 Q 1040,324 1040,316 V 160 Q 1040,152 1048,152 H 1072" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <path d="M 1008,348 H 1072" fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+      <path d="M 1008,372 H 1032 Q 1040,372 1040,380 V 504 Q 1040,512 1048,512 H 1072" fill="none" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+      <rect x="230" y="304" width="60" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="260" y="313" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">COMMANDS</text>
+      <rect x="236" y="380" width="48" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="260" y="389" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">EVENTS</text>
+      <rect x="504" y="328" width="40" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="524" y="337" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">TASKS</text>
+      <rect x="664" y="236" width="76" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="702" y="245" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">WHEN + RATE</text>
+      <rect x="664" y="432" width="64" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="696" y="441" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STATE LOG</text>
+      <rect x="770" y="328" width="36" height="12" rx="2" fill="#f5f5f5"/>
+      <text x="788" y="337" fill="#bf4520" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PLAN</text>
+      <rect x="40" y="300" width="176" height="96" rx="6" fill="#f5f5f5"/>
+      <rect x="40" y="300" width="176" height="96" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+      <rect x="48" y="308" width="28" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+      <text x="62" y="317" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">GUI</text>
+      <text x="128" y="352" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Native GUI</text>
+      <text x="128" y="368" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">iced 0.14 · tray · i18n</text>
+      <rect x="304" y="300" width="176" height="96" rx="6" fill="#f5f5f5"/>
+      <rect x="304" y="300" width="176" height="96" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="312" y="308" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+      <text x="332" y="317" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">ACTOR</text>
+      <text x="392" y="352" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Backend actor</text>
+      <text x="392" y="368" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">same command contract</text>
+      <rect x="568" y="120" width="176" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="568" y="120" width="176" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+      <rect x="576" y="128" width="52" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+      <text x="602" y="137" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PLANNED</text>
+      <text x="656" y="156" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Scheduler</text>
+      <text x="656" y="172" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">start windows · bandwidth</text>
+      <rect x="568" y="300" width="176" height="96" rx="6" fill="#f5f5f5"/>
+      <rect x="568" y="300" width="176" height="96" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="576" y="308" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+      <text x="596" y="317" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">QUEUE</text>
+      <text x="656" y="352" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Task queue</text>
+      <text x="656" y="368" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">single source of truth</text>
+      <rect x="568" y="480" width="176" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="568" y="480" width="176" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <rect x="576" y="488" width="40" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+      <text x="596" y="497" fill="#4f5d75" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STORE</text>
+      <text x="656" y="516" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Persistence</text>
+      <text x="656" y="532" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">SQLite · event log · sidecars</text>
+      <rect x="832" y="300" width="176" height="96" rx="6" fill="#f5f5f5"/>
+      <rect x="832" y="300" width="176" height="96" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" stroke-dasharray="4,3"/>
+      <rect x="840" y="308" width="52" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+      <text x="866" y="317" fill="#bf4520" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PLANNED</text>
+      <text x="920" y="352" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Engine registry</text>
+      <text x="920" y="368" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">DownloadPlan → engine</text>
+      <rect x="1072" y="120" width="168" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="1072" y="120" width="168" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <rect x="1080" y="128" width="36" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+      <text x="1098" y="137" fill="#2d3142" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">HTTP</text>
+      <text x="1156" y="156" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">HTTP engine</text>
+      <text x="1156" y="172" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">segments · host cap</text>
+      <rect x="1072" y="316" width="168" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="1072" y="316" width="168" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <rect x="1080" y="324" width="36" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
+      <text x="1098" y="333" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PROC</text>
+      <text x="1156" y="352" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Media engine</text>
+      <text x="1156" y="368" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">yt-dlp · ffmpeg</text>
+      <rect x="1072" y="480" width="168" height="64" rx="6" fill="#f5f5f5"/>
+      <rect x="1072" y="480" width="168" height="64" rx="6" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+      <rect x="1080" y="488" width="52" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.20)" stroke-width="0.8"/>
+      <text x="1106" y="497" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PLANNED</text>
+      <text x="1156" y="516" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">BitTorrent engine</text>
+      <text x="1156" y="532" fill="#4f5d75" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">librqbit · in-process</text>
+      <line x1="40" y1="640" x2="1240" y2="640" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+      <text x="40" y="656" fill="#4f5d75" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LEGEND</text>
+      <rect x="40" y="672" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="60" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Focal: new seam</text>
+      <rect x="156" y="672" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+      <text x="176" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Exists today</text>
+      <rect x="260" y="672" width="14" height="10" rx="2" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="280" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Planned</text>
+      <rect x="340" y="672" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+      <text x="360" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Store</text>
+      <rect x="408" y="672" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+      <text x="428" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">GUI</text>
+      <rect x="468" y="672" width="14" height="10" rx="2" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+      <text x="488" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">External process</text>
+      <line x1="592" y1="678" x2="620" y2="678" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+      <text x="628" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Primary flow</text>
+      <line x1="712" y1="678" x2="740" y2="678" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+      <text x="748" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Planned / events back</text>
+    </svg>
+    </div>
+    <div class="notes"><p>Target, not built: dashed boxes and arrows are planned. Sources: the November 2026 audit roadmap (iced 0.14, tray, i18n and schema versioning in M3; bandwidth limit and scheduler in M5; librqbit in-process with rustls in M6), <code>ARCHITECTURE_EVOLUTION.md</code> (engine registry and <code>DownloadPlan</code>), DEC-2 (librqbit, pending a proof of concept) and DEC-3 (iced 0.14 as its own milestone). Every engine keeps the progress and pause/resume contract (invariant I-3) and writes to the same append-only event log (I-6); yt-dlp stays an external process (I-9).</p>
+<p>Exists today: the backend actor, task queue, persistence, the HTTP engine (segments written in place, per-host cap of 32) and the media path through yt-dlp, which today lives inside the download engine rather than behind a registry.</p></div>
+  </div>
+</body>
+</html>

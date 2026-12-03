@@ -6,7 +6,9 @@ pub mod clipboard;
 pub mod clipboard_monitor;
 pub mod components;
 pub mod icon;
+pub mod icons;
 pub mod theme;
+pub mod thumbnail;
 pub mod views;
 
 // Re-export for convenience
