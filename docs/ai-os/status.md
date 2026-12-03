@@ -11,7 +11,23 @@ GHSA-q7xh-gc3c-6v45). **v0.12.0** (the redesigned app from
 `CHANGELOG.md`.
 **Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
 
-The sections below are the 2026-07-03 status, kept as history.
+The sections below are earlier status, kept as history: the 2026-11-28 audit,
+then the 2026-07-03 status.
+
+## 2026-11-28 — recovery and full audit
+
+`main` had not compiled since 2026-08-06: #85 and #89 each passed CI alone but
+conflicted semantically (E0063). #99 restored the build. Then 13 outstanding
+fix PRs were re-verified on their exact merged trees and merged (#100, #95,
+#82, #83, #87, #97, #94, #92, #88, #90, #96, #98, plus #99), on top of the 11
+merged on 2026-08-06 (#77–#81, #84–#86, #89, #91, #93).
+
+A full product audit followed: [`docs/audit/2026-11/`](../audit/2026-11/RUSTLOADER_EXECUTIVE_AUDIT.md).
+Headline: overall 2.4/5, beta as a macOS media downloader, alpha as a general
+download manager. Open P1s: AUD-01 (resume cannot detect a changed file) and
+AUD-14 (a database open failure panics at launch). Next: the first sprint in
+`FIRST_IMPLEMENTATION_SPRINT.md`. Maintainer action: require up-to-date
+branches (or a merge queue) on `main`.
 
 ## Where the project is
 
