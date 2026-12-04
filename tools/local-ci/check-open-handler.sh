@@ -81,6 +81,9 @@ launch "$TORRENT"
 step "a .torrent file, at launch" "$(result saw 'macOS asked to open a .torrent file')"
 
 if [ $fail != 0 ]; then
+  echo "--- macOS $(sw_vers -productVersion) on $(uname -m); the app's processes:"
+  pgrep -fl "$RUN" || echo "(none)"
+  ls -l "$W"/*.log 2>&1
   echo "--- what the app wrote"
   grep -v 'iced_wgpu\|wgpu_core\|wgpu_hal\|naga' "$W/out.log" | tail -40
   tail -20 "$W/err.log" 2>/dev/null

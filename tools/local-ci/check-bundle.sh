@@ -84,7 +84,10 @@ ok=yes
 [ "$(pb UTImportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0)" = torrent ] || ok="no (imported type)"
 step "Info.plist: magnet links, .torrent" "$([ "$ok" = yes ] && echo PASS || echo "FAIL: $ok")"
 "$ROOT/tools/local-ci/check-open-handler.sh" "$EXE" > "$W/open.log" 2>&1
-step "links and files from macOS" "$([ $? = 0 ] && echo PASS || echo "FAIL (see $W/open.log)")"
+opened=$?
+step "links and files from macOS" "$([ $opened = 0 ] && echo PASS || echo "FAIL (its output follows)")"
+# A CI runner's temporary folder goes with the job: the output is shown here.
+[ $opened = 0 ] || sed 's/^/    /' "$W/open.log"
 
 if [ "${2:-}" = "--youtube" ]; then
   # A real site, through the bundled yt-dlp, deno and ffmpeg.
