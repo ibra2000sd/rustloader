@@ -12,13 +12,15 @@ advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and GHSA-q7xh-gc3c-6v45).
 **Verified:** tests, clippy, fmt and the runtime smoke test green on ubuntu,
 macOS and Windows at `2246530`; the macOS app checked by hand on an Intel Mac.
 Not verified: Apple Silicon, and Linux or Windows beyond CI.
-**Unreleased (2026-12-04):** M1, the first milestone of the macOS-only program
-(DEC-21): security and integrity fixes in the download engine and thumbnails,
-a command loop that no longer waits on link checks, process-group cleanup, one
-window per data folder, macOS-only CI gates and release workflow. Verified by
-local CI on an Intel Mac (504 tests), a universal candidate build, and CI on
-pull request #113 (macOS on Apple Silicon and Intel); not released, not
-signed. Record: `docs/engineering/next-generation/M1_LEDGER.md`.
+**Being released (2026-12-04): v0.13.0**, the first macOS-only release
+(DEC-21, DEC-27): M1 (merged as #113, `main` `7e6ce3a`: security and integrity
+fixes in the download engine and thumbnails, a command loop that no longer
+waits on link checks, process-group cleanup, one window per data folder,
+macOS-only CI gates and release workflow), three fixes from the release
+reviews, the licences and source offer for the bundled tools (DEC-28) and a
+`.dmg` built by the release workflow (DEC-29). Unsigned and not notarized
+(BLK-2). This paragraph is replaced by the release's record once it is
+published. M1's record: `docs/engineering/next-generation/M1_LEDGER.md`.
 **Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
 
 The sections below are earlier status, kept as history: the 2026-11-28 audit,

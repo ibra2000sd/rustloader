@@ -47,9 +47,10 @@ fn parse_yt_dlp_progress(line: &str) -> Option<(f64, f64, u64)> {
     let pct_pos = line.find('%')?;
     let before = &line[..pct_pos];
     let mut num_start = before.len();
-    for (i, c) in before.chars().rev().enumerate() {
+    // Byte offsets: a line can hold any text (an address, a title).
+    for (i, c) in before.char_indices().rev() {
         if c.is_ascii_digit() || c == '.' {
-            num_start = before.len() - i - 1;
+            num_start = i;
         } else if num_start != before.len() {
             break;
         }
@@ -465,20 +466,18 @@ fn available_space(dir: &Path) -> Option<u64> {
     {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-        // macOS: what Apple says to check before storing data the user asked
-        // for, which counts space the system can purge; else statfs (its
-        // statvfs block counts are only 32-bit).
+        // macOS: statfs (its statvfs block counts are only 32-bit), and what
+        // Apple says to check before storing data the user asked for, which
+        // also counts space the system can purge.
         #[cfg(target_os = "macos")]
         {
-            if let Some(free) = important_usage_capacity(dir) {
-                return Some(free);
-            }
             // SAFETY: `path` is NUL-terminated and `stats` is a writable statfs.
             let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
             if unsafe { libc::statfs(path.as_ptr(), &mut stats) } != 0 || stats.f_blocks == 0 {
                 return None;
             }
-            Some(stats.f_bavail.saturating_mul(u64::from(stats.f_bsize)))
+            let free = stats.f_bavail.saturating_mul(u64::from(stats.f_bsize));
+            Some(larger_free(important_usage_capacity(dir), free))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -497,6 +496,23 @@ fn available_space(dir: &Path) -> Option<u64> {
     {
         let _ = dir;
         None
+    }
+}
+
+/// The free space to go by on macOS. The figure for important usage adds
+/// purgeable space to the free space, so it can't be the smaller one: when it
+/// is (macOS has given almost nothing for a volume with room), it is wrong.
+#[cfg(any(target_os = "macos", test))]
+fn larger_free(important: Option<u64>, free: u64) -> u64 {
+    match important {
+        Some(important) if important < free => {
+            warn!(
+                "macOS reports {important} bytes for important usage where {free} are free; going by the free space"
+            );
+            free
+        }
+        Some(important) => important,
+        None => free,
     }
 }
 
@@ -2461,6 +2477,27 @@ impl std::ops::DerefMut for YtDlpChild {
     }
 }
 
+/// Remove a converted file that an earlier run of yt-dlp was stopped while
+/// writing. yt-dlp's ffmpeg writes a conversion (`-x --audio-format`,
+/// `--remux-video`) straight to its final name, and the next run takes a file
+/// of that name as finished and exits 0. A cut one still has its source beside
+/// it, because yt-dlp deletes the source only after the conversion succeeded;
+/// with the cut file gone, the next run converts the source again.
+///
+/// For a folder that holds this download's files only (the queue's staging
+/// folder): elsewhere the two files may be unrelated ones of the user's.
+pub(crate) async fn remove_cut_conversion(output_path: &Path, output_format: &OutputFormat) {
+    let Some(target_ext) = output_format.remux_ext().or(output_format.audio_ext()) else {
+        return;
+    };
+    if let Some(source) = find_ytdlp_output(output_path, Some(target_ext)).await {
+        let cut = source.with_extension(target_ext);
+        if tokio::fs::remove_file(&cut).await.is_ok() {
+            warn!("Removed {:?}: a conversion that was stopped part-way", cut);
+        }
+    }
+}
+
 /// Locate the file yt-dlp actually produced for a single-file download: the
 /// regular file in the output directory whose stem matches the requested
 /// stem, newest first, skipping yt-dlp's own in-flight artifacts
@@ -2607,6 +2644,21 @@ mod tests {
         assert!((pct - 42.5).abs() < 0.1, "Percentage should be ~42.5");
         assert!(speed > 5_000_000.0, "Speed should be ~5.2 MiB/s");
         assert!(total > 150_000_000, "Total should be ~150 MiB");
+    }
+
+    /// A line with a `%` after text that is not ASCII (an address yt-dlp
+    /// echoes, say) is not progress, and must not stop the app.
+    #[test]
+    fn a_percent_sign_after_non_ascii_text_is_not_progress() {
+        for line in [
+            "[generic] Extracting URL: https://example.com/مقاطع-فيديو/clip%20one.mp4",
+            "ERROR: [generic] 1.5 فيديو% غير متاح",
+            "[download] 12.5é%",
+        ] {
+            assert_eq!(parse_yt_dlp_progress(line), None, "{line}");
+        }
+        let (pct, _, _) = parse_yt_dlp_progress("[download] عنوان  42.5% of 10.00MiB").unwrap();
+        assert!((pct - 42.5).abs() < 0.01);
     }
 
     #[test]
@@ -3210,6 +3262,15 @@ mod tests {
         }
     }
 
+    /// A figure for important usage below the free space is not believed: a
+    /// download was refused for "0.00 GB free" on a volume with room.
+    #[test]
+    fn a_smaller_important_usage_figure_loses_to_the_free_space() {
+        assert_eq!(larger_free(Some(0), 10), 10);
+        assert_eq!(larger_free(Some(20), 10), 20);
+        assert_eq!(larger_free(None, 10), 10);
+    }
+
     /// Answers every request as a ranged server for a file of `total` bytes,
     /// sending only its first byte. Counts requests.
     #[cfg(unix)]
@@ -3267,11 +3328,13 @@ mod tests {
         assert_refused_before_writing(1 << 50).await;
     }
 
+    /// Only that macOS answers with a number: it can be wrong, even 0, on a
+    /// volume with room (`larger_free`).
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_reports_capacity_for_important_usage() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        assert!(important_usage_capacity(tmp.path()).is_some_and(|bytes| bytes > 0));
+        assert!(important_usage_capacity(tmp.path()).is_some());
     }
 
     fn write_stub_part(path: &Path, data: &[u8]) {

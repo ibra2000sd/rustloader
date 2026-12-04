@@ -88,12 +88,24 @@ impl EventLog {
         // We defer opening the writer until the first write to avoid locking issues during rehydration?
         // No, rehydration is read-only. We can just open it.
 
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&file_path)
             .await
             .context("Failed to open event log")?;
+
+        // A write the last session didn't finish leaves a line without its
+        // end. End it, so the next event isn't glued to it and lost too.
+        let cut_short = tokio::fs::read(&file_path)
+            .await
+            .is_ok_and(|log| log.last().is_some_and(|byte| *byte != b'\n'));
+        if cut_short {
+            // Not fatal: the app has to start with a log it can't repair.
+            if file.write_all(b"\n").await.is_err() || file.flush().await.is_err() {
+                tracing::warn!("Could not end the event log's unfinished last line");
+            }
+        }
 
         Ok(Self {
             file_path,
@@ -119,7 +131,10 @@ impl EventLog {
             return Ok(Vec::new());
         }
 
-        let content = tokio::fs::read_to_string(&self.file_path).await?;
+        // Bytes, not text: a line cut inside a character is one bad line,
+        // not an unreadable log.
+        let content = tokio::fs::read(&self.file_path).await?;
+        let content = String::from_utf8_lossy(&content);
         let mut events = Vec::new();
 
         for line in content.lines() {
@@ -135,5 +150,45 @@ impl EventLog {
             }
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn removed(id: &str) -> QueueEvent {
+        QueueEvent::TaskRemoved {
+            task_id: id.to_string(),
+            timestamp: Utc::now(),
+        }
+    }
+
+    /// A crash or a power cut can end the log inside a line, even inside a
+    /// character. That line is lost; the events before it, and the ones
+    /// logged after it, are not.
+    #[tokio::test]
+    async fn a_last_line_cut_inside_a_character_costs_only_that_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut log = serde_json::to_vec(&removed("before")).expect("json");
+        log.push(b'\n');
+        // An Arabic title, cut after the first byte of its second letter.
+        log.extend_from_slice(b"{\"type\":\"TaskAdded\",\"title\":\"\xd8\xb9\xd9");
+        std::fs::write(dir.path().join("events.jsonl"), log).expect("write");
+
+        let events = EventLog::new(dir.path()).await.expect("open");
+        events.log(removed("after")).await.expect("log");
+
+        let ids: Vec<String> = events
+            .read_events()
+            .await
+            .expect("read")
+            .into_iter()
+            .map(|event| match event {
+                QueueEvent::TaskRemoved { task_id, .. } => task_id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["before", "after"]);
     }
 }

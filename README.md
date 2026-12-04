@@ -1,6 +1,6 @@
 # 🚀 Rustloader - High-Performance Video Downloader
 
-[![Version](https://img.shields.io/badge/version-0.12.0-blue.svg)](https://github.com/ibra2000sd/rustloader/releases)
+[![Version](https://img.shields.io/badge/version-0.13.0-blue.svg)](https://github.com/ibra2000sd/rustloader/releases)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](https://github.com/ibra2000sd/rustloader)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -32,7 +32,7 @@ Rustloader is a video downloader for macOS (Intel and Apple Silicon) that combin
 | **v0.9.x** | ✅ Complete | Official Windows & Linux support, download history, orphan cleanup, engine timeout fixes |
 | **v0.10.x–v0.11.x** | ✅ Complete | Browser extension, macOS app with bundled tools, security fixes (0.11.1) |
 | **v0.12.x** | ✅ Complete | Redesigned interface, link preview, update notice, safer download engine. Last release with Windows and Linux builds |
-| **Next** | 🟡 In development | macOS only: security hardening, download and process reliability |
+| **v0.13.x** | ✅ Complete | macOS only: stricter checks on what a server sends, reliable Pause, Cancel and Quit, licences and source of the bundled tools |
 | **v1.0.0** | 🔴 Planned | Production release with full test coverage |
 
 See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation status.
@@ -40,6 +40,14 @@ See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation s
 ---
 
 ## ✨ What's New
+
+### v0.13.0 Highlights
+
+- 🍎 **macOS only**, on Intel and Apple Silicon. v0.12.0 stays available for Windows and Linux
+- 🔒 **Stricter downloads**: a partial reply from a server is checked before it is written, a file that changes on the server stops the download, and finished files are marked as downloaded from the internet so macOS checks them before first opening
+- ⏯️ **Pause, Cancel and Quit stop what they should**: helper processes no longer keep running after Quit, and Pause and Cancel act at once
+- 🪟 **One Rustloader at a time**: a second launch says so instead of sharing the database
+- 📦 **Built on GitHub from the tag**, with the licences of its parts inside and the source of the bundled GPL tools on the release page
 
 ### v0.12.0 Highlights
 
@@ -97,15 +105,15 @@ archives below contain only the `rustloader` program.
 **macOS (Apple Silicon)**
 ```bash
 curl -LO https://github.com/ibra2000sd/rustloader/releases/latest/download/rustloader-macos-arm64.tar.gz
-tar xzf rustloader-macos-arm64.tar.gz
-./rustloader
+mkdir rustloader-cli && tar xzf rustloader-macos-arm64.tar.gz -C rustloader-cli
+./rustloader-cli/rustloader
 ```
 
 **macOS (Intel)**
 ```bash
 curl -LO https://github.com/ibra2000sd/rustloader/releases/latest/download/rustloader-macos-x86_64.tar.gz
-tar xzf rustloader-macos-x86_64.tar.gz
-./rustloader
+mkdir rustloader-cli && tar xzf rustloader-macos-x86_64.tar.gz -C rustloader-cli
+./rustloader-cli/rustloader
 ```
 
 **Windows and Linux (v0.12.0 only)**: `rustloader-windows-x86_64.zip` and
@@ -130,7 +138,7 @@ launch:
 - For the bare `rustloader` program you can instead clear the mark macOS put
   on the download:
   ```bash
-  xattr -d com.apple.quarantine ./rustloader
+  xattr -d com.apple.quarantine ./rustloader-cli/rustloader
   ```
 
 Verifying the SHA256 checksum first (above) is recommended.
@@ -416,7 +424,10 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 The macOS app also contains yt-dlp, ffmpeg, ffprobe and deno: separate
 programs from other projects, under their own licences. The yt-dlp and ffmpeg
 builds it contains are GPLv3+. `THIRD-PARTY-NOTICES.txt` inside the app
-(`Contents/Resources`) lists each one.
+(`Contents/Resources`) lists each one, and `RUST-CRATES-LICENSES.txt` beside it
+lists the Rust crates compiled into Rustloader. The source code of the yt-dlp
+and ffmpeg builds is on each release page from v0.13.0, as
+`yt-dlp-<version>-source.tar` and `ffmpeg-<version>-source.tar`.
 
 ---
 

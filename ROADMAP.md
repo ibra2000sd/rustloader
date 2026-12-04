@@ -1,7 +1,7 @@
 # RUSTLOADER: MASTER ROADMAP TO v1.0
 
 > **Last Updated**: 2026-12-04  
-> **Current Version**: v0.12.0 (the history below stops at v0.9.0)  
+> **Current Version**: v0.13.0 (the history below stops at v0.9.0)  
 > **Status Legend**: ✅ Completed | 🟡 In Progress | 🔴 Not Started | ⚠️ Deferred
 
 This document tracks the evolution of Rustloader from initial release to production-ready v1.0.

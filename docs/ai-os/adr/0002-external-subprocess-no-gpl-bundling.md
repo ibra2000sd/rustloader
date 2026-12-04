@@ -63,3 +63,31 @@ redistributing them requires beyond the notices, is the maintainer's decision
 (BLK-5 in `docs/engineering/next-generation/BLOCKERS_AND_DECISIONS.md`). This
 amendment records facts; it is not legal advice. The rule for a new tool
 stands: check its licence on its publisher's page before bundling it.
+
+## Amendment 2 — 2026-12-04 (v0.13.0)
+BLK-5 is decided (DEC-28): the GPLv3+ builds of yt-dlp and ffmpeg stay in the
+`.dmg`, and the redistribution is meant to follow the licence instead of
+avoiding it. It has not been legally reviewed ("Not done" below).
+
+- The programs stay unmodified, separate and started as subprocesses.
+- The app carries the GPL's text, a notices file that names each tool, its
+  build and its licence, deno's licence, and the licences of the Rust crates
+  compiled into Rustloader.
+- The source of the two GPL builds is offered where the `.dmg` is: two
+  archives on the same GitHub release (GPLv3 section 6d), named in the notices
+  inside the app and in the release notes. `scripts/bundled-tools-source.py`
+  collects them: ffmpeg, the libraries its build script fetches and that
+  script; yt-dlp at its tag, the Python packages its macOS build pins, and
+  Python; and the libraries those builders' records say are compiled into
+  them. Each archive's `README.txt` lists what it holds and what it leaves
+  out.
+
+Not done: a lawyer has not reviewed this. Rustloader did not compile either
+build, so the archives hold what the builders' own records name (their build
+script and version lists, yt-dlp's pinned requirements), not sources proved
+byte for byte to be the builders' inputs. Some sources are not copied into
+the archives: each `README.txt` says which.
+
+The Decision above ("do not bundle GPL-licensed binaries") therefore no longer
+describes the project: a GPL tool may be bundled when it stays a separate
+program and its source is offered with every release that carries it.

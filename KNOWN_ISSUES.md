@@ -1,8 +1,7 @@
 # Known Issues - Rustloader
 
 This document tracks known issues and limitations. Last reviewed 2026-12-04
-against v0.12.0 and the unreleased work after it (`CHANGELOG.md`,
-[Unreleased]); an entry says so when it applies only to one of them.
+against v0.13.0. "After v0.12.0" in an entry means from v0.13.0 on.
 
 ---
 
@@ -77,7 +76,8 @@ longer hands a download to it (`src/cli.rs`).
 #### ISSUE-009: Release binaries are unsigned
 **Status**: Known limitation
 **Impact**: First launch on macOS shows a security warning.
-**Description**: Release builds are not code-signed or notarized. macOS
+**Description**: Release builds are not code-signed or notarized, v0.13.0
+included: the project has no Apple Developer ID. macOS
 Gatekeeper reports an app from an "unidentified developer". See the README's
 "First run on macOS" section for the steps (System Settings → Privacy &
 Security → Open Anyway; on macOS 12, System Preferences → Security & Privacy
@@ -157,6 +157,74 @@ exception, when the link being checked is on that same name; any other name
 is filtered to public addresses when the
 connection is made, which is what stops a name from being re-pointed at a
 local service.
+
+#### ISSUE-015: Browser integration trusts other programs on the same Mac
+**Status**: Known limitation (since v0.10.0; the bridge is off by default)
+**Impact**: With Browser Integration switched on, a hostile program already
+running on the same Mac can receive what the extension sends, or obtain the
+pairing token.
+**Description**:
+- The extension finds Rustloader by asking each of its local ports who is
+  there, and believes the first that answers as Rustloader. A program that
+  takes the first port before Rustloader starts receives the pairing token
+  and the cookies the extension sends with a download (AUD-12 in
+  `docs/audit/2026-11`).
+- While the two-minute pairing window is open, the token goes to the first
+  local program that asks for it. The token lets its holder queue downloads
+  of any address; it does not expire and Settings has no button to replace
+  it.
+- A web page can do neither: the bridge answers only requests addressed to
+  `127.0.0.1`/`localhost` and sends no cross-origin permission.
+**Workaround**: Leave Browser Integration off when it isn't used. Pair by
+pasting the token from Settings instead of the pairing window.
+
+#### ISSUE-016: A revoked yt-dlp signing key is trusted until the next release
+**Status**: Known limitation (since v0.12.0)
+**Impact**: Video-engine updates are accepted when yt-dlp's checksum list
+carries a valid signature from the key built into Rustloader
+(`assets/keys/`). The check does not look at the signature's date, an expiry
+or a revocation.
+**Description**: Someone holding yt-dlp's private key could sign a harmful
+update, and would also have to serve it from github.com. The key has no
+expiry date, and a key's thief chooses the signature's date, so checking
+either adds nothing; revocation would, and there is no channel for it. An old
+genuine update can't be replayed as a new one: the installed engine must
+report the version that was offered, and only newer versions are offered.
+Updates install only when the user asks.
+**Workaround**: None needed. If yt-dlp replaces its key, a Rustloader release
+with the new key follows (`RELEASING.md`).
+
+#### ISSUE-017: Command line: a conversion stopped part-way leaves a cut file
+**Status**: Known limitation
+**Impact**: `rustloader <url> -f mp3`, or `-f mp4` on a video in another
+container, stopped with Ctrl-C while ffmpeg converts leaves the cut file in
+the output folder. Run again, it reports success without converting, because
+yt-dlp takes a file of the final name as finished.
+**Description**: The app's queue removes such a file before a Resume, where
+it knows the folder holds only that download's files. The command line
+writes straight into the folder it is given, where a file of that name may
+be the user's own, so it removes nothing.
+**Workaround**: Delete the cut file before running the command again.
+
+#### ISSUE-018: Pause or Cancel in the instant a download finishes relabels it
+**Status**: Known limitation (also in v0.12.0)
+**Impact**: Pause, Restart or Cancel pressed in the tenth of a second after
+a download finished, before its row shows it, marks the finished download
+Paused or Cancelled. The file is complete and in the library; Resume
+downloads it again.
+**Workaround**: Remove the row; the file stays in the library.
+
+#### ISSUE-019: An event written after a failed write to the download list can be lost
+**Status**: Known limitation (also in v0.12.0)
+**Impact**: When a write to the download list (`events.jsonl`) stops
+part-way, for example because the disk is full, the next event that is
+written lands on the same line, and both are skipped at the next launch. A
+row can then be missing after a restart, or show an older state (a finished
+download as Paused). Downloaded files are not affected. From 0.13.0 a line a
+previous session left unfinished is ended when the list is opened, so this
+needs the disk to be full at that moment too, or two such writes in one
+session.
+**Workaround**: Free disk space; add the download again if its row is gone.
 
 #### ISSUE-006: Unmaintained/unsound transitive dependencies
 **Status**: Monitoring

@@ -80,8 +80,9 @@ order is a deadlock risk even if it "works" in testing.
 **Touches:** any change to `queue/events.rs` or `rehydrate()`.
 **Check:** confirm writes are append-only (no in-place rewrite/seek-and-edit
 of the log file), and that `rehydrate()` still skips malformed lines instead
-of erroring out. Confirm previously-`Started` tasks still rehydrate as
-`Paused` (no auto-blast on restart).
+of erroring out, a line cut inside a character included (`cargo test
+a_last_line_cut_inside_a_character`). Confirm previously-`Started` tasks
+still rehydrate as `Paused` (no auto-blast on restart).
 
 ### I-7 — Cookie args come from one place
 **Touches:** any change that builds yt-dlp command-line args.
@@ -107,8 +108,9 @@ bundle/PATH detection (mirroring `utils/bundle_paths.rs` / `utils/depcheck.rs`),
 not statically linked or vendored into the binary. A bundled tool, or a
 changed build of one, has its licence checked on its publisher's page and its
 entry in the bundle's `THIRD-PARTY-NOTICES.txt` updated; the bundled yt-dlp
-and ffmpeg builds are GPLv3+, and bundling them is an open maintainer decision
-(BLK-5) — see
+and ffmpeg builds are GPLv3+, so a changed pin of either also needs its source
+archive on the release (`scripts/bundled-tools-source.py`, `RELEASING.md`;
+`check-bundle.sh` fails when the notices don't name the archives) — see
 [`adr/0002-external-subprocess-no-gpl-bundling.md`](../../../docs/ai-os/adr/0002-external-subprocess-no-gpl-bundling.md).
 
 ### I-10 — CI is the gate, on macOS

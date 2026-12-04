@@ -1016,6 +1016,12 @@ impl QueueManager {
         debug!("   - URL: {}", url);
         debug!("   - Output: {:?}", output_path);
 
+        // A Pause or Quit during yt-dlp's conversion leaves a cut file under
+        // the final name, which yt-dlp would take as finished on this run.
+        if crate::utils::staged_library_root(&output_path, &task_id).is_some() {
+            crate::downloader::engine::remove_cut_conversion(&output_path, &output_format).await;
+        }
+
         // Create channels for progress updates and cancellation
         let (progress_tx, mut progress_rx) = mpsc::channel::<DownloadProgress>(100);
         let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
@@ -2742,6 +2748,105 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
         assert_eq!(names(&elsewhere), ["clip.mp4.part"]);
     }
 
+    /// yt-dlp as it behaves around a conversion to MP3: a `clip.mp3` already
+    /// there is "already downloaded" (exit 0, nothing written); otherwise the
+    /// source is fetched if missing, converted, and deleted.
+    fn stub_ytdlp_converting(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = r#"#!/bin/sh
+for a; do [ "$prev" = "-o" ] && out=$a; prev=$a; done
+base=${out%'.%(ext)s'}
+[ -e "$base.mp3" ] && exit 0
+[ -e "$base.webm" ] || printf 'source' > "$base.webm"
+printf 'converted from %s' "$(cat "$base.webm")" > "$base.mp3"
+rm -f "$base.webm"
+"#;
+        let stub = dir.join("yt-dlp-converting");
+        std::fs::write(&stub, script).expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        stub
+    }
+
+    /// Pause or Quit while yt-dlp's ffmpeg converts leaves the cut file under
+    /// its final name, beside the source. Resume must not hand that file to
+    /// the library as the finished download: it is converted again.
+    #[tokio::test]
+    async fn a_conversion_cut_short_is_done_again_on_resume() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let stub = stub_ytdlp_converting(tmp.path());
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+        let mut task = staged_task("task-cut", &chosen, "https://example.com/clip", REFUSED);
+        task.output_format = OutputFormat::Mp3;
+        let dir = task_dir(&chosen, "task-cut");
+        std::fs::create_dir_all(&dir).expect("task folder");
+        std::fs::write(dir.join("clip.webm"), "the whole source").expect("source");
+        std::fs::write(dir.join("clip.mp3"), "cut").expect("cut file");
+
+        manager.add_task(task).await.expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-cut").await;
+
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(
+            std::fs::read_to_string(&done.output_path).expect("finished file"),
+            "converted from the whole source"
+        );
+        assert!(!dir.exists(), "{:?}", names(&dir));
+    }
+
+    /// A finished conversion has no source beside it (yt-dlp deleted it):
+    /// that file is the download, and is kept.
+    #[tokio::test]
+    async fn a_finished_conversion_is_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let stub = stub_ytdlp_converting(tmp.path());
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+        let mut task = staged_task("task-whole", &chosen, "https://example.com/clip", REFUSED);
+        task.output_format = OutputFormat::Mp3;
+        let dir = task_dir(&chosen, "task-whole");
+        std::fs::create_dir_all(&dir).expect("task folder");
+        std::fs::write(dir.join("clip.mp3"), "converted before").expect("finished file");
+
+        manager.add_task(task).await.expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-whole").await;
+
+        assert_eq!(done.status, TaskStatus::Completed);
+        assert_eq!(
+            std::fs::read_to_string(&done.output_path).expect("finished file"),
+            "converted before"
+        );
+    }
+
+    /// A download queued before staging existed keeps its files where they
+    /// are, so two files of one name there may be the user's own: nothing is
+    /// removed.
+    #[tokio::test]
+    async fn outside_staging_no_converted_file_is_removed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let stub = stub_ytdlp_converting(tmp.path());
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+        let mut task = staged_task("task-old", &chosen, "https://example.com/clip", REFUSED);
+        task.output_format = OutputFormat::Mp3;
+        task.output_path = chosen.join("clip.mp4");
+        std::fs::write(chosen.join("clip.webm"), "the user's video").expect("video");
+        std::fs::write(chosen.join("clip.mp3"), "the user's audio").expect("audio");
+
+        manager.add_task(task).await.expect("add");
+        manager.process_queue().await;
+        let done = wait_for(&manager, "task-old").await;
+
+        assert_eq!(done.status, TaskStatus::Completed);
+        let saved = std::fs::read_to_string(&done.output_path).expect("finished file");
+        assert!(saved.starts_with("the user's"), "{saved}");
+    }
+
     /// A download queued before staging existed (its output directly in the
     /// chosen folder) still finishes there and is organized into the
     /// library beside it, as before; Remove then leaves the folder alone.
@@ -3061,7 +3166,6 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
     #[tokio::test]
     #[ignore = "needs RUSTLOADER_REAL_TOOLS (yt-dlp and ffmpeg)"]
     async fn real_tools_keep_hls_and_dash_files_in_temp() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let tools = std::fs::canonicalize(
             std::env::var("RUSTLOADER_REAL_TOOLS").expect("RUSTLOADER_REAL_TOOLS"),
         )
@@ -3143,71 +3247,8 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
             assert!(made.success(), "ffmpeg could not make the {dir} fixture");
         }
 
-        // Serves the fixtures with their media types, 150 ms per segment.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let base = format!("http://{}", listener.local_addr().expect("addr"));
-        let root = fixtures.clone();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let root = root.clone();
-                tokio::spawn(async move {
-                    let mut request = vec![0u8; 8192];
-                    let n = socket.read(&mut request).await.unwrap_or(0);
-                    let line = String::from_utf8_lossy(&request[..n]).to_string();
-                    let path = line.split_whitespace().nth(1).unwrap_or("/");
-                    let path = path.split('?').next().unwrap_or("").trim_start_matches('/');
-                    let file = root.join(path);
-                    let Ok(body) = (if path.contains("..") {
-                        Err(std::io::ErrorKind::NotFound.into())
-                    } else {
-                        tokio::fs::read(&file).await
-                    }) else {
-                        let _ = socket
-                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .await;
-                        return;
-                    };
-                    let kind = match file.extension().and_then(|e| e.to_str()) {
-                        Some("m3u8") => "application/vnd.apple.mpegurl",
-                        Some("mpd") => "application/dash+xml",
-                        Some("ts") => "video/mp2t",
-                        Some("m4s") => "video/iso.segment",
-                        _ => "application/octet-stream",
-                    };
-                    if matches!(
-                        file.extension().and_then(|e| e.to_str()),
-                        Some("ts" | "m4s")
-                    ) {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-                         Connection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket.write_all(&body).await;
-                });
-            }
-        });
-
-        // yt-dlp from the bundle, with the bundle's ffmpeg on its PATH.
-        let wrapper = tmp.path().join("yt-dlp");
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nPATH='{tools}':\"$PATH\"\nexec '{tools}/yt-dlp' \"$@\"\n",
-                tools = tools.display()
-            ),
-        )
-        .expect("wrapper");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
+        let base = serve_fixtures(fixtures.clone()).await;
+        let wrapper = real_ytdlp(tmp.path(), &tools);
         let chosen = tmp.path().join("Downloads");
         std::fs::create_dir(&chosen).expect("chosen");
         let manager = manager(&tmp.path().join("state"), &wrapper, 1, None).await;
@@ -3310,5 +3351,183 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
         }
         assert_eq!(names(&chosen), ["Rustloader"]);
         assert!(names(&chosen.join("Rustloader").join("Temp")).is_empty());
+    }
+
+    /// Serves the files under `root` with their media types, 150 ms per
+    /// stream segment, and returns the server's address.
+    async fn serve_fixtures(root: PathBuf) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let root = root.clone();
+                tokio::spawn(async move {
+                    let mut request = vec![0u8; 8192];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&request[..n]).to_string();
+                    let path = line.split_whitespace().nth(1).unwrap_or("/");
+                    let path = path.split('?').next().unwrap_or("").trim_start_matches('/');
+                    let file = root.join(path);
+                    let Ok(body) = (if path.contains("..") {
+                        Err(std::io::ErrorKind::NotFound.into())
+                    } else {
+                        tokio::fs::read(&file).await
+                    }) else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let kind = match file.extension().and_then(|e| e.to_str()) {
+                        Some("m3u8") => "application/vnd.apple.mpegurl",
+                        Some("mpd") => "application/dash+xml",
+                        Some("ts") => "video/mp2t",
+                        Some("m4s") => "video/iso.segment",
+                        Some("webm") => "video/webm",
+                        _ => "application/octet-stream",
+                    };
+                    if matches!(
+                        file.extension().and_then(|e| e.to_str()),
+                        Some("ts" | "m4s")
+                    ) {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// yt-dlp from the bundle, with the bundle's ffmpeg on its PATH.
+    fn real_ytdlp(dir: &Path, tools: &Path) -> PathBuf {
+        let wrapper = dir.join("yt-dlp");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nPATH='{tools}':\"$PATH\"\nexec '{tools}/yt-dlp' \"$@\"\n",
+                tools = tools.display()
+            ),
+        )
+        .expect("wrapper");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        wrapper
+    }
+
+    /// `a_conversion_cut_short_is_done_again_on_resume` with the real tools:
+    /// the bundled yt-dlp fetches an hour of sound from a local server and
+    /// its ffmpeg converts it to MP3. Pause lands while it converts; after
+    /// Resume the library must hold the whole hour, not what was written
+    /// before the Pause. Opt-in, like the test above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs RUSTLOADER_REAL_TOOLS (yt-dlp and ffmpeg)"]
+    async fn real_tools_convert_again_after_a_pause_during_conversion() {
+        const SECONDS: f64 = 3600.0;
+        let tools = std::fs::canonicalize(
+            std::env::var("RUSTLOADER_REAL_TOOLS").expect("RUSTLOADER_REAL_TOOLS"),
+        )
+        .expect("tools folder");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fixtures = tmp.path().join("fixtures");
+        std::fs::create_dir_all(&fixtures).expect("fixture folder");
+        let made = std::process::Command::new(tools.join("ffmpeg"))
+            .current_dir(&fixtures)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg(format!("sine=frequency=440:duration={SECONDS}"))
+            .args(["-c:a", "libopus", "-b:a", "16k", "long.webm"])
+            .status()
+            .expect("run ffmpeg");
+        assert!(made.success(), "ffmpeg could not make the fixture");
+        let base = serve_fixtures(fixtures).await;
+        let wrapper = real_ytdlp(tmp.path(), &tools);
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let manager = manager(&tmp.path().join("state"), &wrapper, 1, None).await;
+        let mut task = staged_task("task-mp3", &chosen, &format!("{base}/long.webm"), REFUSED);
+        task.output_format = OutputFormat::Mp3;
+        manager.add_task(task).await.expect("add");
+        manager.process_queue().await;
+
+        let dir = task_dir(&chosen, "task-mp3");
+        let converting = dir.join("clip.mp3");
+        for _ in 0..1200 {
+            if converting.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        manager.pause_task("task-mp3").await.expect("pause");
+        let cut = std::fs::metadata(&converting).expect("the cut file").len();
+        assert!(
+            dir.join("clip.webm").exists(),
+            "the conversion was over before the Pause: {:?}",
+            names(&dir)
+        );
+
+        manager.resume_task("task-mp3").await.expect("resume");
+        let mut done = None;
+        for _ in 0..6000 {
+            let task = manager
+                .get_all_tasks()
+                .await
+                .into_iter()
+                .find(|t| t.id == "task-mp3")
+                .expect("task");
+            if finished(&task.status) {
+                done = Some(task);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let done = done.expect("the resumed download never finished");
+        assert_eq!(done.status, TaskStatus::Completed);
+
+        let probe = std::process::Command::new(tools.join("ffprobe"))
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&done.output_path)
+            .output()
+            .expect("run ffprobe");
+        let seconds: f64 = String::from_utf8_lossy(&probe.stdout)
+            .trim()
+            .parse()
+            .expect("a duration");
+        let whole = std::fs::metadata(&done.output_path)
+            .expect("finished")
+            .len();
+        println!(
+            "cut at {cut} bytes; saved {:?}: {whole} bytes, {seconds} s",
+            done.output_path
+        );
+        assert!((seconds - SECONDS).abs() < 2.0, "{seconds} s");
+        assert!(!dir.exists(), "{:?}", names(&dir));
     }
 }
