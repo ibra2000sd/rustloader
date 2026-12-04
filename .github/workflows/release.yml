@@ -147,6 +147,23 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
 
+      # This job makes a draft or adds to one. Run again for a tag whose
+      # release is already public, it would swap that release's files. And a
+      # .dmg that is not the tag's release build has another name.
+      - name: Refuse a published release or a development build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = "false" ]; then
+            echo "::error::$GITHUB_REF_NAME is already published"
+            exit 1
+          fi
+          ls -l */Rustloader-*.dmg
+          if [ "$(echo */Rustloader-*.dmg)" != "rustloader-macos-dmg/Rustloader-${GITHUB_REF_NAME#v}.dmg" ]; then
+            echo "::error::the .dmg is not the release build of $GITHUB_REF_NAME"
+            exit 1
+          fi
+
       # Zip only the extension files (zip from inside the directory, so the
       # archive root is the extension itself — Load-unpacked-able after
       # extraction). -x '.*' keeps dotfiles/metadata out. $GITHUB_REF_NAME is

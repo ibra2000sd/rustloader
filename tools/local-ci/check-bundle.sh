@@ -52,6 +52,8 @@ v=$(finder "$H" "$BIN/deno" --version 2>/dev/null | head -1)
 step "bundled deno" "$([ -n "$v" ] && echo "PASS ($v)" || echo FAIL)"
 v=$(finder "$H" "$BIN/ffmpeg" -version 2>/dev/null | head -1 | cut -d' ' -f1-3)
 step "bundled ffmpeg" "$([ -n "$v" ] && echo "PASS ($v)" || echo FAIL)"
+v=$(finder "$H" "$BIN/ffprobe" -version 2>/dev/null | head -1 | cut -d' ' -f1-3)
+step "bundled ffprobe" "$([ -n "$v" ] && echo "PASS ($v)" || echo FAIL)"
 
 # A direct download through the bundle's own executable arrives intact.
 H=$(fakehome cli)

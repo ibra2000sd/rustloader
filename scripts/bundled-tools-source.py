@@ -14,15 +14,22 @@ later, so each release offers their source beside the .dmg (GPLv3 section
                                    libraries compiled into those
 
 Run it once per set of pins (RELEASING.md). It only downloads and packs:
-nothing it fetches is run. A file is compared with the checksum its own
-project records where there is one, and with bundled-tools-source.sha256
-beside this script, which records what an earlier run fetched. Each archive
-holds SOURCES.sha256 and a README that says what is in it and what is not.
+nothing it fetches is run. Some files are compared with a checksum their own
+project records: rav1e's crates (its Cargo.lock), the Python packages
+(PyPI), the libraries of curl-impersonate and of python.org's Python (their
+build files) and the JavaScript libraries in yt_dlp_ejs (its
+package-lock.json). Every file is also compared with
+bundled-tools-source.sha256 beside this script, which records what an
+earlier run fetched: for the other files (ffmpeg and its other libraries,
+Python, the archives of tags) that is the only check. A file that is not
+recorded there stops the run. Each archive holds SOURCES.sha256 and a README
+that says what is in it and what is not.
 If curl refuses a server's certificate on an older macOS, give it a current
 certificate file: CURL_CA_BUNDLE=/path/to/cacert.pem.
 
 usage: scripts/bundled-tools-source.py OUT_DIR
 """
+import base64
 import hashlib
 import io
 import json
@@ -44,8 +51,9 @@ PYTHON_VERSION = "3.14.7"
 # What libzstd.1.dylib inside the yt-dlp build reports. Python's build
 # script names its other libraries, not this one.
 PYTHON_ZSTD_VERSION = "1.5.7"
-# Build tools, not part of the programs; sdl is ffplay's; decklink is off.
-NOT_LINKED = {"cmake", "nasm", "ninja", "pkg-config", "sdl", "decklink"}
+# Build tools, not part of the programs; sdl is ffplay's; decklink is off;
+# build.sh skips its own libiconv, so the programs use the one in macOS.
+NOT_LINKED = {"cmake", "nasm", "ninja", "pkg-config", "sdl", "decklink", "libiconv"}
 
 ROOT = Path(__file__).resolve().parent.parent
 PINS = Path(__file__).with_suffix(".sha256")
@@ -83,8 +91,11 @@ def checksum(path, algorithm="sha256"):
 
 def fetch_checked(url, dest, recorded):
     """Download url and compare it with the checksum its own project records:
-    SHA-256, or MD5 where that is all the record has."""
-    algorithm = "md5" if len(recorded) == 32 else "sha256"
+    SHA-256, MD5 where that is all the record has, or npm's sha512-<base64>."""
+    if recorded.startswith("sha512-"):
+        algorithm, recorded = "sha512", base64.b64decode(recorded[7:]).hex()
+    else:
+        algorithm = "md5" if len(recorded) == 32 else "sha256"
     if not fetch(url, dest) or checksum(dest, algorithm) != recorded:
         sys.exit(f"{url} is not the file its project records ({recorded})")
 
@@ -102,19 +113,25 @@ def pack(folder, readme, sources):
     if PINS.exists():
         known = dict(line.split()[::-1] for line in PINS.read_text().splitlines()
                      if line and not line.startswith("#"))
-    lines = []
+    lines, unpinned = [], []
     for name, url in sources:
         found = checksum(folder / name)
         if known.get(name, found) != found:
             sys.exit(f"{name} from {url} is {found}: {PINS.name} has {known[name]}")
-        if name not in known:
-            print(f"not in {PINS.name}: {found}  {name}")
+        # The build script's archive is made here, by git, from a pinned commit.
+        if name not in known and not name.startswith("build-script-"):
+            unpinned.append(f"{found}  {name}")
         lines.append(f"{found}  {name}  {url}")
+    if unpinned:
+        sys.exit(f"not in {PINS.name}: add these lines once you have checked "
+                 "where each file came from\n" + "\n".join(unpinned))
     (folder / "SOURCES.sha256").write_text("\n".join(lines) + "\n")
     (folder / "README.txt").write_text(readme)
     out = folder.parent / f"{folder.name}.tar"
     with tarfile.open(out, "w") as tar:
-        tar.add(folder, arcname=folder.name, filter=anonymous)
+        # Only what is listed: nothing else an earlier run left in the folder.
+        for name in ["README.txt", "SOURCES.sha256"] + [name for name, _ in sources]:
+            tar.add(folder / name, arcname=f"{folder.name}/{name}", filter=anonymous)
     print(f"{out}  {out.stat().st_size} bytes  sha256 {checksum(out)}")
 
 
@@ -173,6 +190,8 @@ def ffmpeg(out):
         else:
             sys.exit(f"could not fetch the source of {lib} {lib_version}")
     subprocess.run(["rm", "-rf", str(script)], check=True)
+    if versions.get("ffmpeg") != version:
+        sys.exit(f"the build script builds ffmpeg {versions.get('ffmpeg')}, not {version}")
 
     # The builder's record of each build has to name the same versions.
     for record in records:
@@ -226,8 +245,11 @@ Here:
   SOURCES.sha256         each file's SHA-256 and where it was fetched from
 
 Not here: the build tools the script uses unmodified (cmake, nasm, ninja,
-pkg-config, meson, cargo and cargo-c, Apple's compiler) and the libraries
-of macOS itself.
+pkg-config, meson, cargo and cargo-c, Apple's compiler); Rust's standard
+library, which the Rust compiler builds into rav1e
+(https://github.com/rust-lang/rust: the programs name the compiler's commit
+in the /rustc/<commit>/ paths they contain); and the libraries of macOS
+itself, libiconv among them.
 """, sources)
 
 
@@ -310,6 +332,40 @@ def ytdlp(out):
                            checksum there. The patches it applies to them are
                            in its patches/ folder"""
 
+    # yt_dlp_ejs's solver script has JavaScript libraries built in: its
+    # package.json names them and its package-lock.json the npm packages
+    # used, with a checksum each. Those hold built files, so each project's
+    # source at that version's tag goes beside them.
+    ejs_note = ""
+    if "yt-dlp-ejs" in pins:
+        ejs = f"yt_dlp_ejs-{pins['yt-dlp-ejs']}"
+        with tarfile.open(folder / f"{ejs}.tar.gz") as tar:
+            package = json.load(tar.extractfile(f"{ejs}/package.json"))
+            lock = json.load(tar.extractfile(f"{ejs}/package-lock.json"))["packages"]
+        for library in sorted(package["dependencies"]):
+            entry = lock[f"node_modules/{library}"]
+            if entry.get("dependencies"):
+                sys.exit(f"{library} in {ejs} has dependencies of its own: fetch them too")
+            name = f"{ejs}-libraries/{entry['resolved'].rsplit('/', 1)[1]}"
+            fetch_checked(entry["resolved"], folder / name, entry["integrity"])
+            sources.append((name, entry["resolved"]))
+            with tarfile.open(folder / name) as tar:
+                repository = json.load(tar.extractfile("package/package.json"))["repository"]["url"]
+            url = (re.sub(r"^git\+|\.git$", "", repository)
+                   + f"/archive/refs/tags/v{entry['version']}.tar.gz")
+            name = f"{ejs}-libraries/{library}-{entry['version']}-source.tar.gz"
+            if not fetch(url, folder / name):
+                sys.exit(f"could not fetch {url}")
+            sources.append((name, url))
+        ejs_note = f"""
+  {ejs}-libraries/
+                           the JavaScript libraries built into yt_dlp_ejs's
+                           solver script, which its package.json names: the
+                           npm packages its package-lock.json names, each
+                           checked against the checksum there, and, because
+                           those hold built files, each project's source at
+                           the tag of that version"""
+
     # python.org's macOS Python has libraries compiled in: its build script
     # names them, with a checksum each. Tcl/Tk, which that script takes from
     # version variables, is not in yt-dlp's build.
@@ -358,10 +414,10 @@ Here:
                            script does not name
   the other archives       the source release of each pinned package, as PyPI
                            lists it. The build installs them as PyPI's binary
-                           wheels{impersonate_note}
+                           wheels{impersonate_note}{ejs_note}
   SOURCES.sha256           each file's SHA-256 and where it was fetched from
 
-Not here: the build tools (pip, the compilers), the libraries of macOS
+Not here: the build tools (pip, Cython, the compilers), the libraries of macOS
 itself, and Tcl/Tk, which python.org's installer carries and this build does
 not.{" Pinned packages PyPI has no source release for: " + ", ".join(without_sdist) + "." if without_sdist else ""}
 """, sources)

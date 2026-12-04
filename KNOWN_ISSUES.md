@@ -214,6 +214,18 @@ Paused or Cancelled. The file is complete and in the library; Resume
 downloads it again.
 **Workaround**: Remove the row; the file stays in the library.
 
+#### ISSUE-019: An event written after a failed write to the download list can be lost
+**Status**: Known limitation (also in v0.12.0)
+**Impact**: When a write to the download list (`events.jsonl`) stops
+part-way, for example because the disk is full, the next event that is
+written lands on the same line, and both are skipped at the next launch. A
+row can then be missing after a restart, or show an older state (a finished
+download as Paused). Downloaded files are not affected. From 0.13.0 a line a
+previous session left unfinished is ended when the list is opened, so this
+needs the disk to be full at that moment too, or two such writes in one
+session.
+**Workaround**: Free disk space; add the download again if its row is gone.
+
 #### ISSUE-006: Unmaintained/unsound transitive dependencies
 **Status**: Monitoring
 **Impact**: None currently — no known exploitable vulnerability, only

@@ -78,15 +78,15 @@ avoiding it. It has not been legally reviewed ("Not done" below).
   inside the app and in the release notes. `scripts/bundled-tools-source.py`
   collects them: ffmpeg, the libraries its build script fetches and that
   script; yt-dlp at its tag, the Python packages its macOS build pins, and
-  Python. Each archive's `README.txt` lists what it holds and what it leaves
+  Python; and the libraries those builders' records say are compiled into
+  them. Each archive's `README.txt` lists what it holds and what it leaves
   out.
 
 Not done: a lawyer has not reviewed this. Rustloader did not compile either
 build, so the archives hold what the builders' own records name (their build
 script and version lists, yt-dlp's pinned requirements), not sources proved
-byte for byte to be the builders' inputs. Some sources are named, with where
-they come from, and not copied into the archives: each `README.txt` lists
-them.
+byte for byte to be the builders' inputs. Some sources are not copied into
+the archives: each `README.txt` says which.
 
 The Decision above ("do not bundle GPL-licensed binaries") therefore no longer
 describes the project: a GPL tool may be bundled when it stays a separate

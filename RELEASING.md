@@ -95,11 +95,14 @@ gh release upload v$V /tmp/rl-src/ffmpeg-*-source.tar /tmp/rl-src/yt-dlp-*-sourc
 gh release upload v$V /tmp/rl-$V/SHA256SUMS.txt --clobber
 ```
 
-The script checks each file against the checksum its own project records,
-where there is one, and against `scripts/bundled-tools-source.sha256`, which
-records what was fetched for the current pins. Each archive's `README.txt`
-says what it holds and what it leaves out. Keep both archives on the release
-for as long as its `.dmg` is there.
+For rav1e's crates, the Python packages, the libraries of curl-impersonate
+and of python.org's Python, and the JavaScript libraries in yt_dlp_ejs, the
+script checks each file against the checksum its own project records. Every
+file is also checked against `scripts/bundled-tools-source.sha256`, which
+records what was fetched for the current pins: for the other files that is
+the only check. Each archive's `README.txt` says what it holds and what it
+leaves out. Keep both archives on the release for as long as its `.dmg` is
+there.
 
 The archives depend only on the tool pins, so the same two files can go on
 every release until a pin changes. When one does, in
@@ -114,9 +117,9 @@ every release until a pin changes. When one does, in
   (`Contents/Resources/bin/yt-dlp_dir/_internal/Python.framework`), and
   `PYTHON_ZSTD_VERSION` to the version `otool -L` shows for
   `_internal/libzstd.1.dylib`.
-- Run the script: it prints a line for each file that is not in
-  `scripts/bundled-tools-source.sha256` yet. Add those lines, and remove the
-  ones of files no longer fetched.
+- Run the script: it stops with a line for each file that is not in
+  `scripts/bundled-tools-source.sha256` yet. Check where each came from, add
+  those lines, remove the ones of files no longer fetched, and run it again.
 - Update the expected yt-dlp version in `tools/local-ci/check-bundle.sh`.
 
 If yt-dlp replaces or revokes the key it signs releases with, replace

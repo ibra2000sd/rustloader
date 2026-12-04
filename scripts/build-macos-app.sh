@@ -228,7 +228,8 @@ joined into one file each, otherwise unmodified)
 deno $DENO_VERSION (the official Intel and Apple Silicon builds, joined into one
 file, otherwise unmodified)
   https://github.com/denoland/deno/releases/tag/v$DENO_VERSION
-  MIT licensed: deno-LICENSE.txt beside this file.
+  MIT licensed: deno-LICENSE.txt beside this file. It is built on V8 and
+  other projects' code, which keep their own licences.
 
 The GNU General Public License, version 3, is in GPL-3.0.txt beside this
 file. The two source archives are files of the Rustloader $VERSION release,
