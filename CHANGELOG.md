@@ -41,10 +41,10 @@ The first release with torrents. What torrent support does not do is in
   never writes to them. If a file changes while it is shared, sharing stops
   and the row says so. Settings → Downloads → "Sharing finished torrents"
   can share every torrent as it finishes (off by default), stop sharing
-  after half, one, two or three times the torrent's size has been uploaded,
-  and limit the upload speed of all torrents together. A torrent you were
-  sharing is shared again the next time Rustloader opens. While you share,
-  other peers can see this Mac's network address.
+  after half, one, two or three times the size of the files you chose has
+  been uploaded, and limit the upload speed of all torrents together. A
+  torrent you were sharing is shared again the next time Rustloader opens.
+  While you share, other peers can see this Mac's network address.
 - **Recheck.** A finished torrent's row can check its files against the
   torrent again and says which, if any, are no longer as downloaded. Nothing
   is changed or downloaded by a check.

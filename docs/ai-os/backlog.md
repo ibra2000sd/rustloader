@@ -136,6 +136,19 @@ check after the open; the watch address in `ps` and its slots counted
 before the token; previews kept until the next launch; the `RUSTLOADER_*`
 test hooks in the release build.
 
+### B-TOR-007 — Windows: nine torrent tests fail in CI · open · SMALL
+CI's non-blocking Windows job (PR #116, 2026-12-05): 508 library tests
+pass, 9 fail. Seven need `torrent::placed`, which reads a finished
+torrent's files with a positioned read written for Unix only (its
+`#[cfg(not(unix))]` branch answers "finished torrents can't be read on
+this system yet"), so Recheck and Seed do not work on Windows. Two expect
+Unix paths (`backend::actor` compares a path joined with `/`;
+`gui::app::torrent_tests` reads `file:///Users/…`). Clippy has not run on
+Windows since the engine was added, because the test step fails first.
+Either add the Windows read (`std::os::windows::fs::FileExt::seek_read`)
+or mark the seven tests ignored off Unix, and make the two path tests
+portable. Windows is not a released platform (ISSUE-010).
+
 ### B-TOR-002 — A finished torrent that could not be moved to the library is not moved later · open · SMALL
 If the move out of staging fails (disk full, permissions), the task fails
 with the files still in `<library>/Temp/<task id>/`; nothing retries the

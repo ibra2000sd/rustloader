@@ -95,7 +95,11 @@ Rustloader is developed and released for. It is tested by hand on an Intel
 Mac; on Apple Silicon only CI's tests and CLI smoke run. v0.12.0's Windows and
 Linux files stay on its release page and are not updated. The shared Rust
 code is kept portable and CI still builds and tests it on Linux and Windows,
-as a check that does not block a change.
+as a check that does not block a change. Since 0.14.0 that check fails on
+Windows: nine torrent tests fail there, seven because a finished torrent's
+files are read with a Unix-only call (Recheck and Seed do not work on
+Windows) and two because they expect Unix paths. On Linux every test
+passes.
 **Workaround**: Use v0.12.0 on Windows or Linux, or build from source
 (unsupported).
 
