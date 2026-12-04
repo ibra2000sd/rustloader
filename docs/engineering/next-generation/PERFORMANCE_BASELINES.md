@@ -88,6 +88,31 @@ Over the 30 pairs the candidate was the slower one 21 times (mean +0.27 s, stand
 
 **Not measured.** The benchmark runs the CLI's direct download only. It says nothing about the app's queue and command loop, Pause and Cancel latency (Pause now waits, 5 s at most, until the download has stopped: R-3), window start-up, downloads through yt-dlp, real networks, other file sizes, or Apple Silicon.
 
+## v0.13.0 against the published 0.12.0, measured 2026-12-04
+
+Same Mac and method as the section above (Intel, macOS 13.7.8; a 200 MiB file over loopback; `tools/bench/ab.py`, random order in each round, a second arm of the same 0.12.0 binary as the control, the listen queue of 128). 0.12.0 is the published app's binary (`b199c918…`). Two 0.13.0 binaries were measured: the release workflow's dry-run build of the release source (`48e1aa1`, the same Rust code as the tag) and the published app's (`076d4ded…`). Medians; the last column is the paired difference from 0.12.0 with its standard error, then the control's.
+
+| Measure | 0.12.0 | control | 0.13.0 | 0.13.0 − 0.12.0; control − 0.12.0 |
+|---|---:|---:|---:|---|
+| No cap, wall, published app (10 rounds) | 3.22 s | 3.08 s | 3.11 s | −0.11 s (0.09); −0.05 s (0.09) |
+| No cap, wall, dry-run build (12 rounds) | 3.46 s | 3.31 s | 3.37 s | −0.12 s (0.10); −0.21 s (0.09) |
+| 2 MB/s per connection, published app (8 rounds) | 7.15 s | 7.16 s | 7.17 s | +0.05 s (0.02); +0.01 s (0.01) |
+| 2 MB/s per connection, published app again (12 rounds) | 7.14 s | 7.14 s | 7.14 s | +0.01 s (0.02); −0.00 s (0.01) |
+| 2 MB/s per connection, dry-run build (8 rounds) | 7.15 s | 7.19 s | 7.16 s | +0.02 s (0.05); −0.00 s (0.03) |
+| `--version`, published app (60 rounds) | 16.5 ms | 16.9 ms | 16.8 ms | +0.24 ms (0.08); +0.23 ms (0.09) |
+
+No run in any series had a failed request or saved wrong bytes. Peak memory footprint of the downloading process, no cap: 25.6 to 28.3 MiB (0.12.0), 25.4 to 27.6 MiB (control), 25.8 to 27.7 MiB (published 0.13.0).
+
+More, on the dry-run build:
+- From the command's start to its first request for the file: 0.699 s, 0.695 s and 0.699 s (0.12.0, control, 0.13.0; the yt-dlp version check comes first). The first byte of the file follows 1 ms later in all three. CPU time, user plus system: 1.520 s, 1.525 s and 1.505 s (10 rounds).
+- Error recovery: with one connection dropped once, 1 MiB into a segment, all 24 runs retried and saved the right bytes; wall 3.85 s, 3.54 s and 3.63 s (8 rounds).
+- The packaged window, in a temporary profile (4 rounds each, `0.12.0` then `0.13.0`): from start to its bridge port answering 1.29 to 1.38 s and 1.31 to 1.39 s; a download sent to the queue was accepted in 11 to 17 ms and 12 to 13 ms; 40 MiB through the queue took 0.46 to 0.70 s and 0.50 to 0.60 s; a quit during a yt-dlp download took 0.11 to 0.12 s for both, and neither left a helper process.
+- Queue commands, timed inside the queue's own tests on the release source (a debug test build, 5 runs each, with a tree of helper processes running): Pause 10.6 to 14.8 ms, Cancel 12.5 to 14.5 ms, Remove 12.1 to 14.5 ms. Pause while ffmpeg was writing took 0.4 to 11.1 ms, Cancel right after Resume 2.2 to 15.8 ms, and one Pause with the real yt-dlp and ffmpeg converting took 12.9 ms. There is no 0.12.0 figure beside these.
+
+**Reading.** No difference from 0.12.0 is larger than what the control, the same 0.12.0 binary, shows against itself: nothing here is a regression, and nothing is an improvement. The first capped series on the published app gave +0.05 s (standard error 0.02 s) with one 7.36 s run in its first round; the 12 rounds run after it gave +0.01 s (0.02 s).
+
+**Not measured.** Pause and Cancel pressed in the packaged window (a script can't press a button without macOS's Accessibility permission), real networks, other file sizes, Apple Silicon. Nothing was compared with another download manager.
+
 ## Measurement rule (learned 2026-11-28)
 
 Checkouts with identical `Cargo.toml`/`Cargo.lock` that share a target directory can reuse each other's binary (Cargo reports `Fresh`). Before an A/B build, remove `target/<profile>/deps/rustloader-*` and `target/<profile>/.fingerprint/rustloader-*`. Then confirm `Compiling rustloader` for each checkout and that the binary hashes differ.

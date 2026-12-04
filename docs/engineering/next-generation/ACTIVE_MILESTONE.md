@@ -1,6 +1,6 @@
 # Active milestone — UX redesign mission (2026-12-01), on top of roadmap M1
 
-**macOS mission M1 (owner request 2026-12-03): DONE on dev (2026-12-04).** macOS foundation, security, reliability and a verified candidate; this "M1" is that mission's first milestone, not the roadmap's M1 below. Record: `M1_LEDGER.md`. Candidate: `RELEASE_CANDIDATE.md` (`Rustloader-0.12.0-dev-a533930.dmg`: built and checked, not installed, not signed, not released). No milestone is active now: the next one is the owner's choice, and `NEXT_SESSION_HANDOFF.md` has a recommendation.
+**macOS mission M1 (owner request 2026-12-03): DONE, and released as v0.13.0 (2026-12-04).** macOS foundation, security and reliability; this "M1" is that mission's first milestone, not the roadmap's M1 below. Record: `M1_LEDGER.md`; the release: `CURRENT_STATE.md`. The candidate built before the release (`Rustloader-0.12.0-dev-a533930.dmg`, `RELEASE_CANDIDATE.md`) is superseded by it. No milestone is active now: the next one is the owner's choice, and `NEXT_SESSION_HANDOFF.md` lists what is open.
 
 **Released (2026-12-03):** everything below shipped in v0.12.0 (tag `v0.12.0` at `main` `2246530`). No next milestone is chosen yet; post-release follow-ups are in `NEXT_SESSION_HANDOFF.md`, and post-release changes go under `CHANGELOG.md` [Unreleased].
 

@@ -4,7 +4,7 @@
 - M5a is done: truthful status and diagnostics.
 - M5b is done on macOS: updating the video engine (`src/utils/engine_update.rs`). On Windows and Linux the release archives contain only Rustloader, which uses the yt-dlp installed on the system (v0.12.0 was the last release with those archives).
 - The update experience is done: plain-language states, a launch check for the download component, Update Now on New Download, and signed checksums (DEC-19).
-- After 0.12.0 (2026-12-04, not released): one Rustloader runs per data folder (invariant I-14), and each launch clears what a cut-short install left (see "Known limits").
+- Since 0.13.0 (2026-12-04): one Rustloader runs per data folder (invariant I-14), and each launch clears what a cut-short install left (see "Known limits").
 
 ## The update experience (2026-12-02)
 
