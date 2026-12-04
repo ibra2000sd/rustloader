@@ -3328,11 +3328,13 @@ mod tests {
         assert_refused_before_writing(1 << 50).await;
     }
 
+    /// Only that macOS answers with a number: it can be wrong, even 0, on a
+    /// volume with room (`larger_free`).
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_reports_capacity_for_important_usage() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        assert!(important_usage_capacity(tmp.path()).is_some_and(|bytes| bytes > 0));
+        assert!(important_usage_capacity(tmp.path()).is_some());
     }
 
     fn write_stub_part(path: &Path, data: &[u8]) {
