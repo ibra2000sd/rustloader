@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Not released. These changes are on the development branch after 0.12.0.
+### Planned
+- Browser integration next phases: per-task download-stage cookies,
+  Firefox/Edge packaging and store submission (see
+  `docs/browser-integration-design.md`)
+
+---
+
+## [0.13.0] - 2026-12-04
+
+The first release for macOS only. Downloads are checked more strictly,
+Pause, Cancel and Quit stop what they should, and the app comes with the
+licences of its parts and the source of its GPL tools. It includes every fix
+from 0.12.0.
 
 ### Changed
 - **macOS only.** Rustloader is now developed and released for macOS, on
@@ -20,8 +32,14 @@ Not released. These changes are on the development branch after 0.12.0.
   log and browser connection.
 - The macOS app needs macOS 12 or newer. The tools inside it always did; the
   app now says so itself.
-- The macOS app lists the licences of the tools inside it
-  (`THIRD-PARTY-NOTICES.txt`). Its yt-dlp and ffmpeg builds are GPLv3+.
+- The macOS app carries licences with it: Rustloader's own, the ones the
+  Rust crates compiled into it ship, and those of the bundled tools
+  (`THIRD-PARTY-NOTICES.txt`). Its yt-dlp and ffmpeg builds are GPLv3+:
+  their source code is offered as two archives on the release page, beside
+  the `.dmg`. The command-line archives carry the licences too.
+- The `.dmg` is built by the release workflow on GitHub, from the tag, and
+  checked there on an Apple Silicon and an Intel runner before the draft
+  release is made. Until 0.12.0 it was built on the maintainer's Mac.
 
 ### 🔒 Security
 - A partial reply from a server is checked before any of it is written:
@@ -67,17 +85,20 @@ Not released. These changes are on the development branch after 0.12.0.
 - A damaged resume record starts the download over instead of trusting it.
 
 ### 🐛 Fixed
+- A conversion that Pause or Quit stopped part-way (to MP3 or another audio
+  format, or to another container) is done again on Resume. Before, the cut
+  file could be saved to the library as the finished download.
+- A line from the video engine with a `%` after text that isn't plain Latin
+  letters (an address with Arabic in it, say) no longer stops the app.
+- A download list whose last entry was cut off mid-write (a crash, a power
+  cut) is read up to that entry. Before, a title cut inside a letter made
+  the whole list come up empty at every launch.
 - A download that can't be saved because its folder can't be written, or the
   disk is full, says so, instead of "Unable to process this URL".
 - A start that fails no longer ends another link's pending start.
 - Open File, Show in Folder and Download Update no longer freeze the window
   while the system opens them, and give up after five minutes if it never
   answers.
-
-### Planned
-- Browser integration next phases: per-task download-stage cookies,
-  Firefox/Edge packaging and store submission (see
-  `docs/browser-integration-design.md`)
 
 ---
 
@@ -669,7 +690,8 @@ top of 0.8.0, plus authenticated-site support.
 
 ---
 
-[Unreleased]: https://github.com/ibra2000sd/rustloader/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ibra2000sd/rustloader/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/ibra2000sd/rustloader/compare/v0.12.0...v0.13.0
 [0.9.0]: https://github.com/ibra2000sd/rustloader/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/ibra2000sd/rustloader/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/ibra2000sd/rustloader/compare/v0.7.0...v0.8.0

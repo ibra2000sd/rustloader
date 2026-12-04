@@ -9,7 +9,12 @@
 //! downloaded once, with the tools in `RUSTLOADER_REAL_TOOLS`:
 //!
 //! `RUSTLOADER_REAL_TOOLS=<app>/Contents/Resources/bin \
-//!  cargo run --example window_shots -- <out-dir> <video-url>`
+//!  cargo run --example window_shots -- <out-dir> <video-url> [slow-file-url]`
+//!
+//! The video is short and finishes before its row can be captured in
+//! progress. With `slow-file-url` (a file served slowly, for instance by
+//! `tools/local-ci/http_fixture.py --cap`), that file is queued last and its
+//! row is captured while it downloads, in both themes.
 //!
 //! Unix only: on Windows the data folder doesn't follow `HOME`.
 
@@ -27,9 +32,10 @@ fn main() -> iced::Result {
     }
     let mut args = std::env::args().skip(1);
     let (Some(out), Some(url)) = (args.next(), args.next()) else {
-        eprintln!("usage: window_shots <out-dir> <video-url>");
+        eprintln!("usage: window_shots <out-dir> <video-url> [slow-file-url]");
         std::process::exit(2);
     };
+    let slow = args.next();
     let tools = std::env::var("RUSTLOADER_REAL_TOOLS")
         .ok()
         .and_then(|t| std::fs::canonicalize(t).ok())
@@ -54,7 +60,7 @@ fn main() -> iced::Result {
     std::fs::create_dir_all(&out).expect("output folder");
 
     let result = Shots::run(iced::Settings {
-        flags: (out, url),
+        flags: (out, url, slow),
         window: window::Settings {
             size: Size::new(900.0, 600.0),
             min_size: Some(Size::new(800.0, 500.0)),
@@ -108,7 +114,7 @@ enum Msg {
     Saved(&'static str, window::Screenshot),
 }
 
-fn script(url: &str) -> VecDeque<Step> {
+fn script(url: &str, slow: Option<&str>) -> VecDeque<Step> {
     use Step::*;
     let check = |url: &str| {
         [
@@ -217,8 +223,28 @@ fn script(url: &str) -> VecDeque<Step> {
         settle(),
         Shot("23-settings-updates-available-dark"),
         Wait(Duration::from_secs(1)),
-        Close,
     ]);
+    if let Some(slow) = slow {
+        s.extend([Send(Message::SwitchToMain), Send(Message::ClearUrlInput)]);
+        s.extend(check(slow));
+        s.extend([
+            Until("ExtractionCompleted", Duration::from_secs(60)),
+            settle(),
+            Send(Message::DownloadButtonPressed),
+            Until("DownloadStarted", Duration::from_secs(60)),
+            Send(Message::SwitchToQueue),
+            Wait(Duration::from_secs(4)),
+            Shot("24-queue-downloading-dark"),
+            Send(Message::AppearanceChanged(true)),
+            Wait(Duration::from_secs(3)),
+            Shot("25-queue-downloading-light"),
+            Resize(800.0, 500.0),
+            Wait(Duration::from_secs(2)),
+            Shot("26-queue-downloading-light-800x500"),
+            Wait(Duration::from_secs(1)),
+        ]);
+    }
+    s.push(Close);
     s.into()
 }
 
@@ -226,15 +252,15 @@ impl Application for Shots {
     type Executor = iced::executor::Default;
     type Message = Msg;
     type Theme = Theme;
-    type Flags = (PathBuf, String);
+    type Flags = (PathBuf, String, Option<String>);
 
-    fn new((out, url): Self::Flags) -> (Self, Command<Msg>) {
+    fn new((out, url, slow): Self::Flags) -> (Self, Command<Msg>) {
         // The returned command is the launch update check: not wanted here.
         let (app, _update_check) = RustloaderApp::new(Vec::new());
         let shots = Shots {
             app,
             out,
-            steps: script(&url),
+            steps: script(&url, slow.as_deref()),
             seen: Vec::new(),
             started: Instant::now(),
             last_send: 0,

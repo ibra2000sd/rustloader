@@ -26,9 +26,23 @@ for f in "$EXE" "$BIN/yt-dlp_dir/yt-dlp_macos" "$BIN/deno" "$BIN/ffmpeg" "$BIN/f
   step "universal: ${f#"$APP"/}" "$(echo "$info" | grep -q x86_64 && echo "$info" | grep -q arm64 && echo PASS || echo "FAIL ($info)")"
 done
 
-# The bundled tools' licences travel with them.
+# No slice needs a newer macOS than the app says it does.
+min=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist" 2>/dev/null)
+minos() { otool -l -arch "$2" "$1" | awk '/LC_BUILD_VERSION/{b=1} /LC_VERSION_MIN_MACOSX/{v=1} b&&$1=="minos"{print $2; exit} v&&$1=="version"{print $2; exit}'; }
+worst=$(for f in "$EXE" "$BIN/yt-dlp_dir/yt-dlp_macos" "$BIN/deno" "$BIN/ffmpeg" "$BIN/ffprobe"; do minos "$f" x86_64; minos "$f" arm64; done | sort -V | tail -1)
+newest=$(printf '%s\n' "$worst" "$min" | sort -V | tail -1)
+step "minimum macOS ${min:-?}" "$([ -n "$min" ] && [ -n "$worst" ] && [ "$newest" = "$min" ] && echo "PASS (binaries need $worst)" || echo "FAIL (a binary needs ${worst:-?})")"
+
+# The licences travel with the app, and the notices say where the GPL
+# tools' source is.
 R="$APP/Contents/Resources"
-step "third-party notices" "$([ -s "$R/THIRD-PARTY-NOTICES.txt" ] && grep -q 'Version 3, 29 June 2007' "$R/GPL-3.0.txt" 2>/dev/null && echo PASS || echo FAIL)"
+ok=yes
+for f in LICENSE.txt THIRD-PARTY-NOTICES.txt RUST-CRATES-LICENSES.txt deno-LICENSE.txt; do [ -s "$R/$f" ] || ok="no ($f)"; done
+grep -q 'Version 3, 29 June 2007' "$R/GPL-3.0.txt" 2>/dev/null || ok="no (GPL-3.0.txt)"
+for tool in yt-dlp ffmpeg; do
+  grep -q "releases/download/v$plist/$tool-.*-source.tar" "$R/THIRD-PARTY-NOTICES.txt" 2>/dev/null || ok="no (where the source of $tool is)"
+done
+step "licences and source addresses" "$([ "$ok" = yes ] && echo PASS || echo "FAIL: $ok")"
 
 # The bundled tools answer under Finder's PATH.
 H=$(fakehome tools)

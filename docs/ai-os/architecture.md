@@ -155,6 +155,9 @@ resume work (see backlog `F-DL-003`).
 CI: `cargo test --all`, `cargo clippy --all-targets --all-features -- -D
 warnings`, `cargo fmt --all -- --check`, `cargo audit`. macOS (Apple Silicon
 and Intel runners) is the gate; ubuntu and Windows run as a non-blocking
-portability check. The release workflow builds the two macOS binaries only
-(v0.12.0 was the last release with Windows and Linux archives); the `.app`,
-which bundles yt-dlp, is built locally by `scripts/build-macos-app.sh`.
+portability check. The release workflow builds macOS files only (v0.12.0 was
+the last release with Windows and Linux archives): the two command-line
+binaries, and the universal `.app` and `.dmg`, which bundle yt-dlp, ffmpeg
+and deno, with `scripts/build-macos-app.sh`. `tools/local-ci/check-bundle.sh`
+checks the app on an Apple Silicon and an Intel runner before the draft
+release is made (`RELEASING.md`).

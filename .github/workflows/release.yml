@@ -43,8 +43,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
           
       - name: Build release binary
@@ -53,10 +54,13 @@ jobs:
       - name: Strip binary
         run: strip target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
 
+      # The binary with its licence and those of the crates compiled into it.
       - name: Create archive
         run: |
-          cd target/${{ matrix.target }}/release
-          tar -czf ../../../${{ matrix.asset_name }}.tar.gz ${{ matrix.artifact_name }}
+          python3 scripts/crate-licenses.py THIRD-PARTY-LICENSES.txt
+          tar -czf ${{ matrix.asset_name }}.tar.gz \
+            -C target/${{ matrix.target }}/release ${{ matrix.artifact_name }} \
+            -C "$GITHUB_WORKSPACE" LICENSE THIRD-PARTY-LICENSES.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -64,9 +68,69 @@ jobs:
           name: ${{ matrix.asset_name }}
           path: ${{ matrix.asset_name }}.tar.gz
 
+  # The app people install: the universal Rustloader.app with its bundled
+  # tools, as a .dmg, built by the same script a maintainer would run and
+  # checked where it was built (Apple Silicon). A run started by hand from a
+  # branch builds and checks a development .dmg and makes no release.
+  app:
+    name: Build Rustloader.app and the .dmg
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: stable
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Build the universal app and the .dmg
+        run: scripts/build-macos-app.sh
+
+      - name: Check the app (Apple Silicon)
+        run: tools/local-ci/check-bundle.sh dist/Rustloader.app
+
+      - name: Upload the .dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustloader-macos-dmg
+          path: |
+            dist/Rustloader-*.dmg
+            dist/bundled-tools-*.sha256
+          compression-level: 0
+          if-no-files-found: error
+
+  # The same .dmg, opened and run on an Intel Mac.
+  app-intel:
+    name: Check the .dmg (Intel)
+    needs: app
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the .dmg
+        uses: actions/download-artifact@v4
+        with:
+          name: rustloader-macos-dmg
+          path: dmg
+
+      - name: Check the app inside the .dmg
+        run: |
+          hdiutil verify dmg/Rustloader-*.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/rustloader-dmg" dmg/Rustloader-*.dmg
+          tools/local-ci/check-bundle.sh "$RUNNER_TEMP/rustloader-dmg/Rustloader.app"
+
   release:
     name: Publish Release
-    needs: build
+    needs: [build, app, app-intel]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
@@ -98,21 +162,24 @@ jobs:
         run: |
           # Plain file names, as people download them, so
           # `sha256sum -c SHA256SUMS.txt` works on the downloaded files.
-          for f in */rustloader-*.tar.gz rustloader-chrome-extension-*.zip; do
+          for f in */rustloader-*.tar.gz */Rustloader-*.dmg rustloader-chrome-extension-*.zip; do
             (cd "$(dirname "$f")" && sha256sum "$(basename "$f")")
           done > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        # v1, by commit: this job holds the write token.
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844
         with:
           files: |
             */rustloader-*.tar.gz
+            */Rustloader-*.dmg
             rustloader-chrome-extension-*.zip
             SHA256SUMS.txt
           generate_release_notes: true
-          # A tag makes a draft, never a public release: the maintainer adds the
-          # macOS .dmg and its checksum, reviews the notes, and publishes it.
+          # A tag makes a draft, never a public release: the maintainer checks
+          # the files, adds the bundled tools' source archives, reviews the
+          # notes, and publishes it.
           draft: true
           # Hyphenated tags (v0.9.0-rc.1, v1.0.0-beta) publish as pre-releases,
           # which GitHub never marks "Latest"; clean tags publish as full releases.

@@ -191,11 +191,19 @@ ln -s "yt-dlp_dir/yt-dlp_macos" "$APP/Contents/Resources/bin/yt-dlp"
 cp "$UNI/ffmpeg" "$UNI/ffprobe" "$UNI/deno" "$APP/Contents/Resources/bin/"
 cp assets/icons/AppIcon.icns "$APP/Contents/Resources/"
 
-# The bundled tools are other projects' programs under their own licences;
-# two of these builds are GPL. Say so inside the app, with the licence text.
+# Licences travel with the app: Rustloader's own, those of the Rust crates
+# compiled into it, and those of the bundled tools, which are other
+# projects' programs. Two of the tools are GPL builds: the notices say where
+# their source is (the release's source archives, scripts/bundled-tools-source.py).
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp assets/licenses/GPL-3.0.txt "$APP/Contents/Resources/GPL-3.0.txt"
+cp assets/licenses/deno-LICENSE.txt "$APP/Contents/Resources/deno-LICENSE.txt"
+python3 scripts/crate-licenses.py "$APP/Contents/Resources/RUST-CRATES-LICENSES.txt"
+SOURCES="https://github.com/ibra2000sd/rustloader/releases/download/v$VERSION"
 cat > "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt" << EOF
-Rustloader $VERSION is MIT licensed (https://github.com/ibra2000sd/rustloader).
+Rustloader $VERSION is MIT licensed (https://github.com/ibra2000sd/rustloader):
+LICENSE.txt beside this file. The Rust crates compiled into it, with their
+licences, are listed in RUST-CRATES-LICENSES.txt.
 
 Contents/Resources/bin holds separate programs from other projects, which
 Rustloader starts as its helpers. They are not part of Rustloader and keep
@@ -207,19 +215,25 @@ yt-dlp $YTDLP_VERSION (official macOS build, unmodified)
   includes GPLv3+ licensed code, so as a whole it is licensed under the
   GNU General Public License, version 3 or later. Its components and their
   licences: bin/yt-dlp_dir/_internal/THIRD_PARTY_LICENSES.txt
+  Source: $SOURCES/yt-dlp-$YTDLP_VERSION-source.tar
 
-ffmpeg and ffprobe $FFMPEG_VERSION (the Intel and Apple Silicon builds from
-https://ffmpeg.martin-riedl.de, joined into one file each, otherwise unmodified)
+ffmpeg and ffprobe $FFMPEG_VERSION (the Intel build $FFMPEG_BUILD_amd64 and the
+Apple Silicon build $FFMPEG_BUILD_arm64 from https://ffmpeg.martin-riedl.de,
+joined into one file each, otherwise unmodified)
   Built with --enable-gpl --enable-version3: licensed under the GNU General
-  Public License, version 3 or later. Source: https://ffmpeg.org/download.html
-  The build's configuration and libraries are printed by: bin/ffmpeg -version
+  Public License, version 3 or later. The build's configuration and
+  libraries are printed by: bin/ffmpeg -version
+  Source: $SOURCES/ffmpeg-$FFMPEG_VERSION-source.tar
 
 deno $DENO_VERSION (the official Intel and Apple Silicon builds, joined into one
 file, otherwise unmodified)
   https://github.com/denoland/deno/releases/tag/v$DENO_VERSION
-  MIT licensed.
+  MIT licensed: deno-LICENSE.txt beside this file.
 
-The GNU General Public License, version 3, is in GPL-3.0.txt beside this file.
+The GNU General Public License, version 3, is in GPL-3.0.txt beside this
+file. The two source archives are files of the Rustloader $VERSION release,
+beside the .dmg this app came in. The README.txt inside each says what it
+holds, where each part came from, and what it leaves out.
 EOF
 chmod +x "$APP/Contents/MacOS/Rustloader" "$APP/Contents/Resources/bin/"*
 

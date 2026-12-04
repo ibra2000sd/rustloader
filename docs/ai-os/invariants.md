@@ -47,7 +47,10 @@ This ordering is the documented deadlock-avoidance contract (roadmap v0.4).
 ## I-6 — Event log is append-only and corruption-tolerant
 `queue/events.rs` is JSONL append-only; `rehydrate()` must skip malformed lines
 and continue. Previously-`Started` tasks rehydrate as `Paused` (no auto-blast on
-restart). Don't introduce in-place rewrites of the log.
+restart). Don't introduce in-place rewrites of the log. A last line that a
+crash cut short, even inside a character, is one malformed line: the log is
+read as bytes, and opening it ends an unfinished last line before anything is
+appended.
 
 ## I-7 — Cookie args come from one place
 yt-dlp cookie flags are produced only by `CookieConfig` and applied identically to
@@ -69,13 +72,18 @@ Two of the bundled builds are GPLv3+ (checked 2026-12-04): yt-dlp's
 PyInstaller build, by its README's Licensing section, and the ffmpeg/ffprobe
 build, configured `--enable-gpl --enable-version3`. This text used to say no
 GPL binary is bundled; that was the intent of ADR 0002, not what every release
-since the first `.dmg` has shipped. The bundle therefore carries
-`THIRD-PARTY-NOTICES.txt` and `GPL-3.0.txt` (`scripts/build-macos-app.sh`;
-`tools/local-ci/check-bundle.sh` fails without them). Whether to keep
-bundling GPL builds, and what else redistributing them requires, is the
-maintainer's decision (BLK-5 in
-`docs/engineering/next-generation/BLOCKERS_AND_DECISIONS.md`). A new bundled
-tool gets an entry in the notices. See
+since the first `.dmg` has shipped. From v0.13.0 the redistribution is meant
+to follow the licence's terms (DEC-28 in
+`docs/engineering/next-generation/BLOCKERS_AND_DECISIONS.md`; no lawyer has
+reviewed it): the bundle
+carries `THIRD-PARTY-NOTICES.txt`, `GPL-3.0.txt`, deno's licence and the
+licences of the Rust crates compiled into Rustloader
+(`scripts/build-macos-app.sh`; `tools/local-ci/check-bundle.sh` fails without
+them), and each release offers the source of the two GPL builds as files
+beside the `.dmg` (`scripts/bundled-tools-source.py`, `RELEASING.md`). A
+release whose `.dmg` is published without those two archives breaks this
+invariant. A new bundled tool, or a changed pin of one, gets its entry in the
+notices and, when it is GPL, its source archive. See
 [`adr/0002-external-subprocess-no-gpl-bundling.md`](adr/0002-external-subprocess-no-gpl-bundling.md).
 
 ## I-10 — CI is the gate, on macOS
