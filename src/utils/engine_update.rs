@@ -505,6 +505,45 @@ async fn prune(root: &Path, keep: &[Option<&str>]) {
     }
 }
 
+/// How long an install's files must have sat untouched before they count as
+/// left behind. An install finishes or fails within minutes.
+const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Remove what an install that was cut short (a crash, a forced quit) left
+/// under `root`: its staging folder, its download and a half-written
+/// pointer. For the process holding the one-window lock, at startup.
+pub fn sweep_leftovers(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let ours = name.starts_with(".staging-")
+            || name.starts_with(".download-")
+            || name == ".current.tmp";
+        // The lock doesn't rule out an install in another process: 0.12.0
+        // and older never take it. What was written lately may be in use.
+        let settled = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= LEFTOVER_AGE);
+        if !ours || !settled {
+            continue;
+        }
+        let removed = if name.starts_with(".staging-") {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            tracing::warn!("Could not remove the leftover {}: {e}", path.display());
+        }
+    }
+}
+
 /// From the next launch, use the engine bundled with Rustloader.
 pub fn use_bundled(root: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(root.join("current")) {
@@ -516,6 +555,54 @@ pub fn use_bundled(root: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_a_cut_short_install_left_is_swept() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::create_dir_all(root.join(".staging-2099.01.02/bin")).unwrap();
+        std::fs::write(root.join(".staging-2099.01.02/bin/yt-dlp"), "half").unwrap();
+        std::fs::write(root.join(".download-2099.01.02.zip"), "half").unwrap();
+        std::fs::write(root.join(".current.tmp"), "2099.01.02").unwrap();
+        std::fs::create_dir_all(root.join("2099.01.01/bin")).unwrap();
+        std::fs::write(root.join("current"), "2099.01.01").unwrap();
+        std::fs::write(root.join("notes.txt"), "not ours").unwrap();
+        // What another copy of the app may be installing right now.
+        std::fs::create_dir(root.join(".staging-2099.01.03")).unwrap();
+        std::fs::write(root.join(".download-2099.01.03.zip"), "arriving").unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * LEFTOVER_AGE;
+        for name in [
+            ".staging-2099.01.02",
+            ".download-2099.01.02.zip",
+            ".current.tmp",
+            "2099.01.01",
+            "current",
+            "notes.txt",
+        ] {
+            let entry = std::fs::File::open(root.join(name)).unwrap();
+            entry.set_modified(long_ago).unwrap();
+        }
+
+        sweep_leftovers(root);
+
+        let mut left: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".download-2099.01.03.zip",
+                ".staging-2099.01.03",
+                "2099.01.01",
+                "current",
+                "notes.txt"
+            ]
+        );
+        // A folder that isn't there is nothing to sweep.
+        sweep_leftovers(&root.join("missing"));
+    }
 
     #[test]
     fn versions_are_dates() {

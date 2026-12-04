@@ -21,12 +21,46 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
-/// Hard safety ceiling on the *total* wall-clock time a single segment may
-/// spend retrying, regardless of how much forward progress it keeps making.
-/// Without this, a host that serves a trickle of bytes and then drops the
-/// connection forever (repeating on every retry) would let a
-/// progress-resets-the-budget retry loop run indefinitely. This bounds it.
+/// Hard safety ceiling on the wall-clock time a single segment may spend
+/// failing without real progress (see [`failing_for`]). Without this, a host
+/// that serves a trickle of bytes and then drops the connection forever
+/// (repeating on every retry) would let a progress-resets-the-budget retry
+/// loop run indefinitely. This bounds it.
 const MAX_SEGMENT_RETRY_WALL_CLOCK: Duration = Duration::from_secs(300);
+
+/// Failed attempts that together added this much start the ceiling's clock
+/// again.
+const RETRY_CLOCK_RESET_BYTES: u64 = 1024 * 1024;
+
+/// How long a segment's attempts have been failing without real progress,
+/// for [`MAX_SEGMENT_RETRY_WALL_CLOCK`]. The clock starts at the first
+/// failure, not with the segment, so a reset late in a long transfer is
+/// retried like an early one; and it starts again once
+/// [`RETRY_CLOCK_RESET_BYTES`] more are written, so a connection that keeps
+/// dropping but keeps delivering finishes.
+fn failing_for(clock: &mut Option<(Instant, u64)>, now: Instant, written: u64) -> Duration {
+    match *clock {
+        Some((since, at)) if written.saturating_sub(at) < RETRY_CLOCK_RESET_BYTES => {
+            now.duration_since(since)
+        }
+        _ => {
+            *clock = Some((now, written));
+            Duration::ZERO
+        }
+    }
+}
+
+/// A local file error that stays until the user does something: a full disk
+/// or quota, missing permission, a read-only volume, a file that is gone.
+/// Others (too many open files, a network volume's hiccup) are retried like
+/// a dropped connection.
+fn lasting(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        StorageFull | QuotaExceeded | PermissionDenied | ReadOnlyFilesystem | NotFound
+    )
+}
 
 /// The longest server-requested wait honoured before a retry (AUD-03). A
 /// longer `Retry-After` fails the segment instead of retrying early.
@@ -111,6 +145,9 @@ pub struct SegmentTarget {
     /// Bytes of this segment already in `file`. Raised only after they are
     /// written, so a resume never trusts bytes that never arrived.
     pub written: Arc<AtomicU64>,
+    /// The whole download's length, as probed: a reply describing a file of
+    /// another length is not this download's.
+    pub total: u64,
 }
 
 impl SegmentTarget {
@@ -151,25 +188,88 @@ async fn write_at(file: &Arc<std::fs::File>, buf: Vec<u8>, offset: u64) -> Resul
     .map_err(Into::into)
 }
 
-/// If a `206` response carries a `Content-Range` header, confirm its start
-/// offset matches the byte we asked to resume from. Servers aren't required
-/// to send this header on a `206` (the existing test server doesn't), so its
-/// absence is not itself a failure — this only catches a proxy that sends
-/// `206` but actually started the body from a different offset than the one
-/// requested.
-fn content_range_start_ok(response: &reqwest::Response, expected_start: u64) -> bool {
-    let Some(value) = response.headers().get(reqwest::header::CONTENT_RANGE) else {
-        return true;
+/// A `206`'s `Content-Range` (RFC 9110 section 14.4): the first and last
+/// byte it carries and the file's length, `None` for `*`. `None` when the
+/// value isn't a byte range a `206` can carry.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, complete) = rest.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    // Digits only: `parse` alone would take "+5".
+    let number = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
     };
-    let Ok(value) = value.to_str() else {
-        return false;
+    let (first, last) = (number(first)?, number(last)?);
+    let complete = match complete.trim() {
+        "*" => None,
+        length => Some(number(length)?),
     };
-    // Format: "bytes <start>-<end>/<total>".
-    value
-        .strip_prefix("bytes ")
-        .and_then(|rest| rest.split('-').next())
-        .and_then(|start| start.trim().parse::<u64>().ok())
-        .is_some_and(|start| start == expected_start)
+    (first <= last && complete.is_none_or(|length| last < length))
+        .then_some((first, last, complete))
+}
+
+/// What a reply to `Range: bytes=<start>-<end>` means for the bytes at
+/// `start` of a file `total` bytes long.
+#[derive(Debug, PartialEq)]
+enum RangeReply {
+    /// Its body belongs at `start`.
+    Usable,
+    /// The whole file from byte 0, where a later byte was asked for.
+    Ignored,
+    /// The server now has a file of another length.
+    Changed,
+    /// Anything else: why its body must not be written.
+    Refused(String),
+}
+
+/// Checked for every reply before a byte of it is written: bytes placed at
+/// the wrong offset would end up in a finished file that looks whole.
+fn range_reply(
+    status: reqwest::StatusCode,
+    content_range: Option<&reqwest::header::HeaderValue>,
+    content_length: Option<u64>,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> RangeReply {
+    if status == reqwest::StatusCode::OK {
+        // The whole file from byte 0. Used only where that is what was asked
+        // for and the reply says it is that long: another version, or an
+        // error page sent as `200`, would otherwise become the file's start.
+        return match (start, content_length) {
+            (0, Some(length)) if end + 1 == total && length == total => RangeReply::Usable,
+            (0, _) => RangeReply::Refused(format!(
+                "the server sent a whole reply ({} bytes), not bytes 0-{end} of {total}",
+                content_length.map_or("unknown".to_string(), |length| length.to_string())
+            )),
+            _ => RangeReply::Ignored,
+        };
+    }
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return RangeReply::Refused(format!("HTTP error: {status}"));
+    }
+    let Some(value) = content_range else {
+        // A `206` must say which bytes it carries (RFC 9110 section 15.3.7),
+        // and this server did when it was probed.
+        return RangeReply::Refused("the reply doesn't say which bytes it carries".to_string());
+    };
+    match value.to_str().ok().and_then(parse_content_range) {
+        None => RangeReply::Refused("the reply's Content-Range can't be read".to_string()),
+        Some((_, _, Some(length))) if length != total => RangeReply::Changed,
+        Some((first, _, _)) if first != start => RangeReply::Refused(format!(
+            "the reply starts at byte {first}, not the {start} asked for"
+        )),
+        Some((_, last, _)) if last > end => RangeReply::Refused(format!(
+            "the reply runs to byte {last}, past the {end} asked for"
+        )),
+        Some(_) => RangeReply::Usable,
+    }
 }
 
 /// Segment information
@@ -200,7 +300,7 @@ pub async fn download_segment(
     if_range: Option<&str>,
 ) -> Result<()> {
     let mut attempts = 0usize;
-    let overall_start = Instant::now();
+    let mut failing: Option<(Instant, u64)> = None;
     let mut last_bytes = target.written();
 
     loop {
@@ -208,12 +308,16 @@ pub async fn download_segment(
             Ok(()) => return Ok(()),
             // Retrying fetches the same new version again.
             Err(e) if e.is::<RemoteChanged>() => return Err(e),
+            // The download file can't be opened or written, for a reason
+            // fetching the bytes again doesn't change.
+            Err(e) if e.downcast_ref().is_some_and(lasting) => return Err(e),
             Err(e) => {
                 let bytes_now = target.written();
                 let made_progress = bytes_now > last_bytes;
                 last_bytes = bytes_now;
 
-                if overall_start.elapsed() >= MAX_SEGMENT_RETRY_WALL_CLOCK {
+                let failing_for = failing_for(&mut failing, Instant::now(), bytes_now);
+                if failing_for >= MAX_SEGMENT_RETRY_WALL_CLOCK {
                     error!(
                         "Segment {} exceeded the {}s retry wall-clock ceiling ({} bytes written): {}",
                         segment.id,
@@ -263,8 +367,8 @@ pub async fn download_segment(
                     None => retry_delay,
                 };
                 // Never sleep past the segment's overall ceiling.
-                let delay = jittered(delay)
-                    .min(MAX_SEGMENT_RETRY_WALL_CLOCK.saturating_sub(overall_start.elapsed()));
+                let delay =
+                    jittered(delay).min(MAX_SEGMENT_RETRY_WALL_CLOCK.saturating_sub(failing_for));
 
                 warn!(
                     "Segment {} download failed (attempt {}, {} bytes written so far, progress={}), retrying in {:?}: {}",
@@ -295,9 +399,9 @@ impl std::fmt::Display for RemoteChanged {
 
 impl std::error::Error for RemoteChanged {}
 
-/// Whether a `200` reply carries the same validator the range was made for
-/// (a server that ignored `Range` but still serves the same file).
-fn same_version(response: &reqwest::Response, validator: &str) -> bool {
+/// Whether a reply carries the validator the range was made for: `None` when
+/// it carries none of that kind.
+fn same_version(response: &reqwest::Response, validator: &str) -> Option<bool> {
     let header = if validator.starts_with('"') {
         reqwest::header::ETAG
     } else {
@@ -307,7 +411,7 @@ fn same_version(response: &reqwest::Response, validator: &str) -> bool {
         .headers()
         .get(header)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == validator)
+        .map(|v| v == validator)
 }
 
 /// Single attempt to download a segment
@@ -388,35 +492,54 @@ async fn download_segment_attempt(
     }
 
     if let Some(validator) = if_range {
-        if response.status() == reqwest::StatusCode::OK && !same_version(&response, validator) {
+        // A `200` is the whole current file (a server that honours `If-Range`
+        // answers a changed file that way), so it must be this version. A
+        // `206` from a server that ignores `If-Range` may be a range of a new
+        // version: it is one when it names another validator.
+        let other_version = match response.status() {
+            reqwest::StatusCode::OK => same_version(&response, validator) != Some(true),
+            reqwest::StatusCode::PARTIAL_CONTENT => {
+                same_version(&response, validator) == Some(false)
+            }
+            _ => false,
+        };
+        if other_version {
             // Nothing of the old version may be completed with the new one.
             target.written.store(0, Ordering::SeqCst);
             return Err(RemoteChanged.into());
         }
     }
 
-    if existing_bytes > 0 {
-        // Resuming a partial download is only safe if the server actually
-        // honored the Range request. A server/CDN/proxy that ignores Range
-        // and replies 200 OK with the full body would otherwise get appended
-        // onto the existing partial bytes, silently producing an oversized,
-        // corrupt part file. Require 206 Partial Content; anything else means
-        // the existing partial data can't be trusted, so discard it and let
-        // the retry loop restart this segment from scratch (the next attempt
-        // sees existing_bytes == 0 and issues a full-span request).
-        let honored = response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            && content_range_start_ok(&response, range_start);
-        if !honored {
-            let status = response.status();
+    // Nothing of a reply is written unless it is the range asked for. The
+    // bytes already here stay for the retry, except after `Ignored`.
+    match range_reply(
+        response.status(),
+        response.headers().get(reqwest::header::CONTENT_RANGE),
+        response.content_length(),
+        range_start,
+        segment.end,
+        target.total,
+    ) {
+        RangeReply::Usable => {}
+        RangeReply::Ignored => {
+            // A server/CDN/proxy that ignores Range sends the whole file
+            // from byte 0; appended here it would make a corrupt file with
+            // no error. Start the segment over: a segment that begins the
+            // file can then use such a reply, any other fails.
             target.written.store(0, Ordering::SeqCst);
             return Err(anyhow::anyhow!(
-                "Range not honored on resume (status {}, expected 206 Partial Content at byte {}); segment restarted",
-                status,
+                "Range not honored (status {}, expected 206 Partial Content at byte {}); segment restarted",
+                response.status(),
                 range_start
             ));
         }
-    } else if !response.status().is_success() {
-        return Err(anyhow::anyhow!("HTTP error: {}", response.status()));
+        RangeReply::Changed => {
+            target.written.store(0, Ordering::SeqCst);
+            return Err(RemoteChanged.into());
+        }
+        RangeReply::Refused(why) => {
+            return Err(anyhow::anyhow!("segment {}: {why}", segment.id));
+        }
     }
 
     // Continue right after the bytes already written; anything past them in
@@ -646,6 +769,7 @@ fn target_of(segment: &Segment) -> SegmentTarget {
     SegmentTarget {
         file: segment.path.clone(),
         written: Arc::new(AtomicU64::new(have)),
+        total: segment.end + 1,
     }
 }
 
@@ -775,7 +899,10 @@ mod resume_tests {
                     };
 
                     let headers = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        range_start,
+                        body.len().saturating_sub(1),
+                        body.len(),
                         total_len
                     );
                     if socket.write_all(headers.as_bytes()).await.is_err() {
@@ -840,7 +967,9 @@ mod resume_tests {
                         let total_len = body.len();
                         let send_len = drop_after.min(total_len);
                         let headers = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            total_len.saturating_sub(1),
+                            total_len,
                             total_len
                         );
                         if socket.write_all(headers.as_bytes()).await.is_err() {
@@ -1110,7 +1239,9 @@ mod resume_tests {
                     }
 
                     let headers = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        total_len.saturating_sub(1),
+                        total_len,
                         total_len
                     );
                     let _ = socket.write_all(headers.as_bytes()).await;
@@ -1582,5 +1713,511 @@ mod throttle_tests {
         );
         assert_eq!(header("soon"), None);
         assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+}
+
+/// S-2: a ranged reply is checked before any of it is written. Each test
+/// asks for the second quarter of a file and looks at exactly those bytes.
+#[cfg(test)]
+mod range_integrity_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    const TOTAL: usize = 4000;
+    const START: u64 = 1000;
+    const END: u64 = 1999;
+
+    fn body() -> Vec<u8> {
+        (0..TOTAL as u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    /// The honest reply to a request starting at `start`: the rest of the
+    /// asked range, or only its first `cut` bytes before the connection drops.
+    fn honest(start: u64, cut: Option<usize>) -> Vec<u8> {
+        let rest = &body()[start as usize..=END as usize];
+        let mut reply = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{END}/{TOTAL}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            rest.len()
+        )
+        .into_bytes();
+        reply.extend(&rest[..cut.unwrap_or(rest.len())]);
+        reply
+    }
+
+    /// `head` (status line and headers) followed by `data`.
+    fn reply(head: &str, data: &[u8]) -> Vec<u8> {
+        let mut reply = format!(
+            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        )
+        .into_bytes();
+        reply.extend(data);
+        reply
+    }
+
+    /// Answers request N with `script(N, range start)`; records the starts.
+    async fn serve(script: fn(usize, u64) -> Vec<u8>) -> (String, Arc<Mutex<Vec<u64>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}/f", listener.local_addr().expect("addr"));
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&starts);
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => req.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let start = String::from_utf8_lossy(&req)
+                    .to_ascii_lowercase()
+                    .split("range: bytes=")
+                    .nth(1)
+                    .and_then(|r| r.split('-').next()?.parse::<u64>().ok())
+                    .unwrap_or(0);
+                seen.lock().unwrap().push(start);
+                let _ = socket.write_all(&script(n, start)).await;
+                let _ = socket.flush().await;
+                n += 1;
+            }
+        });
+        (url, starts)
+    }
+
+    /// Download bytes `START..=END` into a zero-filled file of `TOTAL` bytes;
+    /// the result, and what the file then holds in that range.
+    async fn fetch(url: &str) -> (Result<()>, Vec<u8>, u64) {
+        let (result, on_disk, written) = fetch_range(url, START, END, None).await;
+        (
+            result,
+            on_disk[START as usize..=END as usize].to_vec(),
+            written,
+        )
+    }
+
+    /// The same for bytes `start..=end`, sending `if_range`; the whole file.
+    async fn fetch_range(
+        url: &str,
+        start: u64,
+        end: u64,
+        if_range: Option<&str>,
+    ) -> (Result<()>, Vec<u8>, u64) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("download");
+        std::fs::write(&file, vec![0u8; TOTAL]).expect("download file");
+        let segment = Segment {
+            id: 1,
+            start,
+            end,
+            size: end - start + 1,
+            path: tmp.path().join("unused"),
+        };
+        let target = SegmentTarget {
+            file: file.clone(),
+            written: Arc::new(AtomicU64::new(0)),
+            total: TOTAL as u64,
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let result = download_segment(
+            &Client::new(),
+            url,
+            &segment,
+            &target,
+            tx,
+            2,
+            Duration::from_millis(1),
+            if_range,
+        )
+        .await;
+        let on_disk = std::fs::read(&file).expect("download file");
+        assert_eq!(on_disk.len(), TOTAL, "the file keeps its length");
+        assert!(
+            on_disk[..start as usize].iter().all(|b| *b == 0)
+                && on_disk[end as usize + 1..].iter().all(|b| *b == 0),
+            "bytes outside the segment were written"
+        );
+        (result, on_disk, target.written())
+    }
+
+    /// An honest `206` for `start..=end`, with `extra` header lines.
+    fn ranged(start: u64, end: u64, extra: &str) -> Vec<u8> {
+        reply(
+            &format!("206 Partial Content\r\nContent-Range: bytes {start}-{end}/{TOTAL}{extra}"),
+            &body()[start as usize..=end as usize],
+        )
+    }
+
+    fn wanted() -> Vec<u8> {
+        body()[START as usize..=END as usize].to_vec()
+    }
+
+    /// Every reply that isn't the range asked for leaves the file untouched
+    /// and fails the segment, however often it is retried.
+    #[tokio::test]
+    async fn a_reply_that_is_not_the_range_asked_for_is_never_written() {
+        type Reply = fn(usize, u64) -> Vec<u8>;
+        let liars: [(&str, Reply); 8] = [
+            ("no range named", |_, _| {
+                reply("206 Partial Content", &body()[1000..2000])
+            }),
+            ("another range", |_, _| {
+                reply(
+                    "206 Partial Content\r\nContent-Range: bytes 0-999/4000",
+                    &body()[..1000],
+                )
+            }),
+            ("the whole file", |_, _| reply("200 OK", &body())),
+            ("more than asked", |_, _| {
+                reply(
+                    "206 Partial Content\r\nContent-Range: bytes 1000-2999/4000",
+                    &body()[1000..3000],
+                )
+            }),
+            ("not a range", |_, _| {
+                reply(
+                    "206 Partial Content\r\nContent-Range: bytes garbage",
+                    &body()[1000..2000],
+                )
+            }),
+            ("an unsatisfied range", |_, _| {
+                reply(
+                    "206 Partial Content\r\nContent-Range: bytes */4000",
+                    &body()[1000..2000],
+                )
+            }),
+            ("a backwards range", |_, _| {
+                reply(
+                    "206 Partial Content\r\nContent-Range: bytes 1999-1000/4000",
+                    &body()[1000..2000],
+                )
+            }),
+            ("another unit", |_, _| {
+                reply(
+                    "206 Partial Content\r\nContent-Range: items 1000-1999/4000",
+                    &body()[1000..2000],
+                )
+            }),
+        ];
+        for (what, script) in liars {
+            let (url, starts) = serve(script).await;
+            let (result, on_disk, written) = fetch(&url).await;
+            assert!(result.is_err(), "{what}: accepted");
+            assert!(on_disk.iter().all(|b| *b == 0), "{what}: written");
+            assert_eq!(written, 0, "{what}: counted as written");
+            assert_eq!(*starts.lock().unwrap(), vec![START; 3], "{what}: retries");
+        }
+    }
+
+    /// The silent-corruption case: a whole-file reply cut short, then an
+    /// honest server. The first reply's bytes used to be kept and resumed
+    /// after, leaving the start of the file inside this segment.
+    #[tokio::test]
+    async fn a_cut_whole_file_reply_cannot_be_resumed_into_a_mixed_segment() {
+        let (url, starts) = serve(|n, start| match n {
+            0 => {
+                let mut cut = reply("200 OK", &body());
+                cut.truncate(cut.len() - 3500);
+                cut
+            }
+            _ => honest(start, None),
+        })
+        .await;
+        let (result, on_disk, written) = fetch(&url).await;
+        result.expect("the honest reply completes the segment");
+        assert_eq!(on_disk, wanted(), "exactly the bytes asked for");
+        assert_eq!(written, END - START + 1);
+        assert_eq!(*starts.lock().unwrap(), vec![START, START]);
+    }
+
+    /// A file of another length is another file: stop, and don't retry.
+    #[tokio::test]
+    async fn a_reply_describing_another_file_length_stops_the_download() {
+        let (url, starts) = serve(|_, _| {
+            reply(
+                "206 Partial Content\r\nContent-Range: bytes 1000-1999/5000",
+                &body()[1000..2000],
+            )
+        })
+        .await;
+        let (result, on_disk, _) = fetch(&url).await;
+        let err = result.expect_err("another file");
+        assert!(err.is::<RemoteChanged>(), "{err:#}");
+        assert!(on_disk.iter().all(|b| *b == 0));
+        assert_eq!(starts.lock().unwrap().len(), 1, "not retried");
+    }
+
+    /// A server error while resuming keeps what is already here (it used to
+    /// start the segment over), and a short honest range is resumed.
+    #[tokio::test]
+    async fn a_server_error_while_resuming_keeps_the_bytes_already_written() {
+        let (url, starts) = serve(|n, start| match n {
+            0 => honest(start, Some(300)),
+            1 => reply("500 Internal Server Error", b""),
+            2 => reply(
+                "206 Partial Content\r\nContent-Range: bytes 1300-1499/4000",
+                &body()[1300..1500],
+            ),
+            _ => honest(start, None),
+        })
+        .await;
+        let (result, on_disk, _) = fetch(&url).await;
+        result.expect("download");
+        assert_eq!(on_disk, wanted());
+        assert_eq!(*starts.lock().unwrap(), vec![1000, 1300, 1300, 1500]);
+    }
+
+    /// A `200` is the whole file from byte 0. It may only become the file
+    /// where the whole file was asked for and the reply is that long: an
+    /// error page sent as `200`, or another version, must not start it.
+    #[tokio::test]
+    async fn a_whole_reply_is_used_only_as_the_whole_file() {
+        const LAST: u64 = TOTAL as u64 - 1;
+
+        // The file itself, in full, where all of it was asked for.
+        let (url, _) = serve(|_, _| reply("200 OK", &body())).await;
+        let (result, on_disk, _) = fetch_range(&url, 0, LAST, None).await;
+        result.expect("the whole file is the range asked for");
+        assert_eq!(on_disk, body());
+
+        // A page instead of the file, then the file: nothing of the page.
+        let (url, starts) = serve(|n, start| match n {
+            0 => reply("200 OK\r\nContent-Type: text/html", b"<html>sign in</html>"),
+            _ => ranged(start, LAST, ""),
+        })
+        .await;
+        let (result, on_disk, _) = fetch_range(&url, 0, LAST, None).await;
+        result.expect("the honest reply completes the download");
+        assert_eq!(on_disk, body(), "the page became part of the file");
+        assert_eq!(*starts.lock().unwrap(), vec![0, 0]);
+
+        // The whole file where only its first part was asked for, and a
+        // whole reply that doesn't say how long it is: neither is written.
+        type Reply = fn(usize, u64) -> Vec<u8>;
+        let refused: [(&str, u64, Reply); 2] = [
+            ("more than the part", 999, |_, _| reply("200 OK", &body())),
+            ("of unknown length", LAST, |_, _| {
+                let mut chunked =
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        .to_vec();
+                chunked.extend(format!("{TOTAL:x}\r\n").as_bytes());
+                chunked.extend(body());
+                chunked.extend(b"\r\n0\r\n\r\n");
+                chunked
+            }),
+        ];
+        for (what, end, script) in refused {
+            let (url, starts) = serve(script).await;
+            let (result, on_disk, written) = fetch_range(&url, 0, end, None).await;
+            assert!(result.is_err(), "{what}: accepted");
+            assert!(on_disk.iter().all(|b| *b == 0), "{what}: written");
+            assert_eq!(written, 0, "{what}: counted as written");
+            assert_eq!(*starts.lock().unwrap(), vec![0; 3], "{what}: retries");
+        }
+    }
+
+    /// A server that ignores `If-Range` answers a replaced file with a range
+    /// of the new one. The validator it names gives that away.
+    #[tokio::test]
+    async fn a_range_of_another_version_stops_the_download() {
+        let (url, starts) = serve(|_, start| ranged(start, END, "\r\nETag: \"v2\"")).await;
+        let (result, on_disk, written) = fetch_range(&url, START, END, Some("\"v1\"")).await;
+        let error = result.expect_err("a range of another version was accepted");
+        assert!(error.is::<RemoteChanged>(), "{error:#}");
+        assert!(on_disk.iter().all(|b| *b == 0), "its bytes were written");
+        assert_eq!(written, 0);
+        assert_eq!(starts.lock().unwrap().len(), 1, "it was asked for again");
+
+        // The same version, and a reply that names none, are used.
+        for extra in ["\r\nETag: \"v1\"", ""] {
+            let script: fn(usize, u64) -> Vec<u8> = if extra.is_empty() {
+                |_, start| ranged(start, END, "")
+            } else {
+                |_, start| ranged(start, END, "\r\nETag: \"v1\"")
+            };
+            let (url, _) = serve(script).await;
+            let (result, on_disk, _) = fetch_range(&url, START, END, Some("\"v1\"")).await;
+            result.expect("the same version");
+            assert_eq!(on_disk[START as usize..=END as usize], wanted()[..]);
+        }
+    }
+
+    /// A download file that can't be opened is not a reason to ask the
+    /// server again.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_written_is_not_retried() {
+        let (url, starts) = serve(|_, start| honest(start, None)).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let segment = Segment {
+            id: 1,
+            start: START,
+            end: END,
+            size: END - START + 1,
+            path: tmp.path().join("unused"),
+        };
+        let target = SegmentTarget {
+            file: tmp.path().join("gone").join("download"),
+            written: Arc::new(AtomicU64::new(0)),
+            total: TOTAL as u64,
+        };
+        let (tx, _rx) = mpsc::channel(64);
+        let result = download_segment(
+            &Client::new(),
+            &url,
+            &segment,
+            &target,
+            tx,
+            2,
+            Duration::from_millis(1),
+            None,
+        )
+        .await;
+        let error = result.expect_err("there is no file to write");
+        assert!(error.is::<std::io::Error>(), "{error:#}");
+        assert_eq!(starts.lock().unwrap().len(), 1);
+    }
+
+    /// A file error that may pass is retried like a dropped connection.
+    /// (Opening a folder for writing is such an error on Unix only.)
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_file_error_that_may_pass_is_retried() {
+        let (url, starts) = serve(|_, start| honest(start, None)).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let segment = Segment {
+            id: 1,
+            start: START,
+            end: END,
+            size: END - START + 1,
+            path: tmp.path().join("unused"),
+        };
+        let target = SegmentTarget {
+            file: tmp.path().to_path_buf(),
+            written: Arc::new(AtomicU64::new(0)),
+            total: TOTAL as u64,
+        };
+        let (tx, _rx) = mpsc::channel(64);
+        let result = download_segment(
+            &Client::new(),
+            &url,
+            &segment,
+            &target,
+            tx,
+            2,
+            Duration::from_millis(1),
+            None,
+        )
+        .await;
+        let error = result.expect_err("a folder is not a file");
+        assert!(error.is::<std::io::Error>(), "{error:#}");
+        assert_eq!(starts.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_a_lasting_file_error_ends_a_segment_without_a_retry() {
+        let os = std::io::Error::from_raw_os_error;
+        for code in [libc::ENOSPC, libc::EDQUOT, libc::EACCES, libc::EROFS] {
+            assert!(lasting(&os(code)), "{}", os(code));
+        }
+        for code in [libc::EMFILE, libc::EIO, libc::EINTR] {
+            assert!(!lasting(&os(code)), "{}", os(code));
+        }
+    }
+
+    /// One reset late in a long segment is retried like an early one, a
+    /// connection that keeps delivering keeps its time, and a host that
+    /// trickles and drops forever runs out of it.
+    #[test]
+    fn the_retry_clock_runs_only_while_nothing_real_arrives() {
+        let seconds = Duration::from_secs;
+        let start = Instant::now();
+        let mut clock = None;
+        // The first failure, however long the segment has run.
+        assert_eq!(failing_for(&mut clock, start, 5_000), Duration::ZERO);
+        // Less than the reset amount since: still the same stretch.
+        let little = 5_000 + RETRY_CLOCK_RESET_BYTES - 1;
+        assert_eq!(
+            failing_for(&mut clock, start + seconds(200), little),
+            seconds(200)
+        );
+        // Real progress since: a new stretch.
+        let more = 5_000 + RETRY_CLOCK_RESET_BYTES;
+        assert_eq!(
+            failing_for(&mut clock, start + seconds(250), more),
+            Duration::ZERO
+        );
+        let stuck = failing_for(
+            &mut clock,
+            start + seconds(250) + MAX_SEGMENT_RETRY_WALL_CLOCK,
+            more + 10,
+        );
+        assert!(stuck >= MAX_SEGMENT_RETRY_WALL_CLOCK);
+        // Bytes that were thrown away are not progress.
+        assert!(failing_for(&mut clock, start + seconds(900), 0) >= MAX_SEGMENT_RETRY_WALL_CLOCK);
+    }
+
+    #[test]
+    fn content_range_is_read_strictly() {
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, 0, Some(1))));
+        assert_eq!(parse_content_range(" Bytes 5-9/* "), Some((5, 9, None)));
+        for bad in [
+            "",
+            "bytes",
+            "bytes 5-9",
+            "bytes 5-/10",
+            "bytes -9/10",
+            "bytes 9-5/10",
+            "bytes 5-9/9",
+            "bytes 5-9/x",
+            "bytes +5-9/10",
+            "bytes 5-9/10/11",
+            "bytes */10",
+            "bytes 5-9/18446744073709551616",
+            "none 5-9/10",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "{bad:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever a server sends, only a reply for exactly the range asked
+        /// (or a shorter one from its start) of a file this long is usable.
+        #[test]
+        fn only_the_range_asked_for_is_usable(
+            first in 0u64..3000, last in 0u64..3000, length in 0u64..3000,
+            start in 0u64..3000, end in 0u64..3000, total in 1u64..3000,
+            // Independent draws almost never agree, so make them agree often.
+            same_first in proptest::bool::ANY, same_length in proptest::bool::ANY,
+        ) {
+            let first = if same_first { start } else { first };
+            let length = if same_length { total } else { length };
+            let value = reqwest::header::HeaderValue::from_str(&format!(
+                "bytes {first}-{last}/{length}"
+            ))
+            .unwrap();
+            let verdict = range_reply(
+                reqwest::StatusCode::PARTIAL_CONTENT,
+                Some(&value),
+                None,
+                start,
+                end,
+                total,
+            );
+            let exact = first <= last && last < length && length == total
+                && first == start && last <= end;
+            proptest::prop_assert_eq!(verdict == RangeReply::Usable, exact);
+        }
+
+        #[test]
+        fn content_range_parsing_never_panics(value in "\\PC{0,40}") {
+            let _ = parse_content_range(&value);
+        }
     }
 }

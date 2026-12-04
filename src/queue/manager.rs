@@ -156,6 +156,68 @@ impl QueueManager {
         }
     }
 
+    /// Move into the library the finished files an earlier attempt could not
+    /// (R-4): completed tasks whose recorded file is still in their own
+    /// `<library>/Temp/<task id>/` folder. Returns each task moved and where
+    /// its file now is; one that still can't be moved stays where it is,
+    /// completed, for the next start.
+    ///
+    /// Only the path recorded for a task is moved, and only out of that
+    /// task's own staging folder: nothing is picked by what it is called.
+    pub async fn organize_leftovers(&self) -> Vec<(String, PathBuf)> {
+        let waiting: Vec<DownloadTask> = {
+            let queue = self.queue.lock().await;
+            queue
+                .iter()
+                .filter(|task| {
+                    task.status == TaskStatus::Completed
+                        && crate::utils::staged_library_root(&task.output_path, &task.id).is_some()
+                })
+                .cloned()
+                .collect()
+        };
+        let mut moved = Vec::new();
+        for task in waiting {
+            let organized = Self::organize_completed_file_static(
+                Arc::clone(&self.file_organizer),
+                Arc::clone(&self.metadata_manager),
+                &task,
+                &task.output_path,
+            )
+            .await;
+            let final_path = match organized {
+                Ok(path) => path,
+                Err(e) => {
+                    warn!(
+                        "Task {}'s finished file is still at {}: {e}",
+                        task.id,
+                        task.output_path.display()
+                    );
+                    continue;
+                }
+            };
+            Self::clear_task_temp_dir(&task.output_path, &task.id).await;
+            {
+                let mut queue = self.queue.lock().await;
+                if let Some(queued) = queue.iter_mut().find(|t| t.id == task.id) {
+                    queued.output_path = final_path.clone();
+                }
+            }
+            // The log's last word on a task's path is where a restart looks.
+            let _ = self
+                .event_log
+                .log(QueueEvent::TaskCompleted {
+                    task_id: task.id.clone(),
+                    output_path: final_path.clone(),
+                    timestamp: Utc::now(),
+                })
+                .await;
+            info!("Organized task {} into {}", task.id, final_path.display());
+            moved.push((task.id, final_path));
+        }
+        moved
+    }
+
     /// Rehydrate queue state from event log
     pub async fn rehydrate(&self) -> Result<()> {
         info!("Rehydrating queue state from event log...");
@@ -369,6 +431,7 @@ impl QueueManager {
                 .await;
 
             // 2. If it was Downloading, we must cancel the active handle
+            let mut stopping = None;
             if previous_status == TaskStatus::Downloading {
                 // We must drop queue lock before acquiring active lock?
                 // The Hierarchy Rule says: Lock queue THEN active.
@@ -383,8 +446,15 @@ impl QueueManager {
                     // Abort
                     handle.join_handle.abort();
                     handle.progress_handle.abort();
+                    stopping = Some(handle.join_handle);
                 }
             }
+
+            // Return once the download has stopped (R-3): a Resume right
+            // after this must not start beside a yt-dlp or ffmpeg that is
+            // still writing the task's files. Outside the locks, bounded.
+            drop(queue);
+            Self::wait_stopped(stopping).await;
 
             return Ok(());
         }
@@ -1090,6 +1160,9 @@ impl QueueManager {
                                           task_id_for_closure, e, saved_path);
                                 }
                             }
+                            // Where it ends up, not before: a move to another
+                            // volume would drop the mark.
+                            crate::utils::platform::mark_downloaded(&task.output_path);
                         }
                         Err(e) => {
                             // Update task status to failed
@@ -1115,8 +1188,10 @@ impl QueueManager {
                 }
             }
 
-            // Update task in queue (Master Store)
-            {
+            // Update task in queue (Master Store). Whoever stopped a download
+            // (Pause, Cancel or Remove) has already set its state there:
+            // writing Cancelled over it would turn a Pause into a Cancel.
+            if !cancelled {
                 let mut q = queue.lock().await;
                 if let Some(t) = q.iter_mut().find(|t| t.id == task_id_for_closure) {
                     t.status = task.status.clone();
@@ -1454,9 +1529,10 @@ mod event_log_tests {
             segments: 1,
             ..Default::default()
         });
-        let organizer = FileOrganizer::new(OrganizationSettings::default())
-            .await
-            .expect("file organizer");
+        let organizer = FileOrganizer {
+            base_dir: base_dir.join("library"),
+            settings: OrganizationSettings::default(),
+        };
         let metadata = MetadataManager::new(base_dir);
         (
             QueueManager::new(1, engine, organizer, metadata, Arc::clone(&event_log)),
@@ -1618,9 +1694,10 @@ mod tests {
             segments: 1,
             ..Default::default()
         });
-        let organizer = FileOrganizer::new(OrganizationSettings::default())
-            .await
-            .expect("file organizer");
+        let organizer = FileOrganizer {
+            base_dir: base_dir.join("library"),
+            settings: OrganizationSettings::default(),
+        };
         let metadata = MetadataManager::new(base_dir);
         Arc::new(QueueManager::new(1, engine, organizer, metadata, event_log))
     }
@@ -1727,9 +1804,10 @@ mod phantom_entry_tests {
             segments: 1,
             ..Default::default()
         });
-        let organizer = FileOrganizer::new(OrganizationSettings::default())
-            .await
-            .expect("file organizer");
+        let organizer = FileOrganizer {
+            base_dir: base_dir.join("library"),
+            settings: OrganizationSettings::default(),
+        };
         let metadata = MetadataManager::new(base_dir);
         Arc::new(QueueManager::new(1, engine, organizer, metadata, event_log))
     }
@@ -1809,9 +1887,10 @@ mod remove_task_tests {
             segments: 1,
             ..Default::default()
         });
-        let organizer = FileOrganizer::new(OrganizationSettings::default())
-            .await
-            .expect("file organizer");
+        let organizer = FileOrganizer {
+            base_dir: base_dir.join("library"),
+            settings: OrganizationSettings::default(),
+        };
         let metadata = MetadataManager::new(base_dir);
         QueueManager::new(1, engine, organizer, metadata, event_log)
     }
@@ -2222,6 +2301,20 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
         let done = wait_for(&manager, "task-1").await;
 
         assert_eq!(done.status, TaskStatus::Completed);
+        // Marked as downloaded, as a browser's downloads are.
+        #[cfg(target_os = "macos")]
+        {
+            let mark = std::process::Command::new("/usr/bin/xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(&done.output_path)
+                .output()
+                .expect("xattr");
+            let mark = String::from_utf8_lossy(&mark.stdout);
+            assert!(
+                mark.starts_with("0081;") && mark.trim_end().ends_with(";Rustloader;"),
+                "{mark:?}"
+            );
+        }
         assert_eq!(
             records(&logs, "args"),
             [format!("{}\n", template(&chosen, "task-1"))]
@@ -2453,8 +2546,8 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
     }
 
     /// Cancel, Remove and Pause stop the ffmpeg a download's yt-dlp started,
-    /// not only yt-dlp: Cancel and Remove return once it has exited, so
-    /// nothing re-creates a file in the task folder and the folder goes.
+    /// not only yt-dlp, and return once it has exited: nothing re-creates a
+    /// file in a cancelled or removed task's folder, and the folder goes.
     #[tokio::test]
     async fn stopping_a_download_stops_the_ffmpeg_its_ytdlp_started() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -2494,10 +2587,11 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
         for id in ["task-c", "task-x"] {
             let dir = task_dir(&chosen, id);
             assert!(!dir.exists(), "{id} kept its folder: {:?}", names(&dir));
-            assert!(!alive(id), "{id}'s ffmpeg outlived the download");
+            // Killed by now; a killed process is listed until it is reaped.
+            wait_until("its ffmpeg to be gone", || !alive(id)).await;
         }
 
-        // Pause doesn't wait for the download to stop; its files stay.
+        // Pause stops it too; its files stay.
         manager.pause_task("task-p").await.expect("pause");
         wait_until("task-p's ffmpeg to exit", || !alive("task-p")).await;
         let paused = task_dir(&chosen, "task-p");
@@ -2506,6 +2600,117 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
             "{:?}",
             names(&paused)
         );
+    }
+
+    /// R-2 and R-3 on the kind of runtime the app runs (several worker
+    /// threads): Pause, a Resume right after it, then Cancel, on a download
+    /// whose yt-dlp started an ffmpeg. Each stop returns with its process
+    /// group gone, the resumed run starts its own, and none is left running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_right_after_pause_never_runs_beside_the_old_process_tree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+        manager
+            .add_task(staged_task(
+                "task-r",
+                &chosen,
+                "https://example.com/clip-ffmpeg",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+        let pid = || -> Option<libc::pid_t> {
+            std::fs::read_to_string(logs.join("ffmpeg.task-r"))
+                .ok()?
+                .parse()
+                .ok()
+        };
+        // Still in the process table. A killed process stays there until
+        // it is reaped (`kill(pid, 0)` succeeds on it meanwhile), so this
+        // says "gone" late, never early.
+        let listed = |pid: libc::pid_t| unsafe { libc::kill(pid, 0) } == 0;
+        let dir = task_dir(&chosen, "task-r");
+        let temp = dir.join("clip.temp.mp4");
+        wait_until("the first ffmpeg writing", || {
+            pid().is_some() && temp.exists()
+        })
+        .await;
+        let first = pid().expect("pid");
+
+        let began = std::time::Instant::now();
+        manager.pause_task("task-r").await.expect("pause");
+        assert!(
+            began.elapsed() < Duration::from_secs(4),
+            "stopping took {:?}",
+            began.elapsed()
+        );
+        assert_eq!(
+            manager.get_all_tasks().await[0].status,
+            TaskStatus::Paused,
+            "the stopped download overwrote the pause"
+        );
+        // The ffmpeg re-creates this file as fast as it can while it runs.
+        let _ = std::fs::remove_file(&temp);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!temp.exists(), "the paused run was still writing");
+
+        manager.resume_task("task-r").await.expect("resume");
+        manager.process_queue().await;
+        wait_until("the resumed run's ffmpeg", || {
+            pid().is_some_and(|second| second != first) && temp.exists()
+        })
+        .await;
+        let second = pid().expect("pid");
+
+        manager.cancel_task("task-r").await.expect("cancel");
+        assert!(!dir.exists(), "cancel kept {:?}", names(&dir));
+        wait_until("both ffmpegs to be gone", || {
+            !listed(first) && !listed(second)
+        })
+        .await;
+    }
+
+    /// What a stopped download does last must leave the state its stopper
+    /// set. Pause aborts the worker right after signalling it, so the worker
+    /// rarely gets that far; here it is signalled and left to finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_download_leaves_the_state_its_stopper_set() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        std::fs::create_dir(&chosen).expect("chosen");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let manager = manager(&tmp.path().join("state"), &stub, 1, None).await;
+        manager
+            .add_task(staged_task(
+                "task-p",
+                &chosen,
+                "https://example.com/clip-ffmpeg",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+        let temp = task_dir(&chosen, "task-p").join("clip.temp.mp4");
+        wait_until("the download running", || temp.exists()).await;
+
+        manager.queue.lock().await[0].status = TaskStatus::Paused;
+        let handle = manager
+            .active_downloads
+            .lock()
+            .await
+            .remove("task-p")
+            .expect("running");
+        handle.cancel_tx.send(()).await.expect("signal");
+        handle.join_handle.await.expect("the worker ends");
+        handle.progress_handle.abort();
+
+        assert_eq!(manager.get_all_tasks().await[0].status, TaskStatus::Paused);
     }
 
     /// A task folder that is a symlink is not followed: cancelling the task
@@ -2618,6 +2823,80 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
         assert_eq!(
             std::fs::read_to_string(&kept).expect("the finished file"),
             template(&chosen, "task-o")
+        );
+    }
+
+    /// R-4: a finished file that couldn't be organized is moved into the
+    /// library at a later start, once whatever was in the way is gone; until
+    /// then it stays where it is. The move is recorded, so the start after
+    /// that finds it in the library.
+    #[tokio::test]
+    async fn a_file_that_could_not_be_organized_is_moved_at_a_later_start() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        let library = chosen.join("Rustloader");
+        std::fs::create_dir_all(&library).expect("library");
+        std::fs::write(library.join("Videos"), "not a folder").expect("file");
+        let logs = tmp.path().join("logs");
+        let stub = stub_ytdlp(tmp.path(), &chosen, &logs);
+        let state = tmp.path().join("state");
+        let manager = manager(&state, &stub, 1, None).await;
+        manager
+            .add_task(staged_task(
+                "task-o",
+                &chosen,
+                "https://example.com/clip",
+                REFUSED,
+            ))
+            .await
+            .expect("add");
+        manager.process_queue().await;
+        let kept = task_dir(&chosen, "task-o").join("clip.mp4");
+        assert_eq!(wait_for(&manager, "task-o").await.output_path, kept);
+        // Something else in the staging folder that is not this task's file.
+        let other = task_dir(&chosen, "task-o").join("notes.txt");
+        std::fs::write(&other, "the user's").expect("other file");
+
+        // Still in the way: nothing moves, nothing is lost.
+        let restarted = manager_at(&state, &stub).await;
+        restarted.rehydrate().await.expect("rehydrate");
+        assert!(restarted.organize_leftovers().await.is_empty());
+        assert!(kept.exists());
+
+        std::fs::remove_file(library.join("Videos")).expect("clear the way");
+        let moved = restarted.organize_leftovers().await;
+        let [(id, organized)] = moved.as_slice() else {
+            panic!("expected one file moved, got {moved:?}");
+        };
+        assert_eq!(id, "task-o");
+        assert!(
+            organized.starts_with(library.join("Videos")),
+            "{organized:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(organized).expect("the organized file"),
+            template(&chosen, "task-o")
+        );
+        assert!(!kept.exists(), "one file, in one place");
+        assert_eq!(
+            std::fs::read_to_string(&other).expect("the other file"),
+            "the user's",
+            "a file that isn't the task's was touched"
+        );
+        // Done once: a second pass has nothing left to move.
+        assert!(restarted.organize_leftovers().await.is_empty());
+
+        let later = manager_at(&state, &stub).await;
+        later.rehydrate().await.expect("rehydrate");
+        let restored = later
+            .get_all_tasks()
+            .await
+            .into_iter()
+            .find(|t| t.id == "task-o")
+            .expect("restored");
+        assert_eq!(
+            (restored.status, &restored.output_path),
+            (TaskStatus::Completed, organized)
         );
     }
 

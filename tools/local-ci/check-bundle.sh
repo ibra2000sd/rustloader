@@ -26,6 +26,10 @@ for f in "$EXE" "$BIN/yt-dlp_dir/yt-dlp_macos" "$BIN/deno" "$BIN/ffmpeg" "$BIN/f
   step "universal: ${f#"$APP"/}" "$(echo "$info" | grep -q x86_64 && echo "$info" | grep -q arm64 && echo PASS || echo "FAIL ($info)")"
 done
 
+# The bundled tools' licences travel with them.
+R="$APP/Contents/Resources"
+step "third-party notices" "$([ -s "$R/THIRD-PARTY-NOTICES.txt" ] && grep -q 'Version 3, 29 June 2007' "$R/GPL-3.0.txt" 2>/dev/null && echo PASS || echo FAIL)"
+
 # The bundled tools answer under Finder's PATH.
 H=$(fakehome tools)
 v=$(finder "$H" "$BIN/yt-dlp" --version 2>/dev/null)

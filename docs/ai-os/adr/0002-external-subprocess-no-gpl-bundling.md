@@ -35,3 +35,31 @@ app.
 
 ## Invariant
 Recorded as `I-9` in `invariants.md`.
+
+## Amendment — 2026-12-04
+Two of the "Verified facts" above did not describe what the macOS `.dmg`
+ships, and the Decision was never true of it:
+
+- The bundled yt-dlp is the official PyInstaller build (`yt-dlp_macos.zip`).
+  yt-dlp's README, section "Licensing" (read 2026-12-04), says the
+  PyInstaller-bundled executables include GPLv3+ licensed code and that the
+  combined work is licensed under GPLv3+. Only yt-dlp's own source is under
+  the Unlicense.
+- The bundled ffmpeg and ffprobe (builds from ffmpeg.martin-riedl.de) are
+  configured `--enable-gpl --enable-version3`; `ffmpeg -L` prints the GPL,
+  version 3 or later.
+- deno is MIT (its `LICENSE.md` at v2.9.8, read 2026-12-04).
+
+So every `.dmg` released so far, v0.12.0 included, redistributes GPLv3+
+programs. They remain separate programs that Rustloader starts as
+subprocesses; Rustloader's own code links none of them, and its source stays
+published under MIT. Whether the "whole distribution" reading in the context
+above applies to the `.dmg` is part of BLK-5.
+
+What changed with this amendment: the bundle now carries
+`THIRD-PARTY-NOTICES.txt` and `GPL-3.0.txt`, and the bundle check fails
+without them. What did not: whether to keep bundling these builds, and what
+redistributing them requires beyond the notices, is the maintainer's decision
+(BLK-5 in `docs/engineering/next-generation/BLOCKERS_AND_DECISIONS.md`). This
+amendment records facts; it is not legal advice. The rule for a new tool
+stands: check its licence on its publisher's page before bundling it.

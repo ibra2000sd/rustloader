@@ -7,6 +7,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ExtractInfo {
+        /// Chosen by the sender and echoed in this check's events. A newer
+        /// `ExtractInfo` ends the check before it, so an answer is matched to
+        /// its request by this, never by arrival order.
+        id: u64,
         url: String,
         /// Per-request cookie override: a Netscape-format cookies.txt (the
         /// browser-bridge writes one from extension-supplied cookies,
@@ -51,8 +55,14 @@ pub enum BackendCommand {
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     // Extraction
-    ExtractionStarted,
-    ExtractionCompleted(Result<VideoInfo, String>),
+    /// `id` is the `ExtractInfo` this belongs to.
+    ExtractionStarted {
+        id: u64,
+    },
+    ExtractionCompleted {
+        id: u64,
+        result: Result<VideoInfo, String>,
+    },
 
     // Download Life-cycle
     DownloadStarted {
@@ -89,8 +99,11 @@ pub enum BackendEvent {
         status: String, // "Paused", "Cancelled", "Queued"
     },
 
-    // System
-    Error(String),
+    /// A `StartDownload` that queued nothing; `url` is its `video_info.url`.
+    StartFailed {
+        url: String,
+        error: String,
+    },
 }
 
 /// One task rehydrated from the event log, in the shape the Downloads view

@@ -137,6 +137,40 @@ pub fn check_app_data_ready() -> Result<(), String> {
     }
 }
 
+/// Take the one-window lock on the data directory: two GUI processes would
+/// share the event log, the bridge ports and the installed engine updates.
+/// Keep the returned file open for the life of the process; the system drops
+/// the lock when the process ends, however it ends. `Ok(None)` when another
+/// Rustloader holds it.
+pub fn lock_instance() -> Result<Option<std::fs::File>, String> {
+    lock_instance_in(&try_app_support_dir()?)
+}
+
+fn lock_instance_in(dir: &Path) -> Result<Option<std::fs::File>, String> {
+    let path = dir.join("rustloader.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    // Never through a symlink left under this name, never waiting on a FIFO.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("Rustloader could not create {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        // A folder that can't be locked at all (some network volumes) must
+        // not keep Rustloader from starting.
+        Err(std::fs::TryLockError::Error(e)) => {
+            warn!("Cannot lock {}: {e}; continuing without it", path.display());
+            Ok(Some(file))
+        }
+    }
+}
+
 fn stray_wal_error(db_path: &Path) -> Option<String> {
     let mut wal = db_path.as_os_str().to_os_string();
     wal.push("-wal");
@@ -302,6 +336,27 @@ pub fn get_download_file_path(filename: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_window_cannot_take_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_instance_in(dir.path()).unwrap();
+        assert!(first.is_some());
+        assert!(lock_instance_in(dir.path()).unwrap().is_none());
+        // What a restart does: the first lets go, the next one takes over.
+        drop(first);
+        assert!(lock_instance_in(dir.path()).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_never_taken_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("rustloader.lock")).unwrap();
+        assert!(lock_instance_in(dir.path()).is_err());
+        assert!(!elsewhere.exists(), "the link's target was created");
+    }
 
     #[test]
     fn test_app_support_dir_is_not_relative() {

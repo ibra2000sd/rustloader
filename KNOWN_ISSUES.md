@@ -1,6 +1,8 @@
-# Known Issues - Rustloader v0.9.0
+# Known Issues - Rustloader
 
-This document tracks known issues and limitations in the current release.
+This document tracks known issues and limitations. Last reviewed 2026-12-04
+against v0.12.0 and the unreleased work after it (`CHANGELOG.md`,
+[Unreleased]); an entry says so when it applies only to one of them.
 
 ---
 
@@ -13,8 +15,9 @@ This document tracks known issues and limitations in the current release.
 **Impact**: Some downloads restart from zero on interruption instead of resuming.
 **Description**: Byte-level resume (`downloader::resume_guard`) covers the
 native engine's **segmented** path — direct media files ≥1MB from a server
-that supports HTTP `Range` requests. A `.partN` sidecar records the download's
-identity (URL + file size + segment count); on the next attempt (whether
+that supports HTTP `Range` requests. A `.rustloader-resume` sidecar records
+the download's identity (URL, file size, segment count, and the server's
+`ETag` and `Last-Modified`) and each segment's progress; on the next attempt (whether
 that's a pause/resume in the same run or a fresh run after the app was
 closed), existing parts are only trusted if the sidecar matches, otherwise
 the download restarts clean rather than risking a corrupt file. Two cases are
@@ -30,19 +33,18 @@ other two cases, an interrupted download needs to be restarted manually.
 mode (throttled/dropped connections on large direct-media transfers) the
 download-reliability work targeted.
 
-#### ISSUE-007: No disk-space pre-check before starting a download
-**Status**: Known limitation
-**Impact**: A download larger than the free space on the target volume fails
-mid-transfer with a write error instead of being rejected up front; a large
-HLS/stream download (whose final size isn't known in advance) can fill the
-disk.
-**Description**: Neither the native engine nor the yt-dlp path checks
-available disk space before or during a download. For direct downloads the
-total size is usually known from the server's headers, so a pre-check is
-feasible; for HLS/DASH streams the final size is genuinely unknown ahead of
-time.
-**Workaround**: Make sure the download volume has enough free space,
-especially for long streams.
+#### ISSUE-007: A stream of unknown size can fill the disk
+**Status**: Partly resolved in v0.12.0
+**Impact**: A large HLS/DASH download, whose final size isn't known in
+advance, can fill the disk and then fail.
+**Description**: Since v0.12.0 a direct download whose size the server states
+is refused before anything is written when it can't fit
+(`ensure_free_space`; on macOS, space the system can purge counts as free).
+Streams that go through yt-dlp have no size to check. After v0.12.0 a
+download that fails because the disk is full, or because its folder can't be
+written, says so instead of "Unable to process this URL".
+**Workaround**: Make sure the download volume has enough free space for long
+streams.
 **Target Fix**: Not currently planned.
 
 #### ISSUE-008: Resume progress can be under-reported right after a restart
@@ -61,36 +63,100 @@ reporting.
 
 ### 🟢 Low Priority
 
-#### ISSUE-004: Optional aria2c downloader is experimental (CLI-only, progress gap)
-**Status**: Landed, opt-in via CLI flag
-**Impact**: None by default — the feature does nothing unless explicitly
-enabled with `--experimental-aria2c`; there is no GUI setting for it.
-**Description**: The yt-dlp download path can delegate to an external
-`aria2c` (`--downloader aria2c`) via `YtDlpOptions::use_aria2c` (default
-`false`), exposed since v0.9.0 as the `--experimental-aria2c` CLI flag
-(PR #33). Caveats when enabled: aria2c doesn't support HLS/DASH at all
-(yt-dlp silently keeps using its own native downloader for those), so it
-only ever applies to plain http/https/ftp transfers routed through yt-dlp —
-and for those, yt-dlp only reports progress once the transfer completes, so
-the progress bar appears frozen at 0% until it jumps to 100%. Requires
-`aria2c` to be installed separately (never bundled).
-**Workaround**: N/A — opt-in and clearly labelled experimental.
-**Target Fix**: Undecided; needs a GUI toggle and, ideally, a fix for the
-progress gap before wider exposure.
+#### ISSUE-004: `--experimental-aria2c` is disabled
+**Status**: Disabled since v0.12.0
+**Impact**: None. The CLI flag is accepted, so existing scripts keep working,
+and ignored with a warning; downloads use yt-dlp's own downloader. There was
+never a GUI setting for it.
+**Description**: Every released `aria2c` (1.37.0 and earlier) accepts TLS
+certificates issued for other purposes (CVE-2026-8367), so Rustloader no
+longer hands a download to it (`src/cli.rs`).
+**Workaround**: None needed.
+**Target Fix**: Revisit when an aria2 release fixes the CVE.
 
 #### ISSUE-009: Release binaries are unsigned
 **Status**: Known limitation
-**Impact**: First launch on macOS and Windows shows a security warning.
-**Description**: Release binaries are not code-signed or notarized. macOS
-Gatekeeper reports an app from an "unidentified developer" and Windows
-SmartScreen shows a "Windows protected your PC" warning. See the README's
-"First run on macOS / Windows" section for the standard steps
-(right-click → Open or clearing the quarantine attribute on macOS;
-"More info" → "Run anyway" on Windows).
+**Impact**: First launch on macOS shows a security warning.
+**Description**: Release builds are not code-signed or notarized. macOS
+Gatekeeper reports an app from an "unidentified developer". See the README's
+"First run on macOS" section for the steps (System Settings → Privacy &
+Security → Open Anyway; on macOS 12, System Preferences → Security & Privacy
+→ General; before macOS 15, Control-click → Open also works).
 **Workaround**: Follow the README first-run steps, and verify the download
 against the published `SHA256SUMS.txt` before running it.
 **Target Fix**: Not currently planned (signing requires paid developer
 certificates).
+
+#### ISSUE-010: Windows and Linux builds ended with v0.12.0
+**Status**: By decision (2026-12-04)
+**Impact**: Releases after v0.12.0 have no Windows or Linux files.
+**Description**: macOS, on Intel and Apple Silicon, is the only platform
+Rustloader is developed and released for. It is tested by hand on an Intel
+Mac; on Apple Silicon only CI's tests and CLI smoke run. v0.12.0's Windows and
+Linux files stay on its release page and are not updated. The shared Rust
+code is kept portable and CI still builds and tests it on Linux and Windows,
+as a check that does not block a change.
+**Workaround**: Use v0.12.0 on Windows or Linux, or build from source
+(unsupported).
+
+#### ISSUE-011: A crash or forced quit leaves a video download's helpers running
+**Status**: Known limitation (after v0.12.0; in v0.12.0 any quit left them)
+**Impact**: After Force Quit, a crash, or `kill -9`, the yt-dlp and ffmpeg
+processes of a running video download keep going until they finish, with no
+app to show them. The next launch shows that download as paused.
+**Description**: Queue downloads run their helpers in a process group of
+their own. Quit, a closed window and the SIGTERM, SIGINT and SIGHUP signals
+stop those groups; nothing can run when the app is killed outright.
+**Workaround**: Quit normally. After a forced quit, end `yt-dlp` and
+`ffmpeg` in Activity Monitor if they are still listed.
+
+#### ISSUE-012: v0.12.0 and a newer build running together are not detected
+**Status**: Known limitation (after v0.12.0)
+**Impact**: Builds after v0.12.0 allow one Rustloader per data folder: a
+second launch says it is already running and exits. v0.12.0 and earlier take
+no lock, so one of them and a newer build can still run side by side and
+share the database, the download log and the browser connection.
+**Workaround**: Quit the older version before opening a newer one.
+
+#### ISSUE-013: What the download engine cannot check about a server's reply
+**Status**: Known limitation
+**Impact**: A few rare server behaviours can't be fully checked, and servers
+that break the rules for partial replies now fail instead of being trusted.
+**Description**:
+- A reply with no stated length that ends when the server closes the
+  connection can't be told from a transfer that was cut off, unless the
+  server gave the length when first asked (a shorter file then fails).
+  Chunked replies can, and a cut one fails.
+- A file replaced on the server during a download by another of the same
+  length is noticed only if the server sends a strong `ETag`, or a
+  `Last-Modified` date that is not the time of the reply carrying it (a date
+  made afresh for every reply says nothing about the file).
+- After v0.12.0 a partial reply (`206`) must say which bytes it carries, and
+  a whole-file reply is used only where the whole file was asked for and its
+  length matches. A server that does neither now fails with a message where
+  v0.12.0 would have saved what it sent.
+- After v0.12.0 a partial reply that names another version of the file than
+  the first reply did (an `ETag` other than the first reply's strong one, or another
+  `Last-Modified` date) stops the download as a changed file, where v0.12.0 used it. A site
+  whose servers disagree about a file's tag or date fails this way.
+- A server that answers the first one-byte probe with `416` (an empty file
+  on some servers) is handed to the video engine instead of being saved as
+  an empty file.
+**Workaround**: Compare the file with a checksum the site publishes when it
+matters.
+
+#### ISSUE-014: No thumbnail for a public-looking name that points at a local address
+**Status**: By design (after v0.12.0)
+**Impact**: On a network whose DNS answers a normal-looking name (say
+`media.example.com`) with a private address, New Download shows the video
+card without its thumbnail. The download itself is unaffected.
+**Description**: Thumbnail addresses come from the page, so they are only
+fetched from public addresses. Names that can only belong to a local network
+(`.local`, `.lan`, `.home.arpa`, `.internal`, a name without a dot) are the
+exception, when the link being checked is on that same name; any other name
+is filtered to public addresses when the
+connection is made, which is what stops a name from being re-pointed at a
+local service.
 
 #### ISSUE-006: Unmaintained/unsound transitive dependencies
 **Status**: Monitoring
@@ -118,7 +184,9 @@ iced/winit are upgraded.
 ## Resolved in v0.9.0
 
 #### ISSUE-002: Windows/Linux officially supported as of v0.9.0
-**Status**: Resolved in v0.9.0
+**Status**: Resolved in v0.9.0; superseded after v0.12.0, the last release
+with Windows and Linux builds (see "Platform policy" in the README). The
+text below describes v0.9.0 to v0.12.0.
 **Impact**: None — all three platforms now have official downloadable builds.
 **Description**: v0.9.0 is the first release that officially supports macOS
 (arm64 + x86_64), Windows x86_64, and Linux x86_64. CI (`ci.yml`) builds and
@@ -178,10 +246,10 @@ If you encounter a bug not listed here:
    - Steps to reproduce
    - Expected vs actual behavior
    - Your OS and version
-   - Rustloader version (currently v0.9.0)
+   - Rustloader version (About, in Settings, or `rustloader --version`)
    - Any error messages or logs
 
 ---
 
-**Last Updated**: 2026-07-02
-**Document Version**: 2.1
+**Last Updated**: 2026-12-04
+**Document Version**: 2.2

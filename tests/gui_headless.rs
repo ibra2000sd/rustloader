@@ -1060,7 +1060,8 @@ fn gui_scenarios() {
     h.shot("03b-queue");
     h.click("New Download");
 
-    // A link checked while another check runs is checked next, not dropped.
+    // A link checked while another check runs replaces it (R-1): it is
+    // answered without waiting for the older check to end.
     h.click(URL_FIELD);
     h.type_text(&format!("{page}/slow-check"));
     h.key(Key::Named(Named::Enter), Some("\r"));
@@ -1071,9 +1072,27 @@ fn gui_scenarios() {
     h.select_all_and_delete();
     h.type_text(&format!("{fast}/queued-check.mp4"));
     h.key(Key::Named(Named::Enter), Some("\r"));
+    // An answer that names a replaced check is not this link's: the check
+    // still running is not ended by it.
+    h.handle(Message::BackendEventReceived(Box::new(
+        rustloader::backend::BackendEvent::ExtractionCompleted {
+            id: 0,
+            result: Err("an older link's failure".to_string()),
+        },
+    )));
+    assert!(
+        h.shows("Checking your link…"),
+        "a replaced check's answer ended the running check"
+    );
     h.wait_until("the queued check", Duration::from_secs(20), |h| {
         h.shows("queued-check") && h.shows("Direct file")
     });
+    assert!(
+        !h.seen
+            .iter()
+            .any(|m| m.contains("ExtractionCompleted") && m.contains("slow-check")),
+        "the replaced check was waited for"
+    );
     h.click("Clear");
 
     // "Ignore certificate errors" belongs to the card it was ticked on.
@@ -1090,7 +1109,25 @@ fn gui_scenarios() {
     check_link(&mut h, &format!("{fast}/tls-ticked.mp4"));
     h.click("Advanced options");
     h.click(UNSAFE);
-    start_and_finish(&mut h, "tls-ticked");
+    // Another link's failed start doesn't end this one (UI-13): this link is
+    // still cleared from the field once its own download is queued.
+    h.click("Download");
+    h.handle(Message::BackendEventReceived(Box::new(
+        rustloader::backend::BackendEvent::StartFailed {
+            url: "https://elsewhere.example/other.mp4".to_string(),
+            error: "refused".to_string(),
+        },
+    )));
+    assert!(
+        !h.shows("Couldn't prepare this link"),
+        "another link's failed start ended this one"
+    );
+    h.wait_until("tls-ticked", Duration::from_secs(30), |h| {
+        h.seen
+            .iter()
+            .any(|m| m.contains("DownloadCompleted") && m.contains("tls-ticked"))
+    });
+    assert!(!h.shows("Save to"), "the link stayed after it was queued");
     check_link(&mut h, &format!("{fast}/tls-cleared.mp4"));
     h.click(UNSAFE);
     h.click("Clear");
@@ -1477,7 +1514,7 @@ fn gui_scenarios() {
     let failed_checks = |h: &Harness| {
         h.seen
             .iter()
-            .filter(|m| m.contains("ExtractionCompleted(Err"))
+            .filter(|m| m.contains("ExtractionCompleted") && m.contains("result: Err("))
             .count()
     };
     h.wait_until("the offline check", Duration::from_secs(20), |h| {

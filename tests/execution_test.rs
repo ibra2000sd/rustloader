@@ -20,9 +20,10 @@ async fn test_execution_concurrency_limit() {
         ..Default::default()
     };
     let engine = DownloadEngine::new(config);
-    let org = FileOrganizer::new(OrganizationSettings::default())
-        .await
-        .unwrap();
+    let org = FileOrganizer {
+        base_dir: base_dir.join("library"),
+        settings: OrganizationSettings::default(),
+    };
     let meta = MetadataManager::new(&base_dir);
 
     let qm = Arc::new(QueueManager::new(1, engine, org, meta, event_log)); // max_concurrent = 1
@@ -90,9 +91,10 @@ async fn test_fsm_transitions() {
         ..Default::default()
     };
     let engine = DownloadEngine::new(config);
-    let org = FileOrganizer::new(OrganizationSettings::default())
-        .await
-        .unwrap();
+    let org = FileOrganizer {
+        base_dir: base_dir.join("library"),
+        settings: OrganizationSettings::default(),
+    };
     let meta = MetadataManager::new(&base_dir);
 
     let qm = Arc::new(QueueManager::new(5, engine, org, meta, event_log));

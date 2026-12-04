@@ -934,7 +934,7 @@ impl DownloadEngine {
             let have = len_on_disk(&simple_temp_path(output_path)).await;
             ensure_free_space(output_path, file_size.saturating_sub(have))?;
             return self
-                .download_simple(url, output_path, &final_path, progress_tx)
+                .download_simple(url, output_path, &final_path, file_size, progress_tx)
                 .await;
         }
 
@@ -959,16 +959,12 @@ impl DownloadEngine {
                 Some(saved)
                     if saved.same_download(&identity)
                         && saved.written().len() == segments.len()
+                        // A count past its segment's end was never written
+                        // by this code: the record is damaged.
+                        && saved.written().iter().zip(&segments).all(|(&w, s)| w <= s.size)
                         && len_on_disk(&download_file).await == file_size =>
                 {
-                    Some(
-                        saved
-                            .written()
-                            .iter()
-                            .zip(&segments)
-                            .map(|(&w, s)| w.min(s.size))
-                            .collect(),
-                    )
+                    Some(saved.written().to_vec())
                 }
                 _ => None,
             },
@@ -1054,6 +1050,7 @@ impl DownloadEngine {
                 let target = SegmentTarget {
                     file: download_file.clone(),
                     written: Arc::clone(&written[i]),
+                    total: file_size,
                 };
 
                 async move {
@@ -1416,9 +1413,20 @@ impl DownloadEngine {
 
         debug!("🚀 [YT-DLP] About to spawn yt-dlp command...");
         let mut child = YtDlpChild {
-            child: cmd.spawn()?,
+            child: cmd
+                .spawn()
+                .map_err(|e| anyhow::anyhow!("could not start yt-dlp: {e}"))?,
             group: self.ytdlp_process_group,
         };
+        #[cfg(unix)]
+        let tracked = child
+            .id()
+            .filter(|_| child.group)
+            .map(|pid| pid as libc::pid_t);
+        #[cfg(unix)]
+        if let Some(pgid) = tracked {
+            track_group(pgid);
+        }
         debug!("✅ [YT-DLP] Command spawned successfully, checking stderr pipe...");
 
         // Read stderr for progress lines — spawn a task that holds a clone of the sender
@@ -1532,6 +1540,11 @@ impl DownloadEngine {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         let wait_result = timeout(TokioDuration::from_secs(1800), child.wait()).await;
+        // Reaped: its pid may now belong to another process.
+        #[cfg(unix)]
+        if let (Ok(Ok(_)), Some(pgid)) = (&wait_result, tracked) {
+            untrack_group(pgid);
+        }
 
         let status = match wait_result {
             Ok(Ok(status)) => status,
@@ -1626,6 +1639,7 @@ impl DownloadEngine {
         url: &str,
         output_path: &Path,
         final_path: &Path,
+        probed_size: u64,
         progress_tx: mpsc::Sender<DownloadProgress>,
     ) -> Result<PathBuf> {
         debug!("Using simple download for URL: {}", url);
@@ -1748,14 +1762,21 @@ impl DownloadEngine {
                     progress.downloaded_bytes = downloaded;
                     progress.speed = speed;
 
+                    // Nobody listening doesn't make the file complete: keep
+                    // downloading, as the segmented path does.
                     if let Err(e) = progress_tx.send(progress.clone()).await {
                         warn!("Failed to send progress update: {}", e);
-                        break;
                     }
 
                     last_update_time = now;
                     last_downloaded = downloaded;
                 }
+            }
+
+            // A reply without a length ends when the connection closes, cut
+            // short or not. Where the probe learned the size, it is checked.
+            if total_size == 0 && probed_size > 0 && downloaded != probed_size {
+                anyhow::bail!("the download ended at {downloaded} of {probed_size} bytes");
             }
 
             // Ensure file is flushed
@@ -1881,6 +1902,7 @@ impl DownloadEngine {
         };
         let etag = header_string(reqwest::header::ETAG);
         let last_modified = header_string(reqwest::header::LAST_MODIFIED);
+        let date = header_string(reqwest::header::DATE);
 
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
             // 206: ranges supported. Parse the total from `bytes 0-0/<total>`.
@@ -1902,6 +1924,7 @@ impl DownloadEngine {
                 content_disposition,
                 etag,
                 last_modified,
+                date,
             })
         } else if status.is_success() {
             // 200: server ignored Range. Read the header directly.
@@ -1922,6 +1945,7 @@ impl DownloadEngine {
                 content_disposition,
                 etag,
                 last_modified,
+                date,
             })
         } else {
             Err(anyhow::anyhow!("probe got unexpected status {}", status))
@@ -1944,19 +1968,37 @@ struct ProbeResult {
     /// generic `application/octet-stream` response this is the best source of a
     /// correct name + extension (better than the mode-default provisional name).
     content_disposition: Option<String>,
-    /// `ETag` and `Last-Modified` of the probed response.
+    /// `ETag`, `Last-Modified` and `Date` of the probed response.
     etag: Option<String>,
     last_modified: Option<String>,
+    date: Option<String>,
 }
 
 impl ProbeResult {
-    /// The validator for `If-Range`: a strong `ETag` (RFC 9110 forbids weak
-    /// ones there), otherwise the `Last-Modified` date.
+    /// The validator for `If-Range` (RFC 9110 sections 13.1.5 and 8.8.2.2):
+    /// a strong `ETag`, which is a quoted string, otherwise the
+    /// `Last-Modified` date. Not a date the server made for this very reply
+    /// (within a second of its `Date`): the next reply carries another one,
+    /// and every segment would read as a changed file. A date well ahead of
+    /// `Date` is a clock that disagrees, and still names a version.
     fn if_range(&self) -> Option<&str> {
+        let made_for_this_reply = |modified: &str| {
+            let time = |text: &str| chrono::DateTime::parse_from_rfc2822(text).ok();
+            match (time(modified), self.date.as_deref().and_then(time)) {
+                (Some(modified), Some(sent)) => {
+                    let age = (sent - modified).num_seconds();
+                    (-1..1).contains(&age)
+                }
+                _ => false,
+            }
+        };
         self.etag
             .as_deref()
-            .filter(|tag| !tag.starts_with("W/"))
-            .or(self.last_modified.as_deref())
+            .filter(|tag| tag.starts_with('"'))
+            .or(self
+                .last_modified
+                .as_deref()
+                .filter(|modified| !made_for_this_reply(modified)))
     }
 }
 
@@ -2286,6 +2328,64 @@ pub fn ytdlp_output_template(output_path: &Path) -> String {
 #[cfg(unix)]
 const YTDLP_GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
+/// Process groups of the queue's yt-dlp downloads running now, for
+/// [`stop_downloads_at_exit`]. Lock-free, because a signal handler reads it.
+// shortcut: 64 slots; a 65th concurrent yt-dlp download isn't stopped at
+// exit. The concurrency setting stops far below that.
+#[cfg(unix)]
+static RUNNING_GROUPS: [std::sync::atomic::AtomicI32; 64] =
+    [const { std::sync::atomic::AtomicI32::new(0) }; 64];
+
+#[cfg(unix)]
+fn track_group(pgid: libc::pid_t) {
+    use std::sync::atomic::Ordering::SeqCst;
+    for slot in &RUNNING_GROUPS {
+        if slot.compare_exchange(0, pgid, SeqCst, SeqCst).is_ok() {
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn untrack_group(pgid: libc::pid_t) {
+    use std::sync::atomic::Ordering::SeqCst;
+    for slot in &RUNNING_GROUPS {
+        let _ = slot.compare_exchange(pgid, 0, SeqCst, SeqCst);
+    }
+}
+
+/// `SIGKILL` every tracked group. Only async-signal-safe calls.
+#[cfg(unix)]
+extern "C" fn kill_running_groups() {
+    for slot in &RUNNING_GROUPS {
+        let pgid = slot.load(std::sync::atomic::Ordering::SeqCst);
+        if pgid > 1 {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn end_on_signal(signal: libc::c_int) {
+    kill_running_groups();
+    unsafe { libc::_exit(128 + signal) }
+}
+
+/// Stop the queue's yt-dlp process groups when this process ends: on a
+/// normal exit (Quit, the window closing) and on SIGTERM, SIGINT and SIGHUP.
+/// They lead their own groups, so nothing else would stop them, and they
+/// would keep downloading with no app to show it. A crash or a forced quit
+/// (SIGKILL) still leaves them.
+pub fn stop_downloads_at_exit() {
+    #[cfg(unix)]
+    unsafe {
+        libc::atexit(kill_running_groups);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::signal(signal, end_on_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
 /// yt-dlp's `Child`. When yt-dlp leads its own process group (the queue's
 /// downloads), dropping this — Cancel, Remove and Pause abort the task that
 /// awaits it — kills the whole group, so an ffmpeg yt-dlp started for a
@@ -2299,21 +2399,43 @@ impl YtDlpChild {
     /// `SIGKILL` the group, then wait, bounded, until it has no member left.
     /// Only while yt-dlp is unreaped (`id()` is `Some`): until then its pid
     /// is the group's id and cannot have been reused.
+    ///
+    /// Whoever drops the download learns from that drop that the group is
+    /// gone (`QueueManager::wait_stopped`), so the wait happens here. It
+    /// must not hold up the runtime's other tasks meanwhile (R-2).
     fn kill_group(&mut self) {
         #[cfg(unix)]
         if let (true, Some(pid)) = (self.group, self.child.id()) {
             let pgid = pid as libc::pid_t;
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            let deadline = std::time::Instant::now() + YTDLP_GROUP_EXIT_WAIT;
-            loop {
-                // Reap yt-dlp: its zombie would keep the group alive.
-                let _ = self.child.try_wait();
-                // Signal 0 only asks whether the group still has a member.
-                if unsafe { libc::killpg(pgid, 0) } != 0 || std::time::Instant::now() >= deadline {
-                    break;
+            let child = &mut self.child;
+            let mut wait_for_exit = move || {
+                let deadline = std::time::Instant::now() + YTDLP_GROUP_EXIT_WAIT;
+                loop {
+                    // Reap yt-dlp: its zombie would keep the group alive.
+                    let _ = child.try_wait();
+                    // Signal 0 only asks whether the group still has a member.
+                    if unsafe { libc::killpg(pgid, 0) } != 0
+                        || std::time::Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+            };
+            // A drop runs on one of the runtime's threads. `block_in_place`
+            // moves that thread's other tasks to another one first; it
+            // panics on a current-thread runtime (tests), which has no
+            // other thread, and simply runs the closure outside a runtime.
+            let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+                runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+            });
+            if multi_thread {
+                tokio::task::block_in_place(wait_for_exit);
+            } else {
+                wait_for_exit();
             }
+            untrack_group(pgid);
         }
         // shortcut: on Windows a Job Object would do this; until then an
         // ffmpeg outlives Cancel there (not verified anyway, BLK-4).
@@ -4752,6 +4874,108 @@ exit 1\n",
         );
     }
 
+    /// The app ending must not leave a download's yt-dlp and ffmpeg running
+    /// with no app to show or stop them. A helper process (this test binary
+    /// again) starts a queue-style download and then ends as the app does.
+    #[cfg(unix)]
+    #[test]
+    fn ending_the_process_stops_its_download_process_groups() {
+        use std::os::unix::fs::PermissionsExt;
+        const HELPER: &str = "RUSTLOADER_TEST_EXIT_HELPER";
+        const HOW: &str = "RUSTLOADER_TEST_EXIT_HOW";
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            stop_downloads_at_exit();
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            let engine = DownloadEngine::default()
+                .with_ytdlp_process_group()
+                .with_ytdlp_program(dir.join("fake-yt-dlp.sh").to_str().expect("utf-8"));
+            let output = dir.join("out.mp4");
+            let (tx, _rx) = mpsc::channel::<DownloadProgress>(64);
+            runtime.spawn(async move {
+                let _ = engine
+                    .download_via_ytdlp(
+                        "https://example.com/watch?v=test123",
+                        None,
+                        &OutputFormat::Best,
+                        &output,
+                        tx,
+                    )
+                    .await;
+            });
+            while !dir.join("child-pid").exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if std::env::var(HOW).as_deref() == Ok("exit") {
+                // What Quit and a closed window come to.
+                std::process::exit(0);
+            }
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+
+        let read_pid = |file: &Path| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let text = std::fs::read_to_string(file).unwrap_or_default();
+                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                    return pid;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{file:?} never written"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        for how in ["exit", "sigterm"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let stub = tmp.path().join("fake-yt-dlp.sh");
+            // yt-dlp with an ffmpeg under it.
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\necho $$ > {dir}/pid\nsleep 30 &\necho $! > {dir}/child-pid\nwait\n",
+                    dir = tmp.path().display()
+                ),
+            )
+            .expect("write stub");
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+
+            let mut helper = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args([
+                    "--exact",
+                    "downloader::engine::tests::ending_the_process_stops_its_download_process_groups",
+                ])
+                .env(HELPER, tmp.path())
+                .env(HOW, how)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("helper");
+            let ytdlp = read_pid(&tmp.path().join("pid"));
+            let ffmpeg = read_pid(&tmp.path().join("child-pid"));
+            if how == "sigterm" {
+                unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGTERM) };
+            }
+            helper.wait().expect("helper ended");
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for (name, pid) in [("yt-dlp", ytdlp), ("ffmpeg", ffmpeg)] {
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{name} ({pid}) outlived the app ({how})"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
     /// The CLI's engine (the default) leaves yt-dlp in the caller's process
     /// group, where a terminal's Ctrl+C reaches it; only the queue's
     /// (`with_ytdlp_process_group`) makes it lead a group of its own.
@@ -5029,6 +5253,38 @@ mod resume_validator_tests {
                 .all(|v| !v.starts_with("W/") && v.ends_with("GMT")),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn only_a_validator_that_identifies_a_version_is_sent_as_if_range() {
+        let probe = |etag: Option<&str>, modified: Option<&str>, date: Option<&str>| ProbeResult {
+            supports_ranges: true,
+            size: 1,
+            content_type: None,
+            final_url: None,
+            content_disposition: None,
+            etag: etag.map(str::to_string),
+            last_modified: modified.map(str::to_string),
+            date: date.map(str::to_string),
+        };
+        let (old, now) = (
+            "Mon, 05 Jan 2026 00:00:00 GMT",
+            "Fri, 04 Dec 2026 10:00:00 GMT",
+        );
+        let strong = probe(Some("\"v1\""), Some(old), Some(now));
+        assert_eq!(strong.if_range(), Some("\"v1\""));
+        // Not an entity tag: replies would be compared with it as a date.
+        assert_eq!(
+            probe(Some("v1"), Some(old), Some(now)).if_range(),
+            Some(old)
+        );
+        assert_eq!(probe(Some("W/\"v1\""), None, Some(now)).if_range(), None);
+        // A date made for the reply that carries it names no version.
+        assert_eq!(probe(None, Some(now), Some(now)).if_range(), None);
+        assert_eq!(probe(None, Some(old), None).if_range(), Some(old));
+        // A clock ahead of the reply's `Date` still names a version.
+        let ahead = "Fri, 04 Dec 2026 13:00:00 GMT";
+        assert_eq!(probe(None, Some(ahead), Some(now)).if_range(), Some(ahead));
     }
 }
 
@@ -5358,5 +5614,346 @@ mod download_file_tests {
         let done = download(&url, &output).await.expect("download");
         assert_eq!(std::fs::read(&done).expect("output"), body);
         assert_eq!(names(tmp.path()), vec!["out.mp4"]);
+    }
+}
+
+/// R-8: the scenarios the other modules don't reach, each checked against the
+/// exact bytes served.
+#[cfg(test)]
+mod scenario_tests {
+    use super::*;
+    use crate::downloader::resume_guard::sidecar_path;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answers every request with what `reply` makes of its head, then closes
+    /// the connection. `None` keeps it open and silent.
+    async fn serve(reply: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static) -> String {
+        serve_paced(reply, Duration::ZERO, false).await
+    }
+
+    /// The same, sent in eight pieces `gap` apart; `hold` keeps the
+    /// connection open afterwards instead of closing it.
+    async fn serve_paced(
+        reply: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+        gap: Duration,
+        hold: bool,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = Arc::new(reply);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let reply = Arc::clone(&reply);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let Some(bytes) = reply(&String::from_utf8_lossy(&head)) else {
+                        return std::future::pending().await;
+                    };
+                    for piece in bytes.chunks(bytes.len().div_ceil(8).max(1)) {
+                        let _ = socket.write_all(piece).await;
+                        let _ = socket.flush().await;
+                        tokio::time::sleep(gap).await;
+                    }
+                    if hold {
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/clip.mp4")
+    }
+
+    fn body(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    /// A whole-file answer from a server without Range support.
+    fn whole(body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The same without a length: chunked, `finished` or cut off mid-way.
+    fn chunked(body: &[u8], finished: bool) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n".to_vec();
+        for piece in body.chunks(1000) {
+            out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            out.extend_from_slice(piece);
+            out.extend_from_slice(b"\r\n");
+        }
+        if finished {
+            out.extend_from_slice(b"0\r\n\r\n");
+        }
+        out
+    }
+
+    /// The range `head` asks for, from a server that supports them.
+    fn ranged(head: &str, body: &[u8]) -> Vec<u8> {
+        let last = body.len() - 1;
+        let (start, end) = head
+            .lines()
+            .find_map(|line| {
+                let line = line.to_ascii_lowercase();
+                let spec = line.strip_prefix("range: bytes=")?.trim().to_string();
+                let (start, end) = spec.split_once('-')?;
+                Some((start.parse().ok()?, end.parse().unwrap_or(last).min(last)))
+            })
+            .unwrap_or((0, last));
+        let mut out = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+            body.len(),
+            end - start + 1
+        )
+        .into_bytes();
+        out.extend_from_slice(&body[start..=end]);
+        out
+    }
+
+    fn engine() -> DownloadEngine {
+        DownloadEngine::new(DownloadConfig {
+            segments: 4,
+            retry_attempts: 1,
+            retry_delay: Duration::from_millis(10),
+            request_delay: Duration::ZERO,
+            ..Default::default()
+        })
+    }
+
+    /// A progress channel that is always read, as the queue reads it.
+    fn progress() -> mpsc::Sender<DownloadProgress> {
+        let (tx, mut rx) = mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        tx
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_saved_empty() {
+        let url = serve(|_| Some(whole(b""))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let saved = engine()
+            .download(&url, &dir.path().join("clip.mp4"), progress())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"");
+        assert_eq!(names(dir.path()), ["clip.mp4"]);
+    }
+
+    #[tokio::test]
+    async fn a_chunked_file_is_saved_whole_or_not_at_all() {
+        let served = body(300_000);
+        let dir = tempfile::tempdir().unwrap();
+
+        let all = served.clone();
+        let url = serve(move |_| Some(chunked(&all, true))).await;
+        let saved = engine()
+            .download(&url, &dir.path().join("whole.mp4"), progress())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), served);
+
+        // The same transfer ending early is a failure, not a shorter file.
+        let cut = served.clone();
+        let url = serve(move |_| Some(chunked(&cut[..150_000], false))).await;
+        let result = engine()
+            .download(&url, &dir.path().join("cut.mp4"), progress())
+            .await;
+        assert!(result.is_err(), "a cut transfer was reported complete");
+        assert_eq!(names(dir.path()), ["whole.mp4"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_written_is_named_as_the_problem() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root may write anywhere
+        }
+        let served = body(4096);
+        let url = serve(move |_| Some(whole(&served))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = engine()
+            .download(&url, &locked.join("clip.mp4"), progress())
+            .await;
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = format!("{:#}", result.unwrap_err());
+        assert_eq!(
+            crate::utils::classify_error(&error),
+            crate::utils::ErrorKind::CannotWrite,
+            "{error}"
+        );
+        assert!(names(&locked).is_empty(), "{:?}", names(&locked));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_resume_record_starts_the_download_over() {
+        let served = body(2 * 1024 * 1024);
+        let answer = served.clone();
+        let url = serve(move |head| Some(ranged(head, &answer))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("clip.mp4");
+        // What a crash while saving progress could leave: a download file of
+        // the right size holding other bytes, and a record that can't be read.
+        std::fs::write(merging_temp_path(&output), vec![0xEE; served.len()]).unwrap();
+        std::fs::write(sidecar_path(&output), b"{\"url\": \"http").unwrap();
+
+        let saved = engine().download(&url, &output, progress()).await.unwrap();
+
+        assert!(std::fs::read(&saved).unwrap() == served, "bytes differ");
+        assert_eq!(names(dir.path()), ["clip.mp4"]);
+    }
+
+    /// A reply that states no length ends when the connection closes, cut
+    /// short or not. Where the first answer gave the size, it is held to it.
+    #[tokio::test]
+    async fn a_reply_without_a_length_is_held_to_the_size_first_given() {
+        let served = body(300_000);
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sent, whole_file) in [("whole.mp4", 300_000, true), ("cut.mp4", 150_000, false)]
+        {
+            let all = served.clone();
+            let url = serve(move |head| {
+                // The first request asks for one byte; this server ignores that.
+                if head.to_ascii_lowercase().contains("range: bytes=0-0") {
+                    return Some(whole(&all));
+                }
+                let mut reply =
+                    b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n"
+                        .to_vec();
+                reply.extend_from_slice(&all[..sent]);
+                Some(reply)
+            })
+            .await;
+            let result = engine()
+                .download(&url, &dir.path().join(name), progress())
+                .await;
+            assert_eq!(result.is_ok(), whole_file, "{name}: {result:?}");
+        }
+        assert_eq!(std::fs::read(dir.path().join("whole.mp4")).unwrap(), served);
+        assert_eq!(names(dir.path()), ["whole.mp4"]);
+    }
+
+    /// Nobody reading the progress must not end the transfer early and call
+    /// what arrived so far the file.
+    #[tokio::test]
+    async fn a_download_whose_progress_nobody_reads_is_still_whole() {
+        let served = body(300_000);
+        let all = served.clone();
+        let url = serve_paced(
+            move |_| Some(whole(&all)),
+            Duration::from_millis(300),
+            false,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        drop(rx);
+        let saved = engine()
+            .download(&url, &dir.path().join("clip.mp4"), tx)
+            .await
+            .unwrap();
+        assert!(std::fs::read(&saved).unwrap() == served, "bytes differ");
+    }
+
+    /// A resume record whose counts run past their segments was not written
+    /// by a download: trusting it would publish whatever the file holds.
+    #[tokio::test]
+    async fn a_resume_record_with_impossible_counts_starts_the_download_over() {
+        let served = body(2 * 1024 * 1024);
+        let answer = served.clone();
+        let url = serve(move |head| Some(ranged(head, &answer))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("clip.mp4");
+        let plan = calculate_segments(served.len() as u64, 4, &output);
+        std::fs::write(merging_temp_path(&output), vec![0xEE; served.len()]).unwrap();
+        write_sidecar(
+            &sidecar_path(&output),
+            &ResumeIdentity::new(&url, served.len() as u64, 4)
+                .with_written(vec![u64::MAX; plan.len()]),
+        )
+        .await
+        .unwrap();
+
+        let saved = engine().download(&url, &output, progress()).await.unwrap();
+
+        assert!(std::fs::read(&saved).unwrap() == served, "bytes differ");
+        assert_eq!(names(dir.path()), ["clip.mp4"]);
+    }
+
+    /// Cancelling while bytes are arriving leaves the unfinished download
+    /// file and its record, and nothing under the finished name.
+    #[tokio::test]
+    async fn a_download_cancelled_mid_transfer_leaves_no_finished_file() {
+        let served = body(2 * 1024 * 1024);
+        let answer = served.clone();
+        let url = serve_paced(
+            move |head| {
+                let mut reply = ranged(head, &answer);
+                if !head.to_ascii_lowercase().contains("range: bytes=0-0") {
+                    // Half of what was promised, then silence.
+                    reply.truncate(reply.len() - answer.len() / 2);
+                }
+                Some(reply)
+            },
+            Duration::ZERO,
+            true,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("clip.mp4");
+        let engine = engine();
+        let download = engine.download(&url, &output, progress());
+        assert!(tokio::time::timeout(Duration::from_millis(2500), download)
+            .await
+            .is_err());
+        let unfinished = [merging_temp_path(&output), sidecar_path(&output)]
+            .map(|path| path.file_name().unwrap().to_string_lossy().to_string());
+        let left = names(dir.path());
+        assert!(!left.is_empty(), "nothing had been written yet");
+        assert!(
+            left.iter().all(|name| unfinished.contains(name)),
+            "{left:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_cancelled_before_the_server_answers_leaves_nothing() {
+        let url = serve(|_| None).await;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine();
+        // Dropping the future is how the queue cancels.
+        let output = dir.path().join("clip.mp4");
+        let download = engine.download(&url, &output, progress());
+        assert!(tokio::time::timeout(Duration::from_millis(300), download)
+            .await
+            .is_err());
+        assert!(names(dir.path()).is_empty(), "{:?}", names(dir.path()));
     }
 }

@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Not released. These changes are on the development branch after 0.12.0.
+
+### Changed
+- **macOS only.** Rustloader is now developed and released for macOS, on
+  Intel and Apple Silicon (tested by hand on an Intel Mac; on Apple Silicon
+  only CI's tests and CLI smoke run). 0.12.0 was the last release with Windows and
+  Linux files; they stay available on its release page. CI still builds the
+  shared code on Linux and Windows as a non-blocking check.
+- **One Rustloader at a time.** Opening Rustloader while it is already running
+  says so and exits, instead of two copies sharing one database, download
+  log and browser connection.
+- The macOS app needs macOS 12 or newer. The tools inside it always did; the
+  app now says so itself.
+- The macOS app lists the licences of the tools inside it
+  (`THIRD-PARTY-NOTICES.txt`). Its yt-dlp and ffmpeg builds are GPLv3+.
+
+### 🔒 Security
+- A partial reply from a server is checked before any of it is written:
+  which bytes it says it carries, and the file length it names. A reply for
+  other bytes, one that doesn't say, or a whole-file reply where part of the
+  file was asked for, is refused instead of being written into the file.
+- A file that changes on the server while it downloads now also stops the
+  download when the server answers with part of the new version; 0.12.0
+  caught it only when the server answered with the whole new file. It needs
+  a strong `ETag` from the server, or a `Last-Modified` date that is not the
+  time of the reply that carries it.
+- Files the app's queue finishes are marked as downloaded from the internet,
+  as a browser's downloads are, so macOS checks an app, script or disk image
+  before it first opens it. The command line does not mark its files.
+- Thumbnails: a public-looking name that resolves to an address on the local
+  network is no longer fetched. Names that belong to a local network
+  (`.local`, `.lan`, `.home.arpa`, `.internal`, a name without a dot) still
+  are, when the link being checked is on that same name.
+- The Download Location check also refuses a folder whose `Rustloader` library
+  would be inside Rustloader's own data folder.
+- A video-engine update that was cut short no longer leaves its temporary
+  files behind: a later launch clears them once they are an hour old.
+
+### 🛡️ Reliability
+- Pause, Cancel and Remove act at once while a link is being checked or a
+  download is starting.
+- A new link check replaces the one before it, and a late answer for an
+  earlier link is ignored.
+- Pause waits until the download's helper processes have stopped, so a quick
+  Resume starts cleanly.
+- Quitting Rustloader stops the video downloads it was running. Their helper
+  processes no longer keep going in the background. A crash or a forced quit
+  can still leave them.
+- A finished file that couldn't be moved into the library is moved at the
+  next launch.
+- Stopping a download no longer holds up other work for up to two seconds.
+- A Pause can no longer end up shown as Cancelled.
+- A download that keeps making progress is no longer given up on five
+  minutes after its first interruption; one whose disk is full, or whose
+  folder can't be written, fails at once instead of retrying.
+- A direct download whose server stops sending early is reported as failed
+  when the server had said how long the file is.
+- A damaged resume record starts the download over instead of trusting it.
+
+### 🐛 Fixed
+- A download that can't be saved because its folder can't be written, or the
+  disk is full, says so, instead of "Unable to process this URL".
+- A start that fails no longer ends another link's pending start.
+- Open File, Show in Folder and Download Update no longer freeze the window
+  while the system opens them, and give up after five minutes if it never
+  answers.
+
 ### Planned
 - Browser integration next phases: per-task download-stage cookies,
   Firefox/Edge packaging and store submission (see

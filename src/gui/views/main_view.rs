@@ -731,6 +731,7 @@ fn failure_title(kind: ErrorKind) -> &'static str {
             "Couldn't prepare this link"
         }
         ErrorKind::DiskFull => "Not enough free space",
+        ErrorKind::CannotWrite => "Can't save to this folder",
         ErrorKind::NotMedia => "This link didn't give a file",
         ErrorKind::ServerBusy => "The site is busy",
     }

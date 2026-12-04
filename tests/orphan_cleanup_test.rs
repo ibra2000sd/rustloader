@@ -20,9 +20,10 @@ async fn make_queue_manager(base_dir: &Path) -> QueueManager {
         ..Default::default()
     };
     let engine = DownloadEngine::new(config);
-    let org = FileOrganizer::new(OrganizationSettings::default())
-        .await
-        .expect("file organizer");
+    let org = FileOrganizer {
+        base_dir: base_dir.join("library"),
+        settings: OrganizationSettings::default(),
+    };
     let meta = MetadataManager::new(base_dir);
     QueueManager::new(1, engine, org, meta, event_log)
 }

@@ -5,7 +5,9 @@ documents the exact steps to code-sign and notarize it once a paid
 **Apple Developer** account and a **Developer ID Application** certificate
 are available. Do not run any of this without them.
 
-Until then, a technical user bypasses Gatekeeper with right-click → Open, or:
+Until then, the first launch has to be allowed by hand: System Settings →
+Privacy & Security → Open Anyway (on macOS 12, System Preferences → Security
+& Privacy → General; before macOS 15, Control-click → Open also works), or:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Rustloader.app

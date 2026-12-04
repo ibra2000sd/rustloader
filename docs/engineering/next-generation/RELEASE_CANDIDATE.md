@@ -1,6 +1,35 @@
 # Local builds and the installed app (redesign mission M8, visual polish, final install)
 
-**Status (2026-12-02):** the build from `eeee8f7` is installed as `/Applications/Rustloader.app` on this Mac (below). Nothing is published. The app is **not signed or notarised**, and the version is still **0.11.0**, marked as a development build. Releasing it, and under which version, is the owner's decision.
+## M1 candidate (2026-12-04): built and verified, not installed, not released
+
+`Rustloader-0.12.0-dev-a533930.dmg` is a universal development build of M1 (macOS foundation, security, reliability: `M1_LEDGER.md`), made from a clean worktree of `m1/work` at `a533930`. The version stays 0.12.0, labelled "development build a533930" in `--version`, the sidebar and Get Info (DEC-25). There is no tag and no GitHub release. The app is **not signed and not notarized**. `/Applications/Rustloader.app` on the maintainer's Mac is still the published 0.12.0: nothing replaced it.
+
+| File | Size | SHA-256 |
+|---|---:|---|
+| `Rustloader-0.12.0-dev-a533930.dmg` | 296,414,068 bytes | `672490a88eea29e6eaa37e23b44957639e723aacb68b6beebd46e7a361ccc92b` |
+| `Rustloader.app/Contents/MacOS/Rustloader` (x86_64 + arm64) | — | `132e8d66cad5c4cdbd5ed83b9cd4633b4be87b8f4e3d4b1e5e7dae4dae0e2bcd` |
+
+It is kept in `dist/m1-candidate-a533930/` of the maintainer's checkout (ignored by git) with its checksum file, the bundled tools' hashes, 23 window captures, the logs of every check below and `MANIFEST.txt`, which has the steps to try it, install it and go back.
+
+- **Build:** `scripts/build-macos-app.sh` with rustc 1.96.0 on an Intel Mac (macOS 13.7.8). The bundled tools are the pinned ones, each download checked against its SHA-256: yt-dlp 2026.11.23, deno 2.9.8, ffmpeg and ffprobe 9.1. Their four files have the same hashes as in the published 0.12.0 `.dmg`. Every Mach-O in the bundle has both slices (`lipo`); the minimum system is macOS 12.0; the bundle carries `THIRD-PARTY-NOTICES.txt` and the GPL text (BLK-5 is still the owner's decision).
+- **Signature:** no Developer ID signature and no notarization, as for 0.12.0. For the Intel half `codesign` reports "code object is not signed at all"; the Apple Silicon half carries only the ad-hoc signature the linker gives every arm64 binary, which names no developer. `spctl` rejects the app ("no usable signature"). A downloaded copy carries the quarantine mark, and macOS then refuses an unsigned app's first launch until it is allowed (README, "First run on macOS (unsigned app)"). The image in `dist/` was never downloaded and carries no mark: whether macOS asks at its first launch was not tried, and every check started the binary directly.
+- **Checks on this build** (all on the Intel Mac; logs in `dist/m1-candidate-a533930/evidence/`):
+  - `tools/local-ci/check-bundle.sh --youtube`: pass. Structure, the tools under Finder's `PATH`, a direct download, the window starting with a 0700 data folder, and one public YouTube video saved as an MP4 that `ffprobe` reads as H.264 and AAC.
+  - Upgrade test on a disposable copy of the real profile, under a temporary home: the candidate starts, opens no file of the real profile, takes the instance lock, a second launch says it is already running (a line on stderr, then a dialog that waits for OK; the test read the line and stopped that process after 6 s) and the first window stays, SIGTERM ends it; history rows (2), settings and schema are unchanged, `integrity_check` passes and the event log is only appended to.
+  - Rollback test (`rollback-test.sh`): the published 0.12.0 binary was then started on that same copy, to which the candidate had added only `rustloader.lock` (no download ran in either). It opens the database, loads the queue and the two history rows, logs no error, and leaves rows, settings, schema and the event log as they were.
+  - Command line with the bundled tools on local fixtures: a direct MP4 (same bytes), the same clip behind a page through yt-dlp as MP4 and as MP3, three failures (nothing listening, a 404, a page with no video: exit 1, a reason, no file left), and a disk that fills during the transfer (exit 1, "No space left on device"; the partial file and its resume record stay for a retry).
+  - The `.dmg` passes `hdiutil verify`, and the app inside it is identical to the app these checks ran on (`diff -r`).
+- **Benchmarks against the installed 0.12.0** (CLI, 200 MiB over loopback): no change measured in transfer time, CPU time, memory or `--version` time; no speed claim (`PERFORMANCE_BASELINES.md`).
+- **Source gates:** `M1_LEDGER.md`, "Final gates": 504 tests, clippy, fmt, audit and seven release-binary checks, on `864e3ac` (the same code as `a533930`) and again on `7937a42`.
+- **One line of source is newer than this build.** `7937a42` put `#[cfg(unix)]` on the start-up sweep in `src/main.rs`, so that the Windows build compiles again (found by CI on pull request #113). On macOS the guard is true, so the same statement is compiled as before and the candidate was not rebuilt; its label still says `a533930`.
+- **Real window:** 23 captures at `a533930` in Dark and Light, from 800x500 to 1440x900, each looked at by the agent. They are 22 different pictures: the download ends before the "active" Queue capture, so `04-queue-active-dark.png` is the same picture as `05-queue-done-dark.png`, and a row in progress is not among them. The design is 0.12.0's: M1 changed no screen's layout. It added the "already running" dialog and a few status and failure messages, which the captures don't show.
+- **Rollback:** the database schema, the event log format and the resume record are the same as in 0.12.0. The candidate adds `rustloader.lock` to the data folder, which 0.12.0 ignores. The rollback test above ran 0.12.0 on a profile the candidate had been started on; that 0.12.0 reads what M1 writes rests on the unchanged database, event-log and resume-record code, not on that run. To go back, quit the app and install `Rustloader-0.12.0.dmg` again (`dist/release-prep/v0.12.0/` or the GitHub release).
+- **Not verified:** the window driven by a person; Apple Silicon hardware (the arm64 half is built and structurally checked only, BLK-8); a signed-in browser; macOS's first-open prompt for a marked download (I-15); any macOS other than 13.7.8.
+- **Needs the owner:** whether and how to release this (version, signing and notarization, BLK-2), the GPL bundling decision (BLK-5), and installing it over 0.12.0 (quit the app first; `MANIFEST.txt`).
+
+**Status (2026-12-03): superseded by the release.** v0.12.0 is published (tag `v0.12.0` at `main` `2246530`), and `/Applications/Rustloader.app` on this Mac is that release, installed from its DMG; the previous `eeee8f7` app and the data are backed up in `~/Library/Application Support/Rustloader Backups/20261203-210614-pre-0.12.0/`. The rest of this file records the local builds before the release.
+
+**Earlier status (2026-12-02):** the build from `eeee8f7` is installed as `/Applications/Rustloader.app` on this Mac (below). Nothing is published. The app is **not signed or notarised**, and the version is still **0.11.0**, marked as a development build. Releasing it, and under which version, is the owner's decision.
 
 ## Installed build (2026-12-02)
 

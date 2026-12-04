@@ -1,43 +1,48 @@
 # Security Policy
 
-## Supported Versions
+## Supported versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
-| < 0.1   | :x:                |
+| Version | Supported |
+| ------- | --------- |
+| The latest release, on macOS | Yes |
+| v0.12.0 on Windows and Linux | No. It was the last release for them and receives no fixes |
+| Anything older | No |
 
-## Reporting a Vulnerability
+Fixed advisories are listed under
+[Security advisories](https://github.com/ibra2000sd/rustloader/security/advisories).
 
-If you discover a security vulnerability in Rustloader, please report it responsibly:
+## Reporting a vulnerability
 
-1. **DO NOT** open a public issue
-2. Email: security@example.com
-3. Include:
-   - Description of the vulnerability
-   - Steps to reproduce
-   - Potential impact
-   - Suggested fix (if any)
+Please don't put the details in a public issue.
 
-## Response Timeline
+GitHub's private reporting ("Report a vulnerability" on the repository's
+Security tab) is the intended channel, but as of 2026-12-04 it is not turned
+on for this repository. Until it is, open an issue that says only that you
+have a security report for the maintainer, with no details; the maintainer
+can then arrange a private channel.
 
-- **Initial Response**: Within 48 hours
-- **Assessment**: Within 7 days
-- **Fix Timeline**: Depends on severity
-  - Critical: 24-48 hours
-  - High: 7 days
-  - Medium: 30 days
-  - Low: Next release
+A useful report has: what the problem is, the steps to reproduce it, the
+version (`rustloader --version`, or About in Settings) and what an attacker
+gains.
 
-## Security Measures
+Rustloader is maintained by one person. Reports are read and answered as soon
+as the maintainer can; there is no guaranteed response time.
 
-This project implements:
-- Automated dependency auditing (cargo-audit)
-- License compliance checking (cargo-deny)
-- Supply chain security (cargo-vet)
-- Path traversal protection in file handling
-- Input sanitization for filenames
+## What the project does
 
-## Known Issues
+- `cargo audit` runs in CI on every pull request to `main` and every push
+  to it.
+- A `deny.toml` (licences, sources) exists for `cargo deny`, but CI doesn't
+  run it and it needs updating for the current cargo-deny.
+- File names from servers are sanitized, and downloads can't be written into
+  the app's data folder.
+- Bundled tools are pinned versions checked against their publishers'
+  SHA-256; video-engine updates are checked against yt-dlp's signed checksum
+  list.
+- Release builds are not code-signed or notarized (see
+  [SIGNING.md](SIGNING.md)); verify a download against `SHA256SUMS.txt`.
 
-See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for current security-related limitations.
+## Known issues
+
+See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for current security-related
+limitations.

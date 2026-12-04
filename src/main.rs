@@ -47,12 +47,52 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
+    // One window per data folder. Held until the process ends.
+    let instance = match rustloader::utils::lock_instance() {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("Rustloader is already running.");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Info)
+                .set_title("Rustloader is already running")
+                .set_description(
+                    "Another Rustloader window is using your downloads and history. \
+                     Switch to it, or quit it before starting Rustloader again.",
+                )
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return Ok(());
+        }
+        Err(message) => {
+            eprintln!("ERROR: {message}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Rustloader can't start")
+                .set_description(message.as_str())
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            std::process::exit(1);
+        }
+    };
+
+    // Clear what an engine update that was cut short left behind. The sweep
+    // leaves recent files alone: 0.12.0 and older don't take the lock above,
+    // so one of them may be installing now.
+    #[cfg(unix)]
+    if let Some(root) = rustloader::utils::engine_update::components_dir() {
+        rustloader::utils::engine_update::sweep_leftovers(&root);
+    }
+
     // A database that can't be opened used to panic inside the GUI before any
     // window appeared; ask here instead, where a dialog can still explain.
-    if let Err(message) = ensure_database_opens() {
+    if let Err(message) = ensure_database_opens(&instance) {
         eprintln!("ERROR: {message}");
         std::process::exit(1);
     }
+
+    // The queue's downloads run in process groups of their own; end them
+    // with the app.
+    rustloader::downloader::engine::stop_downloads_at_exit();
 
     // Start the GUI application (synchronous entrypoint). Startup warnings are
     // passed in as flags so the GUI can surface them as a banner.
@@ -98,7 +138,7 @@ fn main() -> Result<()> {
 /// usable database, let the user either move it aside (it is renamed, never
 /// deleted) and start with an empty one, or quit. Any other failure is shown
 /// and nothing is changed. Err when Rustloader should not start.
-fn ensure_database_opens() -> Result<(), String> {
+fn ensure_database_opens(instance: &std::fs::File) -> Result<(), String> {
     let db_path = rustloader::utils::get_database_path();
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let Err(failure) = runtime.block_on(rustloader::database::verify_database(&db_path)) else {
@@ -138,6 +178,8 @@ fn ensure_database_opens() -> Result<(), String> {
     // The dialog started AppKit, and winit refuses to start its event loop in
     // a process where that already happened: open the window in a fresh one.
     if cfg!(target_os = "macos") {
+        // The new process takes the one-window lock itself.
+        let _ = instance.unlock();
         relaunch();
     }
     Ok(())

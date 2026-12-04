@@ -63,12 +63,10 @@ async fn test_persistence_rehydration() {
     };
     let engine = DownloadEngine::new(config);
     let org_settings = OrganizationSettings::default();
-    // Use a separate dir for organization to avoid cluttering test root if needed,
-    // but base_dir is fine.
-    // FileOrganizer::new is async
-    let file_organizer = FileOrganizer::new(org_settings)
-        .await
-        .expect("Failed to create FileOrganizer");
+    let file_organizer = FileOrganizer {
+        base_dir: base_dir.join("library"),
+        settings: org_settings,
+    };
     let metadata_manager = MetadataManager::new(&base_dir);
 
     let queue_manager = QueueManager::new(
@@ -150,9 +148,10 @@ async fn test_persistence_corruption_resilience() {
         ..Default::default()
     };
     let engine = DownloadEngine::new(config);
-    let org = FileOrganizer::new(OrganizationSettings::default())
-        .await
-        .unwrap();
+    let org = FileOrganizer {
+        base_dir: base_dir.join("library"),
+        settings: OrganizationSettings::default(),
+    };
     let meta = MetadataManager::new(&base_dir);
 
     let qm = QueueManager::new(1, engine, org, meta, event_log);
@@ -237,9 +236,10 @@ async fn test_persistence_insecure_tls_backward_compat() {
         segments: 1,
         ..Default::default()
     });
-    let org = FileOrganizer::new(OrganizationSettings::default())
-        .await
-        .unwrap();
+    let org = FileOrganizer {
+        base_dir: base_dir.join("library"),
+        settings: OrganizationSettings::default(),
+    };
     let meta = MetadataManager::new(&base_dir);
     let qm = QueueManager::new(1, engine, org, meta, event_log);
 

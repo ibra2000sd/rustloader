@@ -1,6 +1,6 @@
 # Master product vision
 
-A cross-platform desktop download manager that people pick first for permitted content.
+A macOS desktop download manager, for Intel and Apple Silicon Macs, that people pick first for permitted content. (Until 2026-12-04 the aim was cross-platform; v0.12.0 was the last release for Windows and Linux, DEC-21.)
 
 **Areas, in the owner's priority order:**
 1. Security and user-data protection.
@@ -9,7 +9,7 @@ A cross-platform desktop download manager that people pick first for permitted c
 4. Functional completeness.
 5. Measured performance.
 6. UX/UI.
-7. Cross-platform consistency.
+7. The same behaviour on Intel and Apple Silicon Macs. The shared Rust code stays portable where practical.
 8. Maintainability.
 9. Advanced features.
 

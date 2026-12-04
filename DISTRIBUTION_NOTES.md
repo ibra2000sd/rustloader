@@ -1,3 +1,7 @@
+> **Historical document.** It describes v0.1.1 and is kept as it was written.
+> For the current state see [README.md](README.md), [CHANGELOG.md](CHANGELOG.md)
+> and [KNOWN_ISSUES.md](KNOWN_ISSUES.md). Rustloader is macOS-only after v0.12.0.
+
 # Rustloader v0.1.1 - macOS Distribution & Launch Fix
 
 ## Summary

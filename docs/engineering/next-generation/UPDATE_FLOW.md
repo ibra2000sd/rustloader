@@ -2,8 +2,9 @@
 
 **Status (2026-12-02):**
 - M5a is done: truthful status and diagnostics.
-- M5b is done on macOS: updating the video engine (`src/utils/engine_update.rs`). On Windows and Linux the release archives contain only Rustloader, which uses the yt-dlp installed on the system.
+- M5b is done on macOS: updating the video engine (`src/utils/engine_update.rs`). On Windows and Linux the release archives contain only Rustloader, which uses the yt-dlp installed on the system (v0.12.0 was the last release with those archives).
 - The update experience is done: plain-language states, a launch check for the download component, Update Now on New Download, and signed checksums (DEC-19).
+- After 0.12.0 (2026-12-04, not released): one Rustloader runs per data folder (invariant I-14), and each launch clears what a cut-short install left (see "Known limits").
 
 ## The update experience (2026-12-02)
 
@@ -86,7 +87,12 @@ Verified:
 Known limits:
 - A check that finishes after "Use the included version" replaces that confirmation with the check's result, such as "An update is available". The switch back still happens. Accepted from the 2026-12-02 review, because the check results the GUI test hands in can't be told apart from late ones.
 - Failure reasons shown outside Diagnostics are limited to plain ones ("no internet connection", "the update couldn't be verified", and so on); anything with a path, version or component name reads "the update couldn't be installed". The full reason is logged and shown in Diagnostics.
-- Two Rustloader windows running at once don't know each other's launch version, so one's install could prune the other's. Same user, rare; closing it needs a lock.
+- Two Rustloader windows running at once don't know each other's launch version, so one's install could prune the other's. Closed after 0.12.0 by the single-instance lock (invariant I-14). 0.12.0 itself takes no lock, so 0.12.0 and a newer build running together still have this limit.
+- A crashed or force-quit install left `.staging-*` folders, `.download-*` files or `.current.tmp` in `components/yt-dlp/`. After 0.12.0 each launch of the app (not the command line) removes exactly those names (`engine_update::sweep_leftovers`) once the entry itself was last changed an hour or more ago (DEC-26). The launch holds the instance lock, but 0.12.0 and older take none, so a recent file may belong to an install running in one of them. An install already removed them after its own failures.
+- Not checked, by decision (2026-12-04):
+  - The signature's creation time. It is signed data, but checking it adds no protection here and would refuse a valid update on a Mac whose clock is wrong. Replaying an old signed checksum list is bounded another way: the staged engine must report the version that was asked for, and an older version is never offered.
+  - Key expiry and revocation. The pinned key is a bare key packet in the build; expiry and revocation live in self-signatures that would have to be fetched from a place an attacker in that position also controls. Rotating or withdrawing the key is a Rustloader release.
+  - yt-dlp's nightly version names are refused (`is_version`); only stable releases are installed.
 - Re-installing the kept previous version removes it before the new copy is moved into place, so a failure in between loses that rollback copy (the included engine remains).
 - Unit tests that build an extractor now also see an update installed on the developer's machine, as they already see whatever yt-dlp is on `PATH`.
 
