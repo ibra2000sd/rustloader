@@ -1,8 +1,10 @@
 # Local builds and the installed app (redesign mission M8, visual polish, final install)
 
-## M1 candidate (2026-12-04): built and verified, not installed, not released
+## M1 candidate (2026-12-04): superseded by the v0.13.0 release
 
-`Rustloader-0.12.0-dev-a533930.dmg` is a universal development build of M1 (macOS foundation, security, reliability: `M1_LEDGER.md`), made from a clean worktree of `m1/work` at `a533930`. The version stays 0.12.0, labelled "development build a533930" in `--version`, the sidebar and Get Info (DEC-25). There is no tag and no GitHub release. The app is **not signed and not notarized**. `/Applications/Rustloader.app` on the maintainer's Mac is still the published 0.12.0: nothing replaced it.
+**Superseded (2026-12-04).** M1 was released as v0.13.0 from `main` `62cb4fe`, with a `.dmg` built by the release workflow from the tag. That release is what is published and installed (`CURRENT_STATE.md`); this build is kept as the record of what was checked before it.
+
+`Rustloader-0.12.0-dev-a533930.dmg` is a universal development build of M1 (macOS foundation, security, reliability: `M1_LEDGER.md`), made from a clean worktree of `m1/work` at `a533930`. The version stays 0.12.0, labelled "development build a533930" in `--version`, the sidebar and Get Info (DEC-25). It has no tag and no GitHub release, and it was never installed. The app is **not signed and not notarized**.
 
 | File | Size | SHA-256 |
 |---|---:|---|

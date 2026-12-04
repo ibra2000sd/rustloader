@@ -204,3 +204,10 @@ Windows fix below. The commits after `7937a42` change documents only.
     four, and the audit.
   - The job results and logs of both runs are kept beside the candidate
     (`dist/m1-candidate-a533930/evidence/ci-113/`).
+
+## Release
+
+M1 was released as v0.13.0 on 2026-12-04 (`main` `62cb4fe`, pull request
+#114, with the release branch's corrections). S-1 and S-6 have advisories:
+GHSA-8fgx-29w9-5q5p and GHSA-hmgv-28qg-whmp. The release's record is in
+`CURRENT_STATE.md`.

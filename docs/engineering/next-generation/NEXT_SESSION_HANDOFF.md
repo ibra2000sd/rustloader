@@ -1,7 +1,7 @@
 # Next-session handoff
 
 **Mode:** local-first (DEC-4). Work happens on local branches merged into `dev/next-generation` in `/Users/hanafi/rustloader`. That branch is never pushed to the public repository; a local pre-push hook blocks it. Releases reach `main` as a reviewed pull request of the merged tree (v0.12.0, 2026-12-03).
-**Last verified:** M1 (2026-12-04), merged into `dev/next-generation` with nothing else. Full local CI with end-to-end checks ran on the M1 branch on the Intel Mac at `7937a42`, the last code commit: 504 tests, clippy, fmt, audit, seven release-binary checks. The candidate (`a533930`) was built before one later line of source, a `#[cfg(unix)]` that changes nothing on macOS (`RELEASE_CANDIDATE.md`); the other later commits change documents and `tools/bench`. The merged tree is proposed to `main` as pull request #113; what GitHub's runners said is in `M1_LEDGER.md`, "Final gates". The released tree is still `main` `2246530` (Rustloader 0.12.0).
+**Last verified:** v0.13.0 (2026-12-04). CI is green at `main` `62cb4fe` (510 tests on each macOS runner); the release workflow built the `.dmg` from the tag and checked it on an Apple Silicon and an Intel runner; the published files, downloaded without signing in, match `SHA256SUMS.txt`; the published `.dmg` is installed on this Mac. Record: `CURRENT_STATE.md`. `main` is merged back into `dev/next-generation`.
 
 ## Resume steps
 1. `cd /Users/hanafi/rustloader && git status && git log --oneline -8 dev/next-generation`. The checkout must be on `dev/next-generation`. `release-notes-0.11.0.md` is the owner's untracked file: leave it alone.
@@ -16,30 +16,44 @@
    - run the full local CI;
    - update these records.
 
-## Baseline: v0.12.0 is released
-- **Shipped:** v0.12.0 is public and GitHub's Latest release (2026-12-03); its tag is `main` `2246530`. Everything on `dev/next-generation` up to `2a975db` is in it: the redesign mission M1–M8, the visual polish, download staging, the update notice and the rest of `CHANGELOG.md` [0.12.0] (list: `CURRENT_STATE.md`, "Shipped in 0.12.0"). It includes v0.11.1's security fixes.
-- **Post-release:** anything merged into dev after that is unreleased. Record it under `CHANGELOG.md` [Unreleased] and in `CURRENT_STATE.md` ("After 0.12.0"), never in the 0.12.0 entries, and don't describe it as available to users until a release contains it. M1 (below) is the only work integrated since 0.12.0.
-- **M1, unreleased (2026-12-04):** the macOS mission's first milestone is merged into dev: macOS-only policy (DEC-21), security and integrity fixes, reliability fixes, one window per data folder. `M1_LEDGER.md` lists every item with its test; `CHANGELOG.md` [Unreleased] is the user-facing list. The candidate `Rustloader-0.12.0-dev-a533930.dmg` is in `dist/m1-candidate-a533930/` with its checksum, evidence and `MANIFEST.txt` (`RELEASE_CANDIDATE.md`). It is not installed, signed or released.
-- **Installed:** `/Applications/Rustloader.app` on this Mac is the published 0.12.0. The previous `eeee8f7` app, a data copy and a database snapshot are in `~/Library/Application Support/Rustloader Backups/20261203-210614-pre-0.12.0/` (`MANIFEST.txt` has the restore steps). Not verified: Apple Silicon, and Linux or Windows beyond CI.
+## Baseline: v0.13.0 is released
+- **Shipped:** v0.13.0 is public and GitHub's Latest release (2026-12-04); its tag is `main` `62cb4fe` (#114). It holds M1 (#113) and the release branch's corrections: `CHANGELOG.md` [0.13.0] is the user-facing list, `M1_LEDGER.md` the item-by-item one. v0.12.0 (2026-12-03, `main` `2246530`) stays as published, the last release with Windows and Linux archives.
+- **Post-release:** anything merged after that is unreleased. Record it under `CHANGELOG.md` [Unreleased] and in `CURRENT_STATE.md`, never in the 0.13.0 entries, and don't describe it as available to users until a release contains it. Nothing has been integrated since 0.13.0.
+- **How it was released:** `RELEASING.md`. The release workflow builds and checks the `.dmg` from the tag and makes a draft. The two source archives (`scripts/bundled-tools-source.py`) are added to the draft and to `SHA256SUMS.txt` by hand before it is published (invariant I-9); nothing mechanical enforces that step. Never start the release workflow again for a tag whose release is public. The evidence of this release (logs, scripts, hashes) is in `dist/release-0.13.0/` of the maintainer's checkout, ignored by git.
+- **Installed:** `/Applications/Rustloader.app` on this Mac is the published 0.13.0, installed on 2026-12-04 from the public `.dmg`. The previous 0.12.0 app, a data copy and a database snapshot are in `~/Library/Application Support/Rustloader Backups/20261204-155329-pre-0.13.0/` (`MANIFEST.txt` has the restore steps); the older backups are beside it. Not verified: the window used by a person on Apple Silicon, and Linux or Windows beyond CI.
 
 ## Next tasks, in order
-M1 is done. No milestone is active; the owner chooses the next one. Recommended: **a release milestone before any new feature.** M1 fixed defects that 0.12.0's users still have (S-1, S-2 and S-6 in `SECURITY_TRACKER.md`), and they reach nobody until a release exists. Its steps: the owner's decisions below, an Apple Silicon run of the candidate, a version (0.12.1 or 0.13.0), `RELEASING.md`. BitTorrent (roadmap M3) and media features come after it.
+v0.13.0 is published. No milestone is active; the owner chooses the next one. BitTorrent (roadmap M3) and the media features have not been started.
 1. **Owner decisions:**
-   - Review and merge the M1 pull request (#113), or say what to change. Nobody else merges.
-   - Release M1, and as which version. Until then the candidate stays a development build (DEC-25).
-   - BLK-2: signing and notarization (needs a paid Apple Developer membership).
-   - BLK-5: the `.dmg` carries GPLv3+ builds of yt-dlp and ffmpeg. Keep bundling and meet the licence's terms, or stop bundling them.
+   - BLK-2: signing and notarization (needs a paid Apple Developer membership). Until then every release is unsigned, and macOS refuses its first launch until the user allows it in System Settings.
    - BLK-6: required status checks on `main` (the macOS jobs). BLK-7: private vulnerability reporting.
-   - BLK-8: run the candidate on an Apple Silicon Mac.
+   - BLK-8: use the 0.13.0 window on an Apple Silicon Mac. GitHub's Apple Silicon runner starts it and runs the packaged checks; nobody has used it there.
+   - The release pages of v0.12.0 and older carry `.dmg` files with the GPL builds and no source of their own (BLK-5). v0.11.1 and v0.12.0 hold the same builds as v0.13.0's two source archives, and v0.13.0's notes say so; adding the archives to those pages is the owner's call.
+   - The Chrome extension's zip was compared file by file with `extension/chrome` at the tag. Loading it unpacked in Chrome was not done by hand for this release.
    - Disk space: `dist/Rustloader.app`, `dist/Rustloader-0.11.0.dmg` and `dist/final-eeee8f7/` are superseded builds (about 1.8 GB). The agent was not allowed to delete them.
 2. **Follow-ups (not in any release).** M1's accepted items are in `M1_LEDGER.md`, "Accepted or deferred"; the main ones:
+   - From the 0.13.0 release reviews, recorded and not fixed:
+     - ISSUE-015 to ISSUE-019 in `KNOWN_ISSUES.md`;
+     - the start-up probe and the update checks read a reply of any size;
+     - the quarantine mark is set after the file is moved into the library, not before;
+     - a failure while organizing a finished file ends as Completed;
+     - Cancel or Remove during a conversion leaves the task's `Temp/<id>/` folder;
+     - a history row the database can't decode panics (`row.get`);
+     - finished tasks never leave memory or the event log.
+   - The free-space fix of 0.13.0 (`larger_free`): its cause is probable, not proven. CI's Apple Silicon runner once got "0.00 GB is free" from macOS's important-usage figure; it was not reproduced on the Intel Mac, and the warning the fix logs has not appeared since. On a nearly full disk the warning may repeat (not checked). The unit test covers the helper, not its call site.
+   - Organizer, the same in 0.12.0: a direct file that is not media is filed under `Videos/Low-Quality` and renamed (`rustloader-linux-x86_64.tar.gz` from a GitHub release became `Web - <id from the redirect> - [unknown].gz`), and an MP3 converted from a page lands in `Videos/Low-Quality` too.
+   - Release tooling:
+     - `ci.yml` uses `dtolnay/rust-toolchain@stable`, and GitHub's own actions are pinned by tag, not by commit;
+     - the source archives' hashes change from run to run (not reproducible), so the published archives are the record;
+     - in ffmpeg's source archive the x264 commit is the builder's statement, and many library tarballs are checked only against the hash of their first fetch;
+     - licence texts are not appended for 53 crates that ship none.
    - Download engine:
      - a server that sends only a weak `ETag` and no `Last-Modified`: a same-length replacement mid-download is not detected (ISSUE-013);
      - a per-reply `Last-Modified`: such a download can stop as "changed", and its Pause and Resume start over;
      - the free-space check runs before a stale partial file is emptied;
      - the resume record is written in place, not through a rename (a torn record starts the download over; tested).
    - The command line does not mark its files as downloaded (I-15 covers the queue), and takes no instance lock (I-14).
-   - Not timed: Pause and Cancel through the queue (Pause waits until the download has stopped, 5 s at most, and later commands wait behind it: R-3), the command loop under load, the window's start. The benchmarks cover the CLI's direct download only (`PERFORMANCE_BASELINES.md`).
+   - Timed for 0.13.0 (`PERFORMANCE_BASELINES.md`): Pause, Cancel and Remove inside the queue's tests, and the packaged window's start, queue pickup and quit. Not timed: Pause and Cancel pressed in the packaged window (Pause waits until the download has stopped, 5 s at most, and later commands wait behind it: R-3), and the command loop under load.
    - `/usr/bin/open` against macOS's first-open prompt for a marked download is untested: it needs a person at the prompt (R-6 allows five minutes).
    - Engine updates: nightly version names are refused; the signature's creation time, key expiry and revocation aren't checked (`UPDATE_FLOW.md`).
    - `scripts/build-macos-app.sh` checks only tracked files for its clean-checkout rule; `softprops/action-gh-release` is pinned by tag.
@@ -56,7 +70,8 @@ M1 is done. No milestone is active; the owner chooses the next one. Recommended:
    - `RUSTLOADER_REAL_TOOLS=<app>/Contents/Resources/bin cargo test --test gui_headless real_youtube_preview -- --ignored` (network; run it alone);
    - `RUSTLOADER_REAL_TOOLS=<app>/Contents/Resources/bin cargo run --example window_shots -- <out-dir> <video-url>` for the real window (`VISUAL_POLISH.md`). Keep the display on (`caffeinate -d -u`) and check that no two captures are the same file: while the display sleeps macOS draws no new frame, and a capture repeats the one before it;
    - `python3 tools/bench/ab.py <rounds> <seed> old=<binary> new=<binary>` to compare two builds (`PERFORMANCE_BASELINES.md`, "Measurement rules");
-   - the upgrade, rollback and command-line scripts kept in `dist/m1-candidate-a533930/evidence/` (they use a temporary home and a copy of the profile; their work-folder path is the M1 session's scratch folder, so change it first).
+   - the upgrade, rollback and command-line scripts kept in `dist/m1-candidate-a533930/evidence/` (they use a temporary home and a copy of the profile; their work-folder path is the M1 session's scratch folder, so change it first);
+   - the release's own scripts in `dist/release-0.13.0/tools/`: the window driven through its bridge (`gui-bridge.sh`), two real downloads through an installed app in a temporary profile (`installed-real.sh`), the benchmark series (`perf*.sh`, `perf-extra.py`) and the install with a backup (`install-0130.sh`). Their scratch paths need changing too.
 4. **Needs a person:**
    - The native window, Browse…, and the AUD-14 prompt. The UI has been checked headlessly and in real-window GPU captures, not driven by a person.
    - Testing YouTube and Vimeo with a signed-in browser needs the owner's permission to use their browser's sign-in.

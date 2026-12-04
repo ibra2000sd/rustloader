@@ -4,24 +4,28 @@
 > or `README.md` — is the live source of truth for "where are we".
 
 **As of:** 2026-12-04
-**Released version:** v0.12.0, GitHub's Latest release (the redesigned app,
-published 2026-12-03; tag `v0.12.0` at `main` `2246530`, #111; see
-`CHANGELOG.md`). The macOS DMG is unsigned and not notarized. It includes every
-fix of v0.11.1 (security release, published 2026-12-03 from `main` `d86a172`;
+**Released version:** v0.13.0, GitHub's Latest release and the first
+macOS-only one (DEC-21, DEC-27), published 2026-12-04 (tag `v0.13.0` at `main`
+`62cb4fe`, #114; see `CHANGELOG.md`). It holds M1 (#113: security and
+integrity fixes in the download engine and thumbnails, a command loop that no
+longer waits on link checks, process-group cleanup, one window per data
+folder), four fixes from the release's reviews and CI, the licences and the
+source of the bundled GPL tools (DEC-28), and a `.dmg` built and checked by
+the release workflow (DEC-29). Advisories GHSA-hmgv-28qg-whmp and
+GHSA-8fgx-29w9-5q5p are published, patched in 0.13.0. The `.dmg` is unsigned
+and not notarized (BLK-2).
+**Before it:** v0.12.0 (published 2026-12-03; tag `v0.12.0` at `main`
+`2246530`, #111), the last release with Windows and Linux archives; it stays
+as published. v0.11.1 (security release, 2026-12-03, `main` `d86a172`;
 advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and GHSA-q7xh-gc3c-6v45).
-**Verified:** tests, clippy, fmt and the runtime smoke test green on ubuntu,
-macOS and Windows at `2246530`; the macOS app checked by hand on an Intel Mac.
-Not verified: Apple Silicon, and Linux or Windows beyond CI.
-**Being released (2026-12-04): v0.13.0**, the first macOS-only release
-(DEC-21, DEC-27): M1 (merged as #113, `main` `7e6ce3a`: security and integrity
-fixes in the download engine and thumbnails, a command loop that no longer
-waits on link checks, process-group cleanup, one window per data folder,
-macOS-only CI gates and release workflow), three fixes from the release
-reviews, the licences and source offer for the bundled tools (DEC-28) and a
-`.dmg` built by the release workflow (DEC-29). Unsigned and not notarized
-(BLK-2). This paragraph is replaced by the release's record once it is
-published. M1's record: `docs/engineering/next-generation/M1_LEDGER.md`.
+**Verified:** tests, clippy, fmt, audit and the runtime smoke test green at
+`62cb4fe` on the macOS runners (Apple Silicon and Intel), which are the gate;
+the `.dmg` checked by the release workflow on both, then tested and installed
+on an Intel Mac (macOS 13). Not verified: the window used by a person on
+Apple Silicon (the runner only starts it), and Linux or Windows beyond CI's
+non-blocking jobs.
 **Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
+M1's record: `docs/engineering/next-generation/M1_LEDGER.md`.
 
 The sections below are earlier status, kept as history: the 2026-11-28 audit,
 then the 2026-07-03 status.
