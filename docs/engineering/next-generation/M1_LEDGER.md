@@ -23,7 +23,7 @@ and failed.
 | ID | Requirement | Change | Status |
 |----|-------------|--------|--------|
 | P-1 | macOS is the only developed and distributed platform; v0.12.0 is the last cross-platform release | README, ROADMAP, KNOWN_ISSUES (ISSUE-010), RELEASING, SECURITY, `docs/ai-os/` (I-10), this folder (DEC-21, platform matrix, vision) | reviewed |
-| P-2 | CI: macOS (Apple Silicon and Intel runners) is the gate; Linux/Windows stay as a non-blocking portability check | `.github/workflows/ci.yml` (`macos-latest`, `macos-15-intel`; `continue-on-error` for ubuntu/windows) | reviewed; first runs on the M1 pull request |
+| P-2 | CI: macOS (Apple Silicon and Intel runners) is the gate; Linux/Windows stay as a non-blocking portability check | `.github/workflows/ci.yml` (`macos-latest`, `macos-15-intel`; `continue-on-error` for ubuntu/windows) | reviewed; ran on pull request #113 ("Final gates") |
 | P-3 | Releases build macOS artifacts only | `.github/workflows/release.yml` (two macOS archives, extension zip, checksums; read-only token except the release job) | reviewed; not run (no tag) |
 
 ## Security
@@ -34,7 +34,7 @@ and failed.
 | S-2 | A segment's ranged reply was checked only on resume, and only its start | High (silent corruption) | Every reply is checked before a byte is written (`range_reply`): a `206` must name its bytes, start where asked, end within the segment and name the probed length; a `200` is used only as the whole file with a matching `Content-Length`; a `206` with another validator stops the download | `downloader::segment::range_integrity_tests` (11 tests, 8 lying servers, a property test); mutation | reviewed |
 | S-3 | The GUI's early Download Location check didn't test the library folder it implies | Low | checks the implied `Rustloader` folder too | `a_folder_whose_library_would_be_the_data_folder_is_refused` | reviewed |
 | S-4 | `queue::manager` tests used the real default download folder | Low | tests build their manager on a temp folder | `grep default_download_dir src/queue/manager.rs`: none | done |
-| S-5 | A crashed engine-update install left `.staging-*` / `.download-*` / `.current.tmp` | Low | startup sweep of exactly those names, only once untouched for an hour (0.12.0 takes no lock and may be installing) | `utils::engine_update::tests::only_what_a_cut_short_install_left_is_swept`; mutation | reviewed |
+| S-5 | A crashed engine-update install left `.staging-*` / `.download-*` / `.current.tmp` | Low | startup sweep of exactly those names, only once untouched for an hour (0.12.0 takes no lock and may be installing); compiled on Unix only, like the module it calls (its first form broke the Windows build: "Final gates") | `utils::engine_update::tests::only_what_a_cut_short_install_left_is_swept`; mutation | reviewed |
 | S-6 | "Open File" launched a server-named file that carried no quarantine mark, so macOS never asked first (found by the security review; also in 0.12.0) | Medium | the queue marks a completed file as downloaded on its final path (I-15) | `a_download_is_written_in_temp_and_lands_in_videos` reads the attribute back; mutation; the system's own URL API parses the mark (agent name, time) | reviewed |
 | S-7 | The instance lock file was opened through a symlink of that name | Low | `O_NOFOLLOW`, `O_NONBLOCK` | `the_lock_is_never_taken_through_a_symlink`; mutation | reviewed |
 | S-8 | The release workflow gave every job a write token | Low | read-only by default; `contents: write` only on the release job; checkouts keep no credentials | the workflow file; not run | reviewed |
@@ -71,7 +71,7 @@ version names are refused.
 | ID | Item | Evidence | Status |
 |----|------|----------|--------|
 | V-1 | GUI in the real window, Dark and Light | `examples/window_shots.rs` at `a533930`: 23 captures of the real GPU-drawn window (New Download, a real video's preview, Queue, History, Settings, both update notices; both themes; 800x500 to 1440x900), every one looked at by the agent, not by a person. The download ends before the "active" Queue capture, so a row in progress is not among them. A first run at `864e3ac` was made while the display slept: macOS drew no new frame, and three captures repeated the one before them; this run kept the display on, and the only two captures that are the same picture are `04-queue-active-dark.png` and `05-queue-done-dark.png`, for the reason above (22 different pictures). `tests/gui_headless.rs` (`gui_scenarios`) passes in the final gates | done |
-| V-2 | Media with the real tools | at `864e3ac`, with the pinned tools: `staging_tests::real_tools_keep_hls_and_dash_files_in_temp` and `real_youtube_preview` pass (ignored by default; network). On the candidate: `check-bundle.sh --youtube` (a public YouTube video as H.264/AAC MP4), and the command line on local fixtures (direct MP4 with the same bytes, a page through yt-dlp as MP4 and MP3, three failures, a disk filling mid-transfer). Not tested: sites that need a sign-in, DRM (not supported) | done |
+| V-2 | Media with the real tools | at `864e3ac` (those two logs carry no commit id) and again at `7937a42` (its log does), with the pinned tools: `staging_tests::real_tools_keep_hls_and_dash_files_in_temp` and `real_youtube_preview` pass (ignored by default; network). On the candidate: `check-bundle.sh --youtube` (a public YouTube video as H.264/AAC MP4), and the command line on local fixtures (direct MP4 with the same bytes, a page through yt-dlp as MP4 and MP3, three failures, a disk filling mid-transfer). Not tested: sites that need a sign-in, DRM (not supported) | done |
 | V-3 | Benchmarks against the published 0.12.0 | `PERFORMANCE_BASELINES.md`, "M1 candidate": through the CLI, no change measured in transfer time (a difference under about 0.1 s on 1.5 s would not be seen), CPU time, memory or `--version` time; no speed claim. The queue, the command loop and the window's start were not timed | done |
 | V-4 | Independent reviews | "Reviews" below | done |
 | V-5 | Dependencies | no dependency change; `cargo audit` exit 0; bundled tools are the pinned, checksum-verified versions of 0.12.0 | done |
@@ -160,10 +160,11 @@ DEC-21 … DEC-26 and BLK-5 … BLK-8 in `BLOCKERS_AND_DECISIONS.md`.
 
 ## Final gates
 
-`tools/local-ci/run.sh --e2e` on `864e3ac` (2026-12-04, the maintainer's
-Intel Mac, macOS 13.7.8). The commits after it change documents and the
-benchmark scripts (`tools/bench`), which no gate runs; `cargo fmt --all --
---check` and `cargo audit` were run again after them and pass.
+`tools/local-ci/run.sh --e2e` on `7937a42`, the last code commit (2026-12-04,
+the maintainer's Intel Mac, macOS 13.7.8). The same run had passed on
+`864e3ac`; between the two are documents, the benchmark scripts
+(`tools/bench`, which no gate runs) and one line of `src/main.rs`, the
+Windows fix below. The commits after `7937a42` change documents only.
 
 | Gate | Result |
 |------|--------|
@@ -176,11 +177,30 @@ benchmark scripts (`tools/bench`), which no gate runs; `cargo fmt --all --
 
 - The test build carried no debug information (`CARGO_PROFILE_DEV_DEBUG=0`):
   the disk had no room for it. Code and tests are the same.
-- The run before, on `4bdbc93`, failed one end-to-end check. "Unreadable
+- An earlier run, on `4bdbc93`, failed one end-to-end check. "Unreadable
   database reported" required, when nobody answers the dialog, a data folder
   holding the database alone; since I-14 it also holds `rustloader.lock`. The
   check was stale, not the app, and `864e3ac` corrects it. The run on
   `603c751` had passed because that time the dialog was answered.
 - CI now tests with `--locked`; `cargo metadata --locked` exits 0 here.
-- GitHub's runners (Apple Silicon and Intel macOS; Linux and Windows as
-  non-blocking checks) first see this tree on the M1 pull request.
+- GitHub's runners, on pull request #113:
+  - First run (`f2909b7`, the tree of `129cb68`). Passed: tests, clippy, fmt
+    and the runtime smoke (`--version` and one CLI download) on
+    `macos-latest` (Apple Silicon) and on `macos-15-intel`; tests, clippy,
+    fmt and the smoke on Ubuntu; the audit. Failed: both Windows jobs, which
+    did not compile (E0433, twice). The start-up sweep M1 added to `main`
+    (S-5) called `utils::engine_update`, a module built on Unix only
+    (`#[cfg(unix)]`), from a statement built everywhere. No local gate
+    builds for Windows, so nothing here could show it, and no review
+    reported it.
+  - Fixed in `7937a42`: the statement carries the module's own
+    `#[cfg(unix)]`. On macOS and Linux the guard is true, so the statement
+    is compiled as before.
+  - Second run (`869c66d`, the tree of `7937a42`). All nine jobs passed.
+    Tests, with clippy and fmt: 504 passed on `macos-latest` (Apple Silicon,
+    the macOS 26 image) and 504 on `macos-15-intel`, 494 on Ubuntu, 443 on
+    Windows (tests that need Unix or macOS are not built elsewhere;
+    `tests/gui_headless.rs` is Unix-only). The runtime smoke passed on all
+    four, and the audit.
+  - The job results and logs of both runs are kept beside the candidate
+    (`dist/m1-candidate-a533930/evidence/ci-113/`).

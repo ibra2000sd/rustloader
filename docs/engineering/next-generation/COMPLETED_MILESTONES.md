@@ -11,4 +11,4 @@
 - macOS is the only platform developed and released (DEC-21); CI gates on the macOS runners, the release workflow builds macOS archives only.
 - Security and integrity: thumbnail fetches, ranged replies checked before a byte is written, downloads marked as downloaded, the instance lock, the engine-update sweep, a read-only release token (`M1_LEDGER.md`, S-1 to S-9).
 - Reliability: a command loop that never waits on a link check, process groups stopped on Pause and at exit, retry and resume fixes, one window per data folder (R-1 to R-17).
-- Eight reviewer runs and a cold check of the documents against the logs; 504 tests; a verified universal candidate, `Rustloader-0.12.0-dev-a533930.dmg` (`RELEASE_CANDIDATE.md`). Not released: the owner decides.
+- Eight reviewer runs and a cold check of the documents against the logs; 504 tests; a verified universal candidate, `Rustloader-0.12.0-dev-a533930.dmg` (`RELEASE_CANDIDATE.md`). Proposed to `main` as pull request #113. Not released: the owner decides.

@@ -16,8 +16,9 @@ Not verified: Apple Silicon, and Linux or Windows beyond CI.
 (DEC-21): security and integrity fixes in the download engine and thumbnails,
 a command loop that no longer waits on link checks, process-group cleanup, one
 window per data folder, macOS-only CI gates and release workflow. Verified by
-local CI on an Intel Mac (504 tests) and a universal candidate build; not
-released, not signed. Record: `docs/engineering/next-generation/M1_LEDGER.md`.
+local CI on an Intel Mac (504 tests), a universal candidate build, and CI on
+pull request #113 (macOS on Apple Silicon and Intel); not released, not
+signed. Record: `docs/engineering/next-generation/M1_LEDGER.md`.
 **Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
 
 The sections below are earlier status, kept as history: the 2026-11-28 audit,

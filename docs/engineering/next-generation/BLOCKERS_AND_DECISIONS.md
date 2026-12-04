@@ -11,7 +11,7 @@
 | BLK-6 | `main` has no branch protection or ruleset (checked 2026-12-04): no check is required before a merge | Owner turns on required status checks for the macOS jobs, if wanted | CI is advisory |
 | BLK-7 | `SECURITY.md` had a placeholder contact and GitHub private vulnerability reporting is off | Owner enables private vulnerability reporting (repository Settings > Security) or names a contact | Reporters have no private channel; `SECURITY.md` now points at GitHub advisories |
 | BLK-8 | No Apple Silicon Mac: the arm64 half of the universal app is built and checked for structure, and compiled and tested on GitHub's arm64 runners when a PR runs CI, but never launched as an app on Apple Silicon hardware by this project | Owner (or a tester) runs the candidate on an Apple Silicon Mac | "Runs natively on Apple Silicon" stays unverified for the GUI |
-| BLK-4 | Private CI for Linux and Windows | Owner confirms a billing guard (or the spend) before a private repository with GitHub Actions is enabled; the billing state can't be read with the current token | Nothing on `dev/next-generation` is verified on Linux or Windows |
+| BLK-4 | Private CI for Linux and Windows | Owner confirms a billing guard (or the spend) before a private repository with GitHub Actions is enabled; the billing state can't be read with the current token | Nothing on `dev/next-generation` runs on Linux or Windows until it is proposed to `main`, and then in CI only (M1: pull request #113) |
 
 ## Decisions
 
