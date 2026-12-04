@@ -78,6 +78,7 @@ fn main() -> Result<()> {
     // Clear what an engine update that was cut short left behind. The sweep
     // leaves recent files alone: 0.12.0 and older don't take the lock above,
     // so one of them may be installing now.
+    #[cfg(unix)]
     if let Some(root) = rustloader::utils::engine_update::components_dir() {
         rustloader::utils::engine_update::sweep_leftovers(&root);
     }
