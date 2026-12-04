@@ -45,7 +45,7 @@ facts were read in the librqbit 9.1.0 source in the cargo registry on
 | Protocol encryption (MSE/PE) | Unsupported | the engine has none; peers that require it do not connect |
 | Fast extension (BEP 6) | Unsupported | the engine has none |
 | Per-file priorities | Unsupported | the engine has files on or off only; the one priority there is belongs to a file being watched |
-| A `.torrent` file from a web address | Supported and tested | `a_torrent_files_address_is_fetched_within_the_limits` (size limit, redirects, and no fetch from this Mac or its own network, also after a redirect) |
+| A `.torrent` file from a web address | Supported and tested | `a_torrent_files_address_is_fetched_within_the_size_limit` (the size limit; a redirect to another port of this Mac, to another device on its network or to a local name is refused and nothing is sent there; the address the user gave may itself be on their network) |
 | Upload rate limit, all torrents together | Supported by dependency but not tested | the setting is passed to the engine's limiter (`TorrentEngine::set_upload_limit`); no test measures the rate |
 | Download rate limit | Deferred with justified limitation | the engine has one; no setting is wired |
 | Trackers or web seeds on this Mac or its own network | Unsupported, on purpose | dropped when the torrent is read (`a_tracker_on_this_mac_or_its_own_network_is_not_one`, by the address as written); a tracker's name that resolves there, and a tracker's redirect there, are refused when the announce is made (`a_tracker_cannot_send_an_announce_into_this_network`). Web seeds are not used at all |
@@ -76,17 +76,19 @@ ignored test `the_public_network_from_a_search_result_to_verified_files`
 (`cargo test --lib torrent::engine::tests::the_public_network -- --ignored
 --nocapture`): an Intel MacBook Pro on macOS 13, a debug build, a home
 connection, the engine as the app configures it (DHT, trackers, TCP). It
-shows that the path works against real sources and real peers on that day.
-It is not a measurement of speed and it is not repeated in CI.
+was run on the candidate's code, with the patched tracker client. It shows
+that the path works against real sources and real peers on that day. It
+does not tell whether the peers came from a tracker or from the DHT, it is
+not a measurement of speed, and it is not repeated in CI.
 
 | Step | What happened |
 |---|---|
 | Search the Internet Archive, open the first result's `.torrent` | "Night of the living dead Trailer": 6 files, 57,224,003 bytes, 2 trackers, pieces of 524,288 bytes. Described, not downloaded |
 | Search the Linux distributions' lists for "debian netinst", open the first `.torrent` | `debian-13.8.0-amd64-netinst.iso`: 1 file, 794,820,608 bytes, 1 tracker. Described, not downloaded |
-| Search Academic Torrents for "mnist", download the smallest result | "MNIST Database": 4 files, 11,594,722 bytes, 2 trackers. Downloaded and every piece verified in 8.0 s; 8 of 43 known peers were connected at the one progress report in that time |
+| Search Academic Torrents for "mnist", download the smallest result | "MNIST Database": 4 files, 11,594,722 bytes, 2 trackers. Downloaded and every piece verified in 8.0 s; 7 of 41 known peers were connected at the one progress report in that time |
 | Move it to the library and check it again there | 4 files intact, none changed, no piece left unchecked |
 | Share it for one minute | It was checked and offered; no peer connected and nothing was uploaded. Uploading to a public peer has therefore not been seen |
-| Search for Arch Linux, check the first result's magnet link | `archlinux-2026.12.01-x86_64.iso`: its file list came from a peer in 1.0 s, 1,333,084,160 bytes, the size the search result gave. Nothing downloaded |
+| Search for Arch Linux, check the first result's magnet link | `archlinux-2026.12.01-x86_64.iso`: its file list came from a peer in 0.9 s, 1,333,084,160 bytes, the size the search result gave. Nothing downloaded |
 
 Not run on the public network: a multi-gigabyte download, a pause and
 resume, a restart in the middle, watching while downloading, a private

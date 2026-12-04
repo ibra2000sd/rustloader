@@ -129,9 +129,10 @@ sqlx-postgres = { path = "patches/sqlx-postgres-unused" }
 # iced_wgpu 0.12.1 with one upstream bug fixed (patches/iced_wgpu/PATCHED.md).
 # Remove this with the iced upgrade too.
 iced_wgpu = { path = "patches/iced_wgpu" }
-# librqbit 9.1.0's crates with two checks added: a torrent's piece length
-# (patches/librqbit-core/PATCHED.md) and the size and time of a tracker's
-# reply (patches/librqbit-tracker-comms/PATCHED.md). Remove each when a
-# librqbit release has its check.
+# librqbit 9.1.0's crates with four checks added: a torrent's piece length
+# and a magnet link's id (patches/librqbit-core/PATCHED.md), the size and
+# time of a tracker's reply and where an announce may go
+# (patches/librqbit-tracker-comms/PATCHED.md). Remove each when a librqbit
+# release has its check.
 librqbit-core = { path = "patches/librqbit-core" }
 librqbit-tracker-comms = { path = "patches/librqbit-tracker-comms" }

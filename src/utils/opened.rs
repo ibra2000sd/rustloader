@@ -26,6 +26,8 @@ fn queue() -> &'static Queue {
     })
 }
 
+// Called by the macOS delegate below and by the test: unused elsewhere.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn opened(address: String) {
     if address.len() <= LONGEST {
         let _ = queue().0.send(address);

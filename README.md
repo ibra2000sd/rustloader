@@ -44,12 +44,12 @@ See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation s
 
 ### v0.14.0 Highlights
 
-- 🧲 **Torrents**: paste a magnet link or open a `.torrent` file, see its files, size and trackers, and tick what you want before anything is downloaded. BitTorrent v1 and hybrid torrents
+- 🧲 **Torrents**: paste a magnet link or open a `.torrent` file, see its files, size and trackers, and tick what you want before anything is downloaded. BitTorrent v1; a hybrid torrent is read by its v1 part
 - ✅ **Every piece is verified** before a file counts as downloaded, and again after a pause or a restart. Finished files land in the `Torrents` folder of your library
 - ▶️ **Watch while it downloads**: a video or audio file of a running torrent opens in QuickTime Player, IINA or VLC, from verified pieces only
 - 🔎 **Search**: the Internet Archive, Academic Torrents and the release lists of Arch Linux, Debian, Fedora and Ubuntu, with each result's size, date and licence
 - 🌱 **Sharing is your choice**: a finished torrent is shared only when you ask, with a ratio and an upload limit in Settings
-- 🖱️ **Opens from the browser and Finder**: a clicked magnet link or a `.torrent` file opens on New Download and starts nothing by itself; the browser extension (0.4.0) sends magnet links too
+- 🖱️ **Opens from the browser and Finder**: a clicked magnet link or a `.torrent` file opens on New Download and downloads nothing until you press Download; the browser extension (0.4.0) sends magnet links too, which Rustloader looks up as they arrive
 - 🔒 **Reviewed as an attacker would use it**: what a torrent file, a peer or a tracker sends is checked and limited before anything is written. What is not supported is listed in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)
 
 ### v0.13.0 Highlights
@@ -80,7 +80,7 @@ See the [CHANGELOG](CHANGELOG.md) for the full list.
 | **Multi-threaded Downloads** | Up to 16 parallel segments for maximum speed |
 | **1000+ Site Support** | Powered by yt-dlp for broad compatibility |
 | **Pause/Resume Control** | Byte-level resume for segmented direct downloads (identity-guarded, works across app restarts); other paths restart the transfer — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#issue-001-resume-scope-is-limited-to-segmented-direct-media-downloads) |
-| **Torrents and Magnet Links** | BitTorrent v1 and hybrid torrents: the file list before anything downloads, a choice of files, every piece verified, Pause and Resume across restarts. Not supported: v2-only torrents, protocol encryption, uTP, web seeds — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#issue-020-what-torrent-support-does-not-do) |
+| **Torrents and Magnet Links** | BitTorrent v1 (a hybrid torrent is read by its v1 part): the file list before anything downloads, a choice of files, every piece verified, Pause and Resume across restarts. Not supported: v2-only torrents, protocol encryption, uTP, web seeds — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#issue-020-what-torrent-support-does-not-do) |
 | **Watch While Downloading** | A torrent's video or audio opens in QuickTime Player, IINA or VLC while the rest arrives |
 | **Torrent Search** | The Internet Archive, Academic Torrents and four Linux distributions' release lists |
 | **Queue Management** | Handle multiple downloads concurrently (up to 5) |

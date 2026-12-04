@@ -4,8 +4,9 @@
 // One context-menu item on pages, links, and media elements: gather the
 // target URL plus the page's cookies and hand them to the running Rustloader
 // app via the loopback bridge. A magnet link goes alone, with no cookies and
-// no page address; the app shows the torrent and starts nothing until the
-// user presses Download there. Importing sniffer.js registers the
+// no page address; the app looks the link up at once, shows the torrent and
+// downloads nothing until the user presses Download there. Importing
+// sniffer.js registers the
 // observe-only webRequest media sniffer (per-tab detected list + badge).
 
 import { sendDownload } from "./bridge-client.js";

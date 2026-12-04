@@ -230,7 +230,7 @@ session.
 **Status**: Known limitations of 0.14.0, the first release with torrents
 **Impact**:
 - A BitTorrent v2-only torrent is refused, with a message that says so. A
-  hybrid torrent is downloaded by its v1 part.
+  hybrid torrent is read by its v1 part; no hybrid download has been run.
 - No protocol encryption: peers that require it do not connect.
   Connections are TCP only (no uTP).
 - No web seeds: a torrent that relies on them and has no peers does not
@@ -256,7 +256,14 @@ session.
 **Impact**: As with any BitTorrent client, the peers and trackers of a
 torrent see this Mac's public network address while the torrent is checked,
 downloaded or shared. Rustloader has no proxy or network-interface setting
-for torrents. A peer address that a tracker, the DHT or another peer gives is
+for torrents. From the first torrent it handles until it quits, Rustloader
+accepts connections from peers on a port the system picks, on every network
+interface (it asks the router to forward no port), and it announces an
+active torrent to the devices on the local network (local peer discovery).
+A magnet link is checked, which contacts its trackers and peers, when you
+press Download on New Download; one sent by the browser extension, and a
+search result you Add, are checked as they arrive. A peer address that a
+tracker, the DHT or another peer gives is
 connected to wherever it is, this Mac and its own network included (a
 BitTorrent handshake and nothing else). While a magnet link is checked,
 each of up to 128 peers may send up to 32 MiB of file-list data before it is
@@ -272,10 +279,13 @@ not be seen, use the system's VPN; Rustloader does not check that one is on.
 runners. On the public network there was one run by hand: search results from all three
 sources opened, a 12 MB dataset downloaded and verified, and a magnet link's
 file list fetched from a peer. Not seen: an upload to a public peer, a large
-or interrupted download on a public swarm, a private tracker, and the window
-used by a person on Apple Silicon. Trackers, DHT and peer exchange are the
-engine's own code (librqbit 9.1.0) and have no tests here beyond which
-addresses they may reach.
+or interrupted download on a public swarm, a private tracker, a hybrid
+torrent's download, and the window used by a person on Apple Silicon. That
+run does not tell whether its peers came from a tracker or from the DHT.
+DHT and peer exchange are the engine's
+own code (librqbit 9.1.0), and tracker announces go through Rustloader's
+patched copy of its tracker client; they have no tests here beyond which
+addresses they may reach and how large and slow a tracker's reply may be.
 **Workaround**: None; reports are welcome.
 
 #### ISSUE-006: Unmaintained/unsound transitive dependencies
@@ -293,11 +303,18 @@ mysql feature is disabled and the crate isn't in the built dependency graph)
 and RUSTSEC-2026-0194 / RUSTSEC-2026-0195 (quick-xml DoS advisories — its
 only path into this project is `wayland-scanner`, a Linux-only build-time
 codegen crate parsing trusted vendored XML; quick-xml never runs in the
-shipped binary; see PR #40).
+shipped binary; see PR #40). Since 0.14.0 a fourth is ignored:
+RUSTSEC-2026-0293, a double free in `ringbuf` when an element's `Drop`
+panics. It reaches this project only through `librqbit-utp` (uTP, a part of
+the torrent engine that can't be left out), whose one ring buffer holds
+bytes, which have no `Drop`; Rustloader also keeps the engine to TCP, so no
+uTP stream is opened. The fix needs a `librqbit-utp` release on ringbuf
+0.5.2 or later; there was none on 2026-12-04 (`.cargo/audit.toml`).
 **Note**: These will be resolved when Iced (and its own dependencies) update;
-tracked via `cargo audit` in CI, which passes (exit 0) with the 7 allowed
-warnings and the documented ignores. Revisit the quick-xml ignores when
-iced/winit are upgraded.
+tracked via `cargo audit` in CI, which passes (exit 0) with allowed
+warnings and the documented ignores (19 warnings on 2026-12-05, as at
+v0.13.0; the count and list above are older). Revisit the quick-xml ignores
+when iced/winit are upgraded.
 
 ---
 

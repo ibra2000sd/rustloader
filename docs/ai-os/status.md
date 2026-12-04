@@ -33,14 +33,15 @@ before its release gates). This paragraph is replaced by the release's
 record once it is published. Built and
 tested on a loopback swarm (one Intel Mac, macOS 13): magnet links and
 `.torrent` files (picked, dropped on the window, or from an address) are
-described before anything is fetched, files are chosen per file or folder,
+described before any of their files is downloaded, files are chosen per file
+or folder,
 the download runs as a queue task with Pause, Resume, Cancel and a change of
 files while it runs, every piece is verified, and finished files land in
 `<library>/Torrents`. A video or audio file of a running torrent can be
 watched in QuickTime Player, IINA or VLC through a server on `127.0.0.1`
 that serves verified bytes only (I-19). A Search page finds torrents in the
 Internet Archive, Academic Torrents and four Linux distributions' own lists
-and hands a result to New Download; it starts nothing itself (I-20). A
+and hands a result to New Download; it starts no download itself (I-20). A
 finished torrent can be rechecked, shared (off unless asked; with a ratio
 and an upload limit in Settings; from the library's files, which are only
 read) and removed together with the files it downloaded, after a question

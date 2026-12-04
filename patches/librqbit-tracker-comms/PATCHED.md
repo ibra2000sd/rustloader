@@ -30,7 +30,7 @@ the path. Rustloader's test:
 
 - HTTP announces are made with this crate's own client, not the one the
   session passes in (the field stays, unread). It follows a redirect only to
-  a public address, at most four of them, resolves a name to its public
+  a public address, at most three of them, resolves a name to its public
   addresses only and connects to exactly those, and uses no proxy.
 - A UDP tracker's name is called at its public addresses only
   (`udp_tracker_to_socket_addrs`).

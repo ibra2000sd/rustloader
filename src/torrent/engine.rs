@@ -1660,15 +1660,17 @@ pub(crate) mod tests {
 
     /// Turn over one byte of `path`: its length stays, its time moves on.
     fn damage(path: &Path, at: u64) {
-        use std::os::unix::fs::FileExt;
-        let file = std::fs::OpenOptions::new()
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .expect("open");
         let mut byte = [0u8];
-        file.read_exact_at(&mut byte, at).expect("read");
-        file.write_all_at(&[!byte[0]], at).expect("write");
+        file.seek(SeekFrom::Start(at)).expect("seek");
+        file.read_exact(&mut byte).expect("read");
+        file.seek(SeekFrom::Start(at)).expect("seek");
+        file.write_all(&[!byte[0]]).expect("write");
         let later = std::time::SystemTime::now() + Duration::from_secs(2);
         file.set_modified(later).expect("time");
     }
@@ -1755,8 +1757,16 @@ pub(crate) mod tests {
         notes.set_len(10).expect("cut");
         let found = check(&engine, &whole, &placed).await;
         assert_eq!(found.intact, 1);
-        // In the torrent's own order of files.
-        assert_eq!(found.changed, ["notes.txt", "video.bin"]);
+        // In the torrent's own order of files, which is the order its folder
+        // was listed in when it was made: that differs between file systems.
+        let preview = engine.open_file(&seed.torrent).await.expect("open");
+        let in_order: Vec<&str> = preview
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .filter(|path| *path != "sub/extra.bin")
+            .collect();
+        assert_eq!(found.changed, in_order);
         assert!((1..=2).contains(&found.unchecked_pieces), "{found:?}");
 
         // A file that is gone.
