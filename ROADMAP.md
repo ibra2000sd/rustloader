@@ -1,10 +1,19 @@
 # RUSTLOADER: MASTER ROADMAP TO v1.0
 
-> **Last Updated**: 2026-07-02  
-> **Current Version**: v0.9.0  
+> **Last Updated**: 2026-12-04  
+> **Current Version**: v0.12.0 (the history below stops at v0.9.0)  
 > **Status Legend**: ✅ Completed | 🟡 In Progress | 🔴 Not Started | ⚠️ Deferred
 
 This document tracks the evolution of Rustloader from initial release to production-ready v1.0.
+
+> **Platform policy (2026-12-04).** macOS, on Intel and Apple Silicon, is the
+> only platform Rustloader is developed and released for (tested by hand on
+> an Intel Mac; on Apple Silicon only CI's tests and CLI smoke run). v0.12.0
+> (2026-12-03) was the last cross-platform release; its Windows and Linux
+> files stay available on its release page. The shared Rust code is kept
+> portable, and CI still builds and tests it on Linux and Windows as a
+> non-blocking check. The Windows and Linux rows below are history. The live
+> state is `docs/ai-os/status.md` and `docs/engineering/next-generation/`.
 
 ---
 

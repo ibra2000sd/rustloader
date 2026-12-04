@@ -14,7 +14,10 @@ extractor  gui         queue      utils
 
 - **`main.rs`** — entry point. Parses `Cli` (`src/cli.rs`); if `cli.is_cli_mode()`
   it runs the CLI on a temporary Tokio runtime and exits, otherwise it launches
-  the Iced GUI (`gui::RustloaderApp::run`).
+  the Iced GUI (`gui::RustloaderApp::run`). Before the window opens, the GUI
+  path takes the single-instance lock (I-14), clears what a cut-short engine
+  update left an hour or more ago, checks that the database opens, and registers the exit hook
+  that stops the queue's yt-dlp process groups (I-1).
 - **`gui/`** — Iced 0.12 desktop UI: `app.rs` (state + update loop + the
   subscription that drains backend events), `views/`, `components/`, `theme.rs`,
   `clipboard.rs`, `icon.rs`.
@@ -38,6 +41,17 @@ emits **`BackendEvent`** back to the GUI — `DownloadStarted`, `DownloadProgres
 { data }`, `DownloadCompleted`, `DownloadFailed`, and `TaskStatusUpdate { status:
 "Paused"|"Cancelled"|"Queued" }`. The GUI consumes these via an Iced
 subscription. (Roadmap stage v0.2.)
+
+The actor's command loop never waits on a link check or a download start.
+Pause, Cancel and Remove run in it, and each waits at most 5 s for the
+download it stopped. A link check (`ExtractInfo { id, … }`) runs in its own task: a
+newer check aborts the one before it (dropping its yt-dlp), and
+`ExtractionStarted`/`ExtractionCompleted` carry the request's `id`, so the
+GUI ignores an answer for a link it no longer shows. Download starts run
+beside the loop too, one at a time and in the order they were asked for; a
+start that queues nothing reports `StartFailed { url, error }` for its own
+link. Pause, Cancel and Remove are therefore never queued behind a check or
+a start.
 
 ## Extraction pipeline (`extractor/`)
 
@@ -89,10 +103,12 @@ state and the scheduler (`process_queue()` enforces max-concurrency over an
 `active_downloads` map). `TaskStatus = Queued | Downloading | Paused | Completed |
 Failed | Cancelled`. (Roadmap stages v0.4–v0.5.)
 
-- **pause** = abort the in-flight join handle + mark `Paused` (no byte-resume
-  today — see invariants & backlog).
-- **resume** = set status `Queued` → `process_queue()` runs the download **again
-  from the start**.
+- **pause** = abort the in-flight join handle, wait (at most 5 s) until the
+  download has been dropped and its process group has exited, + mark `Paused`.
+- **resume** = set status `Queued` → `process_queue()` runs the download
+  again. A segmented direct download continues from its `.merging` file and
+  resume sidecar (see invariants); a small file and a yt-dlp download start
+  again.
 - **cancel** = abort + mark `Cancelled`.
 
 **Event sourcing** (`queue/events.rs`, roadmap v0.3): every transition appends to
@@ -118,22 +134,27 @@ resume work (see backlog `F-DL-003`).
 - **`utils/cookies.rs` — `CookieConfig`**: single source of truth for yt-dlp
   cookie args (`--cookies-from-browser <b>` and/or `--cookies <file>`), applied to
   **both** extraction and download. `default()` is empty and emits nothing.
-- **`utils/config.rs` / settings table**: user settings (incl. the currently
-  **dead** `enable_resume` flag — see backlog).
+- **`utils/config.rs` / settings table**: user settings (incl. the
+  `enable_resume` flag, which the backend passes to the engine's config; no
+  screen changes it).
 - **`utils/platform.rs`, `utils/bundle_paths.rs`, `utils/depcheck.rs`**: locate
   bundled/system binaries (yt-dlp, ffprobe) per OS; this is the precedent any
   future external-binary integration (e.g. aria2) must mirror.
 - **`utils/organizer.rs`, `utils/metadata.rs`**: quality-based file organization,
   and the download directory contract (I-13): a task is written in
   `<library>/Temp/<task id>/` (`staged_output_path`), then moved into the
-  library's `Videos`/`Audio` tree without overwriting anything.
+  library's `Videos`/`Audio` tree without overwriting anything. On macOS
+  the finished file is then marked as downloaded
+  (`platform::mark_downloaded`, I-15).
 - **`utils/error.rs` — `RustloaderError`**: `YtDlpNotFound`, `ExtractionError`,
   `DownloadError`, `NetworkError`, `IoError`, `DatabaseError`, `SerializationError`,
   `InvalidUrl`, `TaskNotFound`, `OperationFailed`.
 
 ## Build / CI
 
-CI matrix (ubuntu/macOS/windows): `cargo test --all`, `cargo clippy
---all-targets --all-features -- -D warnings`, `cargo fmt --all -- --check`,
-`cargo audit`. Release workflow builds per-target binaries; macOS bundles yt-dlp
-inside the `.app`.
+CI: `cargo test --all`, `cargo clippy --all-targets --all-features -- -D
+warnings`, `cargo fmt --all -- --check`, `cargo audit`. macOS (Apple Silicon
+and Intel runners) is the gate; ubuntu and Windows run as a non-blocking
+portability check. The release workflow builds the two macOS binaries only
+(v0.12.0 was the last release with Windows and Linux archives); the `.app`,
+which bundles yt-dlp, is built locally by `scripts/build-macos-app.sh`.

@@ -4,7 +4,7 @@ This file is read first by any AI assistant (Claude Code, etc.) working in this
 repo. It encodes the working agreement. The detailed maps live in
 [`docs/ai-os/`](docs/ai-os/README.md).
 
-rustloader is a cross-platform desktop **video/file download manager** written in
+rustloader is a macOS desktop **video/file download manager** written in
 Rust (Iced GUI + Tokio), wrapping `yt-dlp` for extraction and a native
 multi-segment HTTP engine for downloading. It is a single-binary desktop app —
 **not** a web service. There is no multi-tenant layer, no server, no production
@@ -32,10 +32,14 @@ URL; "production" means the released binary.
 4. **Open a PR; never merge.** The maintainer (Ibrahim) is the only authorized
    actor for merges and any production/release action.
 
-5. **CI must be green.** CI (`.github/workflows/ci.yml`) runs on **ubuntu, macOS,
-   and Windows**: `cargo test --all`, `cargo clippy --all-targets --all-features
-   -- -D warnings` (a single new warning fails CI), `cargo fmt --all -- --check`,
-   and `cargo audit`. Run all four locally before marking a PR ready.
+5. **CI must be green on macOS.** CI (`.github/workflows/ci.yml`) runs
+   `cargo test --all`, `cargo clippy --all-targets --all-features -- -D warnings`
+   (a single new warning fails CI), `cargo fmt --all -- --check`, and
+   `cargo audit`. The **macOS jobs (Apple Silicon and Intel) are the gate**.
+   The ubuntu and Windows jobs still run as a portability check and do not
+   fail the workflow (macOS is the only released platform after v0.12.0):
+   read their result, and don't break shared code there without saying so in
+   the PR. Run all four commands locally before marking a PR ready.
 
 6. **Verify tech currency against today's date.** When a change depends on a
    third-party API/flag/behavior (tokio, yt-dlp, aria2, a crate), confirm it

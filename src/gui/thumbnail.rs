@@ -2,6 +2,7 @@
 //! from the address the site's extractor reported, decoded here under size
 //! limits and scaled down, so the UI only ever receives plain pixels.
 
+use iced::futures::future::BoxFuture;
 use iced::widget::image::Handle;
 use reqwest::Url;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -20,12 +21,23 @@ const BOX: (u32, u32) = (480, 270);
 /// may come from even when it isn't public (a media server on their network).
 type Origin = (String, u16);
 
+/// How a name is looked up: the system resolver, or a test's stand-in.
+type Lookup = fn(String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>>;
+
+fn system_lookup(host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+    Box::pin(async move { Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect()) })
+}
+
 /// Fetch and decode the image at `url`, the thumbnail the extractor reported
 /// for the link the user checked, `checked`. The address comes from the
 /// page, so it is untrusted: it must be http(s), and on a public address
 /// unless it is `checked`'s own host and port. Every redirect, and every
 /// address a name resolves to, is held to the same rule.
 pub async fn fetch(url: String, checked: String) -> Result<Handle, String> {
+    fetch_with(url, checked, system_lookup).await
+}
+
+async fn fetch_with(url: String, checked: String, lookup: Lookup) -> Result<Handle, String> {
     let parsed = Url::parse(&url).map_err(|_| "not a web address".to_string())?;
     let origin: Option<Origin> = Url::parse(&checked)
         .ok()
@@ -46,7 +58,10 @@ pub async fn fetch(url: String, checked: String) -> Result<Handle, String> {
                 attempt.error("redirected to a private address")
             }
         }))
-        .dns_resolver(Arc::new(PublicOnly(origin.map(|(host, _)| host))))
+        .dns_resolver(Arc::new(PublicOnly {
+            origin: origin.map(|(host, _)| host),
+            lookup,
+        }))
         // A proxy would resolve names itself, past the check above.
         .no_proxy()
         .build()
@@ -86,7 +101,8 @@ fn allowed(url: &Url, origin: Option<&Origin>) -> bool {
     };
     if let Some((trusted, port)) = origin {
         if host == trusted {
-            // The resolver trusts this name, so the port must match here.
+            // The user's own host, so only on the port they chose. A name
+            // is still resolved by `PublicOnly`.
             return url.port_or_known_default() == Some(*port);
         }
     }
@@ -149,18 +165,37 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// Resolves names, keeping only public addresses unless the name is the
-/// page's own host; the connection uses exactly what this returns, so a
-/// name can't be re-pointed at a private address in between.
-struct PublicOnly(Option<String>);
+/// A name only the user's own network answers for (mDNS, the router's DNS,
+/// the hosts file): nobody outside it decides where it points.
+fn is_local_name(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    !name.contains('.')
+        || [".local", ".localhost", ".home.arpa", ".internal", ".lan"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// Resolves names, keeping only public addresses; the connection uses
+/// exactly what this returns, so a name can't be re-pointed at a private
+/// address between a check and the connection (DNS rebinding).
+///
+/// The checked link's own host may be private only when it is a local name.
+/// A public name's DNS belongs to whoever runs the site: answering the
+/// user's check from a public address and the thumbnail's lookup with one
+/// on their network would otherwise send a request there.
+struct PublicOnly {
+    origin: Option<String>,
+    lookup: Lookup,
+}
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let trusted = self.0.as_deref() == Some(name.as_str());
-        let host = name.as_str().to_string();
+        let trusted = self.origin.as_deref() == Some(name.as_str()) && is_local_name(name.as_str());
+        let found = (self.lookup)(name.as_str().to_string());
         Box::pin(async move {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let found: Vec<SocketAddr> = found
                 .await?
+                .into_iter()
                 .filter(|a| trusted || is_public(a.ip()))
                 .collect();
             if found.is_empty() {
@@ -296,16 +331,148 @@ mod tests {
         use reqwest::dns::Resolve;
         use std::str::FromStr;
         let name = || reqwest::dns::Name::from_str("localhost").unwrap();
-        assert!(PublicOnly(Some("evil.example".into()))
-            .resolve(name())
-            .await
-            .is_err());
-        // Unless it is the page's own host.
-        let found = PublicOnly(Some("localhost".into()))
+        let resolver = |origin: &str| PublicOnly {
+            origin: Some(origin.to_string()),
+            lookup: system_lookup,
+        };
+        assert!(resolver("evil.example").resolve(name()).await.is_err());
+        // Unless it is the page's own host, and a local name.
+        let found = resolver("localhost")
             .resolve(name())
             .await
             .expect("resolves");
         assert!(found.into_iter().all(|a| a.ip().is_loopback()));
+    }
+
+    #[test]
+    fn only_names_the_local_network_answers_for_are_local() {
+        for local in [
+            "nas",
+            "nas.local",
+            "NAS.Local.",
+            "tv.home.arpa",
+            "pi.lan",
+            "x.internal",
+        ] {
+            assert!(is_local_name(local), "{local}");
+        }
+        for public in [
+            "evil.example",
+            "localhost.evil.example",
+            "local",
+            "a.local.io",
+            "lan.com",
+        ] {
+            assert_eq!(is_local_name(public), !public.contains('.'), "{public}");
+        }
+    }
+
+    /// Answers every request on a loopback port with a small PNG, or with a
+    /// redirect when the path is `/to/<address>`; counts the requests.
+    async fn image_server() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                counted.fetch_add(1, Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("/");
+                let reply = match path.strip_prefix("/to/") {
+                    Some(target) => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{target}/t.png\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    None => {
+                        let body = png(32, 18);
+                        let mut reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        reply.extend(body);
+                        reply
+                    }
+                };
+                let _ = socket.write_all(&reply).await;
+            }
+        });
+        (port, hits)
+    }
+
+    fn to_loopback(_host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+        Box::pin(async { Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))]) })
+    }
+
+    /// S-1, against a real listener: what reaches a private address, and
+    /// what must never get there.
+    #[tokio::test]
+    async fn a_private_address_is_reached_only_as_the_checked_links_own_host() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (port, hits) = image_server().await;
+        let (other, other_hits) = image_server().await;
+        let here = format!("http://127.0.0.1:{port}");
+
+        // The link the user typed is on their network: its thumbnail loads.
+        fetch(format!("{here}/t.png"), format!("{here}/watch"))
+            .await
+            .expect("the checked host's own thumbnail");
+        assert_eq!(hits.swap(0, SeqCst), 1);
+
+        // A public page naming an address on the user's network: refused
+        // before anything is sent.
+        let public = "https://video.example/watch".to_string();
+        let refused = fetch(format!("{here}/t.png"), public.clone()).await;
+        assert_eq!(refused.err().as_deref(), Some("not a public web address"));
+        // The same host on another port, directly or by redirect.
+        let direct = fetch(
+            format!("http://127.0.0.1:{other}/t.png"),
+            format!("{here}/watch"),
+        );
+        assert!(direct.await.is_err());
+        let hop = fetch(
+            format!("{here}/to/127.0.0.1:{other}"),
+            format!("{here}/watch"),
+        );
+        assert!(hop.await.is_err());
+        assert_eq!(hits.swap(0, SeqCst), 1, "only the redirecting request");
+        assert_eq!(other_hits.load(SeqCst), 0, "another port was contacted");
+
+        // DNS rebinding: the checked link's host is a public name whose
+        // lookup now answers with a private address. Nothing is sent.
+        let rebound = format!("http://rebind.example:{port}");
+        let refused = fetch_with(
+            format!("{rebound}/t.png"),
+            format!("{rebound}/watch"),
+            to_loopback,
+        );
+        assert!(refused.await.is_err());
+        // Any other public name re-pointed the same way.
+        let refused = fetch_with(
+            format!("http://cdn.example:{port}/t.png"),
+            public,
+            to_loopback,
+        );
+        assert!(refused.await.is_err());
+        assert_eq!(
+            hits.load(SeqCst),
+            0,
+            "a re-pointed name reached the listener"
+        );
+
+        // A local name is the user's network's to answer for.
+        let nas = format!("http://nas.local:{port}");
+        fetch_with(format!("{nas}/t.png"), format!("{nas}/watch"), to_loopback)
+            .await
+            .expect("a local name's own thumbnail");
+        assert_eq!(hits.load(SeqCst), 1);
     }
 
     #[test]

@@ -41,6 +41,45 @@ pub fn app_data_dir() -> PathBuf {
     }
 }
 
+/// Mark a finished download as coming from the internet, the way browsers
+/// do, so macOS asks before it first opens an app, script or disk image a
+/// server sent. Best effort: some volumes keep no such mark.
+pub fn mark_downloaded(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(file) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        // Flags (0081: downloaded, not opened yet), when, and by which app.
+        let mark = format!("0081;{now:08x};Rustloader;");
+        // SAFETY: both strings are NUL-terminated and outlive the call; the
+        // value pointer is read for exactly `mark.len()` bytes.
+        let set = unsafe {
+            libc::setxattr(
+                file.as_ptr(),
+                c"com.apple.quarantine".as_ptr(),
+                mark.as_ptr().cast(),
+                mark.len(),
+                0,
+                0,
+            )
+        };
+        if set != 0 {
+            tracing::warn!(
+                "Could not mark {} as downloaded: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
 /// Returns the default download directory
 /// - All platforms: ~/Downloads/Rustloader
 pub fn default_download_dir() -> PathBuf {

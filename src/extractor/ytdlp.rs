@@ -128,7 +128,7 @@ async fn run_bounded(
 ) -> Result<std::process::Output> {
     cmd.kill_on_drop(true);
     match tokio::time::timeout(limit, cmd.output()).await {
-        Ok(result) => Ok(result?),
+        Ok(result) => result.map_err(|e| anyhow::anyhow!("could not start yt-dlp: {e}")),
         Err(_) => {
             // Log it: the error otherwise only surfaces to the GUI, so a timeout
             // would be invisible to anyone reading the logs.

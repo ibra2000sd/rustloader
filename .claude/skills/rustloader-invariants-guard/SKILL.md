@@ -34,7 +34,7 @@ this file **in the same PR** (per `CLAUDE.md`'s operating rules).
 4. Do not mark the change complete until every touched invariant has a
    recorded pass. If one fails, fix it or escalate — don't silently proceed.
 
-## Checklist (I-1 … I-12)
+## Checklist (I-1 … I-15)
 
 ### I-1 — Every external-process call is timeout-bounded and kills on timeout
 **Touches:** any new/modified `Command`, `child.wait()`, or subprocess spawn
@@ -99,15 +99,19 @@ file. If the guard's condition changed, re-verify it against a non-media
 `Content-Type` test case.
 
 ### I-9 — Third-party binaries are integrated at arms-length (external subprocess)
-**Touches:** any change that adds or links a new third-party binary
-(yt-dlp today; aria2 or similar if adopted).
+**Touches:** any change that adds or links a new third-party binary, or
+changes what `scripts/build-macos-app.sh` bundles (yt-dlp, ffmpeg, ffprobe,
+deno today).
 **Check:** confirm the binary is invoked as a separate process located via
 bundle/PATH detection (mirroring `utils/bundle_paths.rs` / `utils/depcheck.rs`),
-not statically linked or vendored into the binary. If the new dependency is
-GPL-licensed, confirm it is not bundled into the distribution — see
+not statically linked or vendored into the binary. A bundled tool, or a
+changed build of one, has its licence checked on its publisher's page and its
+entry in the bundle's `THIRD-PARTY-NOTICES.txt` updated; the bundled yt-dlp
+and ffmpeg builds are GPLv3+, and bundling them is an open maintainer decision
+(BLK-5) — see
 [`adr/0002-external-subprocess-no-gpl-bundling.md`](../../../docs/ai-os/adr/0002-external-subprocess-no-gpl-bundling.md).
 
-### I-10 — CI is the gate, on three OSes
+### I-10 — CI is the gate, on macOS
 **Touches:** every change.
 **Check:** before marking complete, actually run `cargo test --all`, `cargo
 clippy --all-targets --all-features -- -D warnings`, `cargo fmt --all --
@@ -149,12 +153,29 @@ must be added to `is_in_flight_file` (and its test table), or the cleanup
 leaves it, and its folder, in `Temp`; the finished output `<stem>.<ext>`
 must never match.
 
+### I-14 — One GUI process per data folder
+**Touches:** the startup order in `main.rs`, `utils::lock_instance`, and
+anything that would start a second writer of the database, the event log,
+the bridge or `components/`.
+**Check:** the lock is taken before `ensure_database_opens`, the leftover
+sweep and `RustloaderApp::run`, and its `File` lives until `main` returns;
+run `cargo test a_second_window_cannot_take_the_data_folder` and
+`cargo test only_what_a_cut_short_install_left_is_swept` (the sweep leaves
+recent files: older versions take no lock).
+
+### I-15 — A finished queue download is marked as downloaded (macOS)
+**Touches:** the queue's completion path (`queue/manager.rs`), the organizer,
+`utils::platform::mark_downloaded`, or anything that opens a downloaded file.
+**Check:** the mark is set on the file's final path after organizing; run
+`cargo test a_download_is_written_in_temp_and_lands_in_videos` on macOS.
+
 ## Notes on scope
 
 - A change can legitimately touch zero invariants (e.g. a doc typo fix) — say
   so rather than padding the checklist.
 - A change can touch several invariants at once (e.g. an aria2 integration
   would implicate I-1, I-3, and I-9 together) — check each independently.
-- The "Known invariant GAP" section of `invariants.md` (byte-level resume is
-  NOT yet true) is not a checklist item here, but don't let a change silently
-  assume resume works — that's still tracked as `F-DL-003` in the backlog.
+- The "Formerly-tracked gap, now closed" section of `invariants.md` (resume
+  and ranged-reply checks) is not a numbered item, but a change to
+  `downloader/segment.rs` or `resume_guard` must keep every check it lists:
+  run `cargo test downloader::`.

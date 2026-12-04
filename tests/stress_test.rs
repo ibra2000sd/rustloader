@@ -37,9 +37,10 @@ async fn create_test_queue_manager(
         ..Default::default()
     };
     let engine = DownloadEngine::new(config);
-    let org = FileOrganizer::new(OrganizationSettings::default())
-        .await
-        .unwrap();
+    let org = FileOrganizer {
+        base_dir: base_dir.join("library"),
+        settings: OrganizationSettings::default(),
+    };
     let meta = MetadataManager::new(&base_dir);
 
     let qm = Arc::new(QueueManager::new(

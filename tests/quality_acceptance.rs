@@ -69,6 +69,7 @@ async fn downloads_at_selected_quality() {
     // 1. Extract — the same command the GUI sends.
     cmd_tx
         .send(BackendCommand::ExtractInfo {
+            id: 1,
             url: url.clone(),
             cookies_file: None,
         })
@@ -80,8 +81,12 @@ async fn downloads_at_selected_quality() {
             .expect("extraction timed out")
             .expect("event channel closed");
         match evt {
-            BackendEvent::ExtractionCompleted(Ok(info)) => break info,
-            BackendEvent::ExtractionCompleted(Err(e)) => panic!("extraction failed: {e}"),
+            BackendEvent::ExtractionCompleted {
+                result: Ok(info), ..
+            } => break info,
+            BackendEvent::ExtractionCompleted { result: Err(e), .. } => {
+                panic!("extraction failed: {e}")
+            }
             _ => {}
         }
     };
@@ -116,7 +121,7 @@ async fn downloads_at_selected_quality() {
                 break;
             }
             BackendEvent::DownloadFailed { error, .. } => panic!("download failed: {error}"),
-            BackendEvent::Error(e) => panic!("backend error: {e}"),
+            BackendEvent::StartFailed { error, .. } => panic!("start failed: {error}"),
             _ => {}
         }
     }

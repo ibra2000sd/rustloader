@@ -15,10 +15,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        
+        # macOS is the product and must pass, on Apple Silicon (macos-latest)
+        # and on Intel. Linux and Windows are a portability check of the
+        # shared Rust code: they run and report, but a failure there does not
+        # fail the workflow (releases are macOS-only after v0.12.0).
+        os: [macos-latest, macos-15-intel]
+        portability: [false]
+        include:
+          - os: ubuntu-latest
+            portability: true
+          - os: windows-latest
+            portability: true
+
     runs-on: ${{ matrix.os }}
-    
+    continue-on-error: ${{ matrix.portability }}
+
     steps:
       - uses: actions/checkout@v4
       
@@ -38,7 +49,7 @@ jobs:
             pkg-config
             
       - name: Run tests
-        run: cargo test --all
+        run: cargo test --all --locked
         
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -58,7 +69,7 @@ jobs:
 
   # Runtime smoke gate: `cargo test` proves the code compiles and unit tests
   # pass, but never RUNS the shipped binary. This job builds the release
-  # binary on each supported OS, launches it (`--version`), and performs one
+  # binary on each OS in the matrix, launches it (`--version`), and performs one
   # real CLI download of a pinned release asset through the native segmented
   # engine (served as application/octet-stream with range support, >1 MB, so
   # it takes the segmented path — see src/downloader/engine.rs routing).
@@ -67,9 +78,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Same split as the test job: macOS must pass, the rest only reports.
+        os: [macos-latest, macos-15-intel]
+        portability: [false]
+        include:
+          - os: ubuntu-latest
+            portability: true
+          - os: windows-latest
+            portability: true
 
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.portability }}
     timeout-minutes: 45
 
     steps:

@@ -1,5 +1,9 @@
 # Active milestone — UX redesign mission (2026-12-01), on top of roadmap M1
 
+**macOS mission M1 (owner request 2026-12-03): DONE on dev (2026-12-04).** macOS foundation, security, reliability and a verified candidate; this "M1" is that mission's first milestone, not the roadmap's M1 below. Record: `M1_LEDGER.md`. Candidate: `RELEASE_CANDIDATE.md` (`Rustloader-0.12.0-dev-a533930.dmg`: built and checked, not installed, not signed, not released). No milestone is active now: the next one is the owner's choice, and `NEXT_SESSION_HANDOFF.md` has a recommendation.
+
+**Released (2026-12-03):** everything below shipped in v0.12.0 (tag `v0.12.0` at `main` `2246530`). No next milestone is chosen yet; post-release follow-ups are in `NEXT_SESSION_HANDOFF.md`, and post-release changes go under `CHANGELOG.md` [Unreleased].
+
 **Visual polish mission (owner request 2026-12-02): DONE on dev** (`9d00a7b`; thumbnail-fetch hardening `27c29ee`, `d429a87`; real-window fixes `0527fc3`; local CI green at `6a0287a`). Icons, thumbnails and preview cards, and polished New Download, Queue, History and Settings, in Dark and Light. Verified headlessly, plus one opt-in run against a real YouTube video. Record: `VISUAL_POLISH.md`.
 
 **Final build and in-place upgrade (owner request 2026-12-02): DONE.** The update experience (`bfb6e39`, DEC-19), local CI green at `eeee8f7`, built as `dist/final-eeee8f7/` and installed as `/Applications/Rustloader.app` with a backup and rollback. Not published, not signed. Record: `RELEASE_CANDIDATE.md`.

@@ -1,12 +1,19 @@
 # 🚀 Rustloader - High-Performance Video Downloader
 
 [![Version](https://img.shields.io/badge/version-0.12.0-blue.svg)](https://github.com/ibra2000sd/rustloader/releases)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)](https://github.com/ibra2000sd/rustloader)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](https://github.com/ibra2000sd/rustloader)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-passing-success.svg)](tests/)
 
-Rustloader is a cross-platform video downloader that combines the extraction capabilities of **yt-dlp** with a blazing-fast **Rust-based download engine** and a simple, practical GUI built with the **Iced framework**.
+Rustloader is a video downloader for macOS (Intel and Apple Silicon) that combines the extraction capabilities of **yt-dlp** with a blazing-fast **Rust-based download engine** and a simple, practical GUI built with the **Iced framework**.
+
+> **Platform policy.** Rustloader is developed and released for macOS only.
+> v0.12.0 was the last release with Windows and Linux builds; they stay on
+> the [v0.12.0 release page](https://github.com/ibra2000sd/rustloader/releases/tag/v0.12.0)
+> and get no further updates. The Rust code is kept portable where practical:
+> CI still builds and tests it on Linux and Windows, as a check that does not
+> block a release.
 
 ---
 
@@ -24,7 +31,8 @@ Rustloader is a cross-platform video downloader that combines the extraction cap
 | **v0.8.x** | ✅ Complete | First published release; byte-level segmented resume, download reliability, cookies support |
 | **v0.9.x** | ✅ Complete | Official Windows & Linux support, download history, orphan cleanup, engine timeout fixes |
 | **v0.10.x–v0.11.x** | ✅ Complete | Browser extension, macOS app with bundled tools, security fixes (0.11.1) |
-| **v0.12.x** | ✅ Complete | Redesigned interface, link preview, update notice, safer download engine |
+| **v0.12.x** | ✅ Complete | Redesigned interface, link preview, update notice, safer download engine. Last release with Windows and Linux builds |
+| **Next** | 🟡 In development | macOS only: security hardening, download and process reliability |
 | **v1.0.0** | 🔴 Planned | Production release with full test coverage |
 
 See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation status.
@@ -66,10 +74,10 @@ See the [CHANGELOG](CHANGELOG.md) for the full list.
 
 | Requirement | Minimum |
 |-------------|---------|
-| **Operating System** | macOS 11+, Windows 10+, or Linux x86_64 (Ubuntu 22.04+, Fedora 38+) |
-| **Rust** | 1.70+ (for building from source) |
-| **Disk Space** | ~10 MB for the application (~6.9 MB binary) |
-| **Dependencies** | yt-dlp (required); ffmpeg (required for mp3 extraction and yt-dlp postprocessing); a JavaScript runtime — deno or node — (needed by modern yt-dlp for YouTube) |
+| **Operating System** | macOS 12 or newer, on Intel or Apple Silicon (the bundled tools need macOS 12). Windows 10+ and Linux x86_64 only up to v0.12.0 |
+| **Rust** | 1.89 or newer (for building from source; tested with 1.96) |
+| **Disk Space** | ~630 MB for the macOS app, most of it the bundled yt-dlp, ffmpeg and deno for both processor types; ~10 MB for the bare `rustloader` program |
+| **Dependencies** | None for the macOS app. For the bare program or a source build: yt-dlp (required); ffmpeg (required for mp3 extraction and yt-dlp postprocessing); a JavaScript runtime — deno or node — (needed by modern yt-dlp for YouTube) |
 
 ---
 
@@ -77,7 +85,7 @@ See the [CHANGELOG](CHANGELOG.md) for the full list.
 
 ### Download from Releases (recommended)
 
-Pre-built binaries for every supported platform are published on
+The macOS app and the bare `rustloader` program for macOS are published on
 [GitHub Releases](https://github.com/ibra2000sd/rustloader/releases), with a
 `SHA256SUMS.txt` for verification.
 
@@ -100,38 +108,37 @@ tar xzf rustloader-macos-x86_64.tar.gz
 ./rustloader
 ```
 
-**Windows (x64)** — download
-`rustloader-windows-x86_64.zip` from the
-[Releases page](https://github.com/ibra2000sd/rustloader/releases), extract
-it, and run `rustloader.exe`.
+**Windows and Linux (v0.12.0 only)**: `rustloader-windows-x86_64.zip` and
+`rustloader-linux-x86_64.tar.gz` are on the
+[v0.12.0 release page](https://github.com/ibra2000sd/rustloader/releases/tag/v0.12.0).
+Later releases don't include them, and they receive no fixes.
 
-**Linux (x64)**
-```bash
-curl -LO https://github.com/ibra2000sd/rustloader/releases/latest/download/rustloader-linux-x86_64.tar.gz
-tar xzf rustloader-linux-x86_64.tar.gz
-./rustloader
-```
-
-To verify a download, compare `shasum -a 256 <file>` (or `sha256sum` on
-Linux, `certutil -hashfile <file> SHA256` on Windows) against
+To verify a download, compare `shasum -a 256 <file>` against
 `SHA256SUMS.txt` from the same release.
 
-### First run on macOS / Windows (unsigned binaries)
+### First run on macOS (unsigned app)
 
-Release binaries are **not code-signed**, so the OS will warn on first launch:
+Release builds are **not code-signed or notarized**, so macOS warns on first
+launch:
 
-- **macOS (Gatekeeper)**: "cannot be opened because it is from an
-  unidentified developer." Either right-click the binary → **Open** → **Open**
-  (once is enough), or clear the quarantine attribute:
+- **Gatekeeper** refuses the first launch ("Apple could not verify…" or
+  "…from an unidentified developer"). Try to open the app once, then open
+  **System Settings → Privacy & Security**, scroll to Security and click
+  **Open Anyway** (once is enough; the button stays for about an hour). On
+  macOS 12 the button is in **System Preferences → Security & Privacy →
+  General**. Before macOS 15, Control-click → **Open** → **Open** also works.
+- For the bare `rustloader` program you can instead clear the mark macOS put
+  on the download:
   ```bash
   xattr -d com.apple.quarantine ./rustloader
   ```
-- **Windows (SmartScreen)**: "Windows protected your PC." Click
-  **More info** → **Run anyway**.
 
 Verifying the SHA256 checksum first (above) is recommended.
 
 ### Prerequisites
+
+Only for the bare `rustloader` program or a source build; the macOS app
+brings its own.
 
 1. **Install yt-dlp** (required):
    ```bash
@@ -145,11 +152,7 @@ Verifying the SHA256 checksum first (above) is recommended.
 2. **Install ffmpeg** (required for mp3 extraction and yt-dlp
    postprocessing/merging):
    ```bash
-   # macOS
    brew install ffmpeg
-
-   # Debian/Ubuntu
-   sudo apt install ffmpeg
    ```
 
 3. **Install a JavaScript runtime** — modern yt-dlp needs `deno` or `node`
@@ -378,8 +381,8 @@ Test coverage includes:
 | Document | Description |
 |----------|-------------|
 | [ROADMAP.md](ROADMAP.md) | Detailed feature roadmap with status |
-| [CHANGELOG.md](CHANGELOG.md) | Version history and changes |
-| [RELEASE_NOTES.md](RELEASE_NOTES.md) | Current release information |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each release |
+| [RELEASE_NOTES.md](RELEASE_NOTES.md) | Release notes for v0.9.0 (historical) |
 | [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Known limitations and workarounds |
 
 ---
@@ -390,8 +393,7 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for current limitations.
 
 **Quick summary:**
 - Resume is byte-level only for segmented direct downloads; small files and the yt-dlp/HLS path restart on interruption
-- No disk-space pre-check before starting a download
-- Release binaries are unsigned (see "First run on macOS / Windows" above)
+- Release builds are unsigned (see "First run on macOS" above)
 
 ---
 
@@ -410,6 +412,11 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## 📄 License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+The macOS app also contains yt-dlp, ffmpeg, ffprobe and deno: separate
+programs from other projects, under their own licences. The yt-dlp and ffmpeg
+builds it contains are GPLv3+. `THIRD-PARTY-NOTICES.txt` inside the app
+(`Contents/Resources`) lists each one.
 
 ---
 

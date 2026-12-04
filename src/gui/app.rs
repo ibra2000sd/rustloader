@@ -116,7 +116,10 @@ pub struct RustloaderApp {
     engine_update_in_use: Option<String>,
 
     // Flags
+    /// The newest link check hasn't been answered yet.
     is_extracting: bool,
+    /// That check's id; answers carrying another are for a replaced check.
+    extraction_id: u64,
     /// UI-04: a download the user started whose start the backend hasn't
     /// confirmed: the field's text then, and the extracted URL. The field
     /// keeps the text until that download is queued, so a failure leaves it.
@@ -304,19 +307,56 @@ pub struct DownloadTaskUI {
     pub details_open: bool,              // The Queue row's Details are shown
 }
 
-/// Open `path` with the system's default app; the sentence to show when that
-/// fails (UI-06: these errors used to be dropped).
-fn open_error(path: &std::path::Path) -> Option<String> {
-    // For a missing path the launcher's own error is noise (an exit status).
-    if !path.exists() {
-        return Some(format!(
-            "Could not open {}: it no longer exists",
-            path.display()
-        ));
+/// Why `folder` can't be the Download Location: it, or the `Rustloader`
+/// library downloads are organized into under it, is inside the data folder.
+fn download_location_conflict(folder: &Path) -> Option<String> {
+    crate::utils::download_dir_conflict(folder)
+        .or_else(|| crate::utils::download_dir_conflict(&crate::utils::library_root(folder)))
+}
+
+/// How long the system's launcher gets to hand a file, folder or address
+/// over. It normally returns at once; a sleeping or network disk takes
+/// longer, and macOS may first ask the user whether to open a downloaded
+/// app or script (I-15), which takes as long as they do.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Open a file, folder or web address with the system's default app, off the
+/// window's thread. A failure comes back as `Message::OpenFailed`, prefixed
+/// with `failure` (UI-06: these errors used to be dropped).
+fn open_in_background(target: std::ffi::OsString, failure: String) -> Command<Message> {
+    Command::perform(
+        async move {
+            run_launcher(open::commands(target), OPEN_TIMEOUT)
+                .await
+                .err()
+                .map(|e| format!("{failure}: {e}"))
+        },
+        |failed| failed.map_or(Message::Tick, Message::OpenFailed),
+    )
+}
+
+/// What `open::that` does (the first launcher that starts decides), bounded:
+/// a launcher still running after `limit` is killed (I-1).
+async fn run_launcher(
+    launchers: Vec<std::process::Command>,
+    limit: Duration,
+) -> Result<(), String> {
+    let mut failed = String::from("no launcher is available");
+    for launcher in launchers {
+        let mut launcher = tokio::process::Command::from(launcher);
+        launcher
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(limit, launcher.status()).await {
+            Ok(Ok(status)) if status.success() => return Ok(()),
+            Ok(Ok(status)) => return Err(format!("the system refused ({status})")),
+            Ok(Err(e)) => failed = e.to_string(),
+            Err(_) => return Err("the system took too long to answer".to_string()),
+        }
     }
-    open::that(path)
-        .err()
-        .map(|e| format!("Could not open {}: {e}", path.display()))
+    Err(failed)
 }
 
 /// Hand one command to the backend actor, turning a refusal into the sentence
@@ -424,6 +464,7 @@ pub enum Message {
     RetryDownload(String),
     OpenFile(String),
     OpenDownloadFolder(String),
+    OpenFailed(String), // The system could not open a file, folder or page
 
     // v0.7.0: Recovery actions
     ResetTask(String),         // Start Over: remove it, check its link again
@@ -515,14 +556,38 @@ impl RustloaderApp {
         // the command: `is_extracting` is cleared solely by
         // `ExtractionCompleted`, so setting it for a command that never
         // arrived wedges the Download button on "Extracting..." for good.
-        if !self.send_command(BackendCommand::ExtractInfo {
-            url: req.url.clone(),
-            cookies_file: req.cookies_file.clone(),
-        }) {
+        if !self.send_check(req.url.clone(), req.cookies_file.clone()) {
             return;
         }
-        self.is_extracting = true;
         self.bridge_active = Some(req);
+    }
+
+    /// Open `path` with the system's default app (see [`open_in_background`]).
+    fn open_path(&mut self, path: PathBuf) -> Command<Message> {
+        // For a missing path the launcher's own error is noise (an exit status).
+        if !path.exists() {
+            self.status_message = format!("Could not open {}: it no longer exists", path.display());
+            return Command::none();
+        }
+        let failure = format!("Could not open {}", path.display());
+        open_in_background(path.into_os_string(), failure)
+    }
+
+    /// Ask the backend to check `url`, replacing a check still running. The
+    /// id moves on only for a command the backend took: an answer is awaited
+    /// (`is_extracting`) for exactly the check `extraction_id` names.
+    fn send_check(&mut self, url: String, cookies_file: Option<PathBuf>) -> bool {
+        let id = self.extraction_id + 1;
+        let sent = self.send_command(BackendCommand::ExtractInfo {
+            id,
+            url,
+            cookies_file,
+        });
+        if sent {
+            self.extraction_id = id;
+            self.is_extracting = true;
+        }
+        sent
     }
 
     /// Fetch the checked video's thumbnail, once per page address. `checked`
@@ -554,18 +619,15 @@ impl RustloaderApp {
         }
         self.show_error_details = false;
         self.status_message = "Checking your link…".to_string();
-        if self.is_extracting {
-            // One extraction at a time; a result for an older link is dropped.
+        if self.bridge_active.is_some() {
+            // An extension request's check starts its download when it ends,
+            // so it is never replaced: this link waits for it.
             self.check_queued = Some(self.url_input.clone());
             return;
         }
-        // The flag is cleared only by `ExtractionCompleted`, so it must not
-        // be raised for a command the backend never got.
-        if self.send_command(BackendCommand::ExtractInfo {
-            url: self.url_input.clone(),
-            cookies_file: None,
-        }) {
-            self.is_extracting = true;
+        // A check still running for another link ends here; the backend
+        // answers only the newest.
+        if self.send_check(self.url_input.clone(), None) {
             self.analysis = Analysis::Checking(self.url_input.clone());
         }
     }
@@ -573,9 +635,7 @@ impl RustloaderApp {
     /// Queue a checked link with the current choices. `insecure_tls` is the
     /// Ready card's opt-in; the browser extension's starts pass false.
     fn start_download(&mut self, video_info: VideoInfo, insecure_tls: bool) {
-        if let Some(reason) =
-            crate::utils::download_dir_conflict(Path::new(&self.download_location))
-        {
+        if let Some(reason) = download_location_conflict(Path::new(&self.download_location)) {
             // Refused before anything is queued; the engine refuses this
             // directory as well.
             self.url_error = Some(reason);
@@ -805,7 +865,7 @@ impl Application for RustloaderApp {
 
         // A saved download folder inside the data directory is left as the
         // user set it, but reported; downloads stay refused until it changes.
-        let location_conflict = crate::utils::download_dir_conflict(&settings.download_location);
+        let location_conflict = download_location_conflict(&settings.download_location);
 
         let check_engine_on_launch = settings.check_updates_on_launch && cfg!(target_os = "macos");
         let app = Self {
@@ -864,6 +924,7 @@ impl Application for RustloaderApp {
             engine_banner: false,
             engine_update_in_use: engine_update_in_use(),
             is_extracting: false,
+            extraction_id: 0,
             pending_start: None,
             check_queued: None,
             analysis: Analysis::Idle,
@@ -971,11 +1032,14 @@ impl Application for RustloaderApp {
                 let mut should_refresh_history = false;
                 let mut thumbnail_fetch = Command::none();
                 match *event {
-                    BackendEvent::ExtractionStarted => {
-                        self.is_extracting = true;
+                    // A check that was replaced: its answer is for another link.
+                    BackendEvent::ExtractionStarted { id }
+                    | BackendEvent::ExtractionCompleted { id, .. }
+                        if id != self.extraction_id => {}
+                    BackendEvent::ExtractionStarted { .. } => {
                         self.status_message = "Extracting video information...".to_string();
                     }
-                    BackendEvent::ExtractionCompleted(result) => {
+                    BackendEvent::ExtractionCompleted { result, .. } => {
                         self.is_extracting = false;
                         let manual = self.bridge_active.is_none();
                         let checked = match std::mem::take(&mut self.analysis) {
@@ -1132,18 +1196,6 @@ impl Application for RustloaderApp {
                         should_refresh_history = true;
                     }
                     BackendEvent::DownloadFailed { task_id, error } => {
-                        // A task the list never showed failed while being
-                        // queued: the pending start, whose URL stays.
-                        if !self.active_downloads.iter().any(|t| t.id == task_id) {
-                            if let Some((text, _)) = self.pending_start.take() {
-                                if text == self.url_input {
-                                    self.analysis = Analysis::Failed {
-                                        kind: classify_error(&error),
-                                        detail: error_detail(&error),
-                                    };
-                                }
-                            }
-                        }
                         if let Some(task) =
                             self.active_downloads.iter_mut().find(|t| t.id == task_id)
                         {
@@ -1165,19 +1217,20 @@ impl Application for RustloaderApp {
                             task.set_status(status);
                         }
                     }
-                    BackendEvent::Error(e) => {
-                        // Errors carry no task; a pending start ends here,
-                        // keeping its URL in the field.
-                        self.status_message = if let Some((text, _)) = self.pending_start.take() {
+                    BackendEvent::StartFailed { url, error } => {
+                        // Only the start it names ends (UI-13); that start's
+                        // link stays in the field.
+                        let pending = self.pending_start.take_if(|(_, started)| *started == url);
+                        self.status_message = if let Some((text, _)) = pending {
                             if text == self.url_input {
                                 self.analysis = Analysis::Failed {
-                                    kind: classify_error(&e),
-                                    detail: error_detail(&e),
+                                    kind: classify_error(&error),
+                                    detail: error_detail(&error),
                                 };
                             }
                             "Couldn't start this download".to_string()
                         } else {
-                            format!("Download failed: {}", classify_error(&e).message())
+                            format!("Download failed: {}", classify_error(&error).message())
                         };
                     }
                 }
@@ -1301,24 +1354,22 @@ impl Application for RustloaderApp {
                     // Or keep track of it.
                     // For now, construct from download location + title?
                     if let Some(file_path) = &task.file_path {
-                        let path = std::path::PathBuf::from(file_path);
-                        if let Some(error) = open_error(&path) {
-                            self.status_message = error;
-                        }
-                    } else {
-                        // Fallback guess
-                        let path = PathBuf::from(&self.download_location)
-                            .join(format!("{}.mp4", sanitize_filename(&task.title)));
-                        if path.exists() {
-                            if let Some(error) = open_error(&path) {
-                                self.status_message = error;
-                            }
-                        } else {
-                            self.status_message =
-                                format!("Could not find the downloaded file {}", path.display());
-                        }
+                        return self.open_path(PathBuf::from(file_path));
                     }
+                    // Fallback guess
+                    let path = PathBuf::from(&self.download_location)
+                        .join(format!("{}.mp4", sanitize_filename(&task.title)));
+                    if path.exists() {
+                        return self.open_path(path);
+                    }
+                    self.status_message =
+                        format!("Could not find the downloaded file {}", path.display());
                 }
+                Command::none()
+            }
+
+            Message::OpenFailed(error) => {
+                self.status_message = error;
                 Command::none()
             }
 
@@ -1333,10 +1384,7 @@ impl Application for RustloaderApp {
                     .and_then(|t| t.file_path.as_ref())
                     .and_then(|p| PathBuf::from(p).parent().map(PathBuf::from))
                     .unwrap_or_else(|| PathBuf::from(&self.download_location));
-                if let Some(error) = open_error(&folder) {
-                    self.status_message = error;
-                }
-                Command::none()
+                self.open_path(folder)
             }
 
             // View navigation
@@ -1473,9 +1521,7 @@ impl Application for RustloaderApp {
                             Some(library) if !folder.exists() => library,
                             _ => folder,
                         };
-                    if let Some(error) = open_error(&folder) {
-                        self.status_message = error;
-                    }
+                    return self.open_path(folder);
                 }
                 Command::none()
             }
@@ -1507,7 +1553,7 @@ impl Application for RustloaderApp {
 
             Message::DownloadLocationPicked(picked) => {
                 if let Some(path) = picked {
-                    self.location_error = crate::utils::download_dir_conflict(Path::new(&path));
+                    self.location_error = download_location_conflict(Path::new(&path));
                     if self.location_error.is_none() {
                         self.download_location = path;
                     }
@@ -1861,9 +1907,10 @@ impl Application for RustloaderApp {
                 };
                 match page.as_deref().and_then(release_address) {
                     Some(page) => {
-                        if let Err(e) = open::that(&page) {
-                            self.status_message = format!("Could not open the release page: {e}");
-                        }
+                        return open_in_background(
+                            page.into(),
+                            "Could not open the release page".to_string(),
+                        );
                     }
                     None if page.is_some() => self.status_message = NOT_OURS.to_string(),
                     None => {}
@@ -1878,9 +1925,10 @@ impl Application for RustloaderApp {
                 if let Some(info) = &self.update_available {
                     match update_target(info, std::env::consts::OS, std::env::consts::ARCH) {
                         Some(target) => {
-                            if let Err(e) = open::that(&target) {
-                                self.status_message = format!("Could not start the download: {e}");
-                            }
+                            return open_in_background(
+                                target.into(),
+                                "Could not start the download".to_string(),
+                            );
                         }
                         None => self.status_message = NOT_OURS.to_string(),
                     }
@@ -1935,7 +1983,7 @@ impl Application for RustloaderApp {
 
             Message::SaveSettings => {
                 self.location_error =
-                    crate::utils::download_dir_conflict(Path::new(&self.download_location));
+                    download_location_conflict(Path::new(&self.download_location));
                 if self.location_error.is_some() {
                     return Command::none();
                 }
@@ -2900,6 +2948,60 @@ mod settings_tests {
         assert!(matches!(loaded.quality, VideoQuality::Best));
 
         std::fs::remove_file(&db_path).ok();
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::download_location_conflict;
+
+    #[test]
+    fn a_folder_whose_library_would_be_the_data_folder_is_refused() {
+        let data = crate::utils::protected_data_dir().unwrap();
+        // `<parent>/Rustloader` is where downloads from `<parent>` are kept.
+        let parent = data.parent().unwrap();
+        assert!(crate::utils::download_dir_conflict(parent).is_none());
+        assert!(download_location_conflict(parent).is_some());
+        assert!(download_location_conflict(&data).is_some());
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(download_location_conflict(elsewhere.path()).is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod launcher_tests {
+    use super::run_launcher;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[tokio::test]
+    async fn a_launcher_that_hangs_is_stopped_at_the_limit() {
+        let began = Instant::now();
+        let result = run_launcher(vec![sh("sleep 30")], Duration::from_millis(200)).await;
+        assert!(result.unwrap_err().contains("too long"));
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_launcher_that_starts_decides() {
+        let limit = Duration::from_secs(10);
+        let missing = || Command::new("/nonexistent/launcher");
+        assert!(run_launcher(vec![missing(), sh("exit 0")], limit)
+            .await
+            .is_ok());
+        let refused = run_launcher(vec![sh("exit 3"), sh("exit 0")], limit).await;
+        assert!(refused.unwrap_err().contains("refused"));
+        assert!(run_launcher(vec![missing()], limit).await.is_err());
     }
 }
 

@@ -1,8 +1,7 @@
 # Invariants
 
 Things that must stay true across changes. Breaking one is either a bug or a
-deliberate decision that needs an ADR. Each is grounded in current code at
-`1c038e2`.
+deliberate decision that needs an ADR. Each is grounded in the current code.
 
 ## I-1 — Every external-process call is timeout-bounded and kills on timeout
 No `Command::output()` / `child.wait()` may await a spawned binary without an
@@ -13,8 +12,16 @@ upper bound and a guaranteed kill. Current compliant sites:
 - Download: `download_via_ytdlp` uses `timeout(1800s, child.wait())` +
   `child.kill()` (`downloader/engine.rs`). For the queue's downloads yt-dlp
   leads its own process group, and a timeout, Cancel, Remove or Pause kills
-  the group, then waits at most 2 s for it to exit (`YtDlpChild`, I-13).
+  the group, then waits at most 2 s for it to exit (`YtDlpChild`, I-13). That
+  wait runs through `block_in_place`, so on the app's multi-thread runtime it
+  doesn't keep a worker's other tasks waiting. The groups running now are also killed when the app
+  ends (`stop_downloads_at_exit`: `atexit`, SIGTERM, SIGINT, SIGHUP). A crash
+  or a forced quit of the app still leaves them.
 - Probe: ranged GET wrapped in `timeout(10s, …)`.
+- Opening a file, folder or page: the system's launcher (`/usr/bin/open` on
+  macOS) runs under `run_launcher` in `gui/app.rs`, 5 minutes at most (it may
+  be waiting for the user at macOS's first-open prompt, I-15), with
+  `kill_on_drop(true)`.
 Any new subprocess (e.g. an aria2 integration) inherits this rule. See
 [`adr/0003-bound-all-external-process-calls.md`](adr/0003-bound-all-external-process-calls.md).
 
@@ -52,15 +59,36 @@ The Content-Type routing guard (PR #14) refuses to save an HTML/non-media respon
 as the output media file. Preserve this guard.
 
 ## I-9 — Third-party binaries are integrated at arms-length (external subprocess)
-External tools (yt-dlp today; aria2 if adopted) are invoked as **separate
-processes** located via bundle/PATH detection — not linked or statically
-incorporated. Copyleft (GPL) binaries are **not bundled** into the distribution.
-See [`adr/0002-external-subprocess-no-gpl-bundling.md`](adr/0002-external-subprocess-no-gpl-bundling.md).
+External tools (yt-dlp, ffmpeg, ffprobe, deno; aria2 if adopted) are invoked
+as **separate processes** located via bundle/PATH detection — never linked or
+statically incorporated into Rustloader's own binary.
 
-## I-10 — CI is the gate, on three OSes
+The macOS app bundles those four under `Contents/Resources/bin`, as published
+except that a tool's two per-architecture builds are joined into one file.
+Two of the bundled builds are GPLv3+ (checked 2026-12-04): yt-dlp's
+PyInstaller build, by its README's Licensing section, and the ffmpeg/ffprobe
+build, configured `--enable-gpl --enable-version3`. This text used to say no
+GPL binary is bundled; that was the intent of ADR 0002, not what every release
+since the first `.dmg` has shipped. The bundle therefore carries
+`THIRD-PARTY-NOTICES.txt` and `GPL-3.0.txt` (`scripts/build-macos-app.sh`;
+`tools/local-ci/check-bundle.sh` fails without them). Whether to keep
+bundling GPL builds, and what else redistributing them requires, is the
+maintainer's decision (BLK-5 in
+`docs/engineering/next-generation/BLOCKERS_AND_DECISIONS.md`). A new bundled
+tool gets an entry in the notices. See
+[`adr/0002-external-subprocess-no-gpl-bundling.md`](adr/0002-external-subprocess-no-gpl-bundling.md).
+
+## I-10 — CI is the gate, on macOS
 A change is not "done" until `cargo test --all`, `cargo clippy --all-targets
---all-features -- -D warnings`, `cargo fmt --all -- --check`, and `cargo audit`
-pass on ubuntu/macOS/windows. Clippy runs `-D warnings`.
+--all-features -- -D warnings` and `cargo fmt --all -- --check` pass on
+macOS, on both Apple Silicon and Intel runners, and `cargo audit` passes (one
+job; it reads `Cargo.lock`, so its runner doesn't matter). Clippy runs
+`-D warnings`. macOS is the only released platform after v0.12.0. The ubuntu
+and Windows jobs keep running as a portability check of the shared Rust code:
+they report but do not fail the workflow, and a change that breaks them says
+so in its PR. `main` has no branch protection or ruleset (checked 2026-12-04),
+so GitHub enforces none of this: the maintainer reads the checks before
+merging.
 
 ## I-11 — No fabricated SHAs, CI results, or test output
 Documented prior failure mode. Every claimed SHA/CI/test result is backed by a
@@ -105,28 +133,76 @@ unlinks rather than follows a symlink inside it. A queue download's yt-dlp
 leads its own process group (`DownloadEngine::with_ytdlp_process_group`, set
 by `QueueManager::new`). Cancel, Remove and Pause drop the download, which
 `SIGKILL`s the whole group, so an ffmpeg yt-dlp started for a merge, fixup
-or remux dies with it. Cancel and Remove wait for the group to exit, at most
-2 s, before they delete the files. This is Unix only: Windows would need
+or remux dies with it. All three wait for the dropped download, at most 5 s
+(`QueueManager::wait_stopped`; the drop itself waits at most 2 s for the
+group to exit): Cancel and Remove before they delete the files, Pause before
+it returns, so a Resume doesn't meet a dying ffmpeg unless the group outlives
+both waits. This is Unix only: Windows would need
 a Job Object, and there an ffmpeg can still outlive Cancel and keep the
 folder (BLK-4). The CLI's yt-dlp stays in the terminal's group, so Ctrl+C
 still reaches it. A finished file that couldn't be organized stays in its task
-folder and is logged as completed there. Tasks queued before this existed
+folder and is logged as completed there; the next start moves it
+(`QueueManager::organize_leftovers`: only the path recorded for a completed
+task, and only out of that task's own folder, never a file picked by its
+name). Tasks queued before this existed
 (output directly in the chosen folder) keep their path until they finish. The
 CLI writes into its own `-o` folder and is outside this rule.
+
+## I-14 — One GUI process per data folder
+The GUI takes an exclusive lock on `rustloader.lock` in the data directory
+(`utils::lock_instance`, `File::try_lock`; opened with `O_NOFOLLOW`, never
+through a symlink) before it opens the database, clears what a cut-short
+engine update left, or starts the backend, and holds it until the process
+ends. A second launch says Rustloader is already running
+and exits. Three things rest on it: the event log has one writer (I-6), the
+browser bridge binds a fixed list of ports, and an engine update never prunes
+"the version this launch runs" (I-12's `components/`). CLI mode takes no
+lock: it writes none of them. It does run an installed engine update, which
+later installs in the app could prune during a long command-line run. A data folder that can't be locked at all (some
+network volumes) starts anyway, with a warning. v0.12.0 and earlier take no
+lock, so a newer build can't tell that one of them is running. For that
+reason the startup sweep (`engine_update::sweep_leftovers`) removes only
+update files whose own entry was last changed an hour or more ago: newer ones
+may belong to an install running in such a process.
+
+## I-15 — A finished queue download is marked as downloaded (macOS)
+When the queue completes a file it sets `com.apple.quarantine` on it, where
+the file ends up (`utils::platform::mark_downloaded`, the same form browsers
+write: flags `0081`, time, `Rustloader`). "Open File" hands a server-named
+file to the system; with the mark, macOS applies its first-open check
+(Gatekeeper) to an app, script or disk image. Best effort: a volume that keeps no extended attributes
+gets a warning in the log, not a failed download. The CLI does not set it.
 
 ---
 
 ### Formerly-tracked gap, now closed
 - **Cross-session resume correctness** (F-DL-002/#28 → B-DL-001/#29 →
   F-DL-003/#30, then PERF-2 / ADR 0005): a segment resumes only after the
-  bytes it has written, and only with a `206` that starts where it asked
-  (`content_range_start_ok`); otherwise it starts that segment over. All
+  bytes it has written. Every ranged reply, first request or resume, is
+  checked before a byte of it is written (`range_reply`): a `206` must say
+  which bytes it carries (`Content-Range`), start where it was asked to, not
+  run past the segment's end, and, when it gives the file's length, give the
+  probed one. A
+  `Content-Range` that is missing or can't be read is refused; another length
+  means the remote file changed. A `200` is used only as the whole file: at
+  byte 0 of a segment that is the whole file, with a `Content-Length` equal
+  to the probed size. When the probe gave a validator, a
+  `206` carrying a different one stops the download (`RemoteChanged`), as a
+  `200` to `If-Range` does. The validator is a strong `ETag` (a quoted
+  string), otherwise the `Last-Modified` date unless it is within a second
+  of the reply's own `Date` (RFC 9110 sections 13.1.5 and 8.8.2.2): such a
+  date is made per reply and names no version. (A date well ahead of `Date`
+  is a clock that disagrees, and is used.) A refused reply is retried and keeps the bytes
+  already written. The retry ceiling (300 s) counts only time without real
+  progress (`failing_for` starts over after 1 MiB written), and a local
+  file error that retrying can't fix (a full disk or quota, no permission, a
+  read-only volume, a missing file) is not retried. All
   segments write into one `<output>.merging` file, and the `resume_guard`
   sidecar (`{schema 3, url_hash, file_size, segment_count, validators,
   written[]}`) records each segment's progress. That progress is trusted only
   if the sidecar describes this exact download, has one entry per segment,
-  and the file still has the full length; each entry is clamped to its
-  segment. A segment's `written` count is raised only after its bytes are
+  and the file still has the full length; an entry past its segment's size
+  discards the record. A segment's `written` count is raised only after its bytes are
   written, a save flushes the file before writing the sidecar, and no segment
   writes past its own end. Anything else (including
   the older one-`.partN`-per-segment layout) starts clean. A regression here is

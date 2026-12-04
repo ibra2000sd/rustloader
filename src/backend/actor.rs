@@ -80,9 +80,14 @@ fn restored_tasks(tasks: Vec<DownloadTask>) -> Vec<RestoredTask> {
 
 pub struct BackendActor {
     receiver: mpsc::Receiver<BackendCommand>,
-    sender: mpsc::Sender<BackendEvent>,
+    handlers: Handlers,
+}
 
-    // Components
+/// What a command's work needs. Cloned into the tasks that do the slow parts
+/// (link checks, download starts) beside the command loop.
+#[derive(Clone)]
+struct Handlers {
+    sender: mpsc::Sender<BackendEvent>,
     extractor: Arc<HybridExtractor>,
     queue_manager: Arc<QueueManager>,
     db_manager: Arc<DatabaseManager>,
@@ -162,10 +167,12 @@ impl BackendActor {
 
         Ok(Self {
             receiver,
-            sender,
-            extractor,
-            queue_manager,
-            db_manager,
+            handlers: Handlers {
+                sender,
+                extractor,
+                queue_manager,
+                db_manager,
+            },
         })
     }
 
@@ -174,15 +181,34 @@ impl BackendActor {
     /// most-recent-first. Nothing renders this yet — the GUI history list is
     /// a follow-up (Shape-3 PR-2) — but the data is live and durable now.
     pub async fn download_history(&self) -> Result<Vec<DownloadRecord>> {
-        self.db_manager.get_all_downloads().await
+        self.handlers.db_manager.get_all_downloads().await
     }
 
-    pub async fn run(mut self) {
+    pub async fn run(self) {
         info!("BackendActor started");
+        let Self {
+            mut receiver,
+            handlers,
+        } = self;
 
         // Rehydrate persistence state
-        if let Err(e) = self.queue_manager.rehydrate().await {
+        if let Err(e) = handlers.queue_manager.rehydrate().await {
             tracing::error!("Failed to rehydrate queue state: {}", e);
+        }
+
+        // R-4: finished files an earlier run could not move into the
+        // library. Their history rows follow them; nothing else changes.
+        for (task_id, path) in handlers.queue_manager.organize_leftovers().await {
+            match handlers.db_manager.get_download(&task_id).await {
+                Ok(Some(mut row)) => {
+                    row.output_path = path;
+                    if let Err(e) = handlers.db_manager.save_download(&row).await {
+                        warn!("Failed to record where {task_id} was organized: {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!("Failed to read the history row of {task_id}: {e}"),
+            }
         }
 
         // Load persisted download history (Shape-3 PR-1). This is separate
@@ -192,7 +218,7 @@ impl BackendActor {
         // including ones long since cleared from the live queue. Nothing
         // consumes it yet (that's the GUI history list, PR-2) — this just
         // proves it's live and durable across restarts.
-        match self.db_manager.get_all_downloads().await {
+        match handlers.db_manager.get_all_downloads().await {
             Ok(history) => info!(
                 "Loaded {} historical download record(s) from the downloads table",
                 history.len()
@@ -205,20 +231,20 @@ impl BackendActor {
         // can still act on, and without a row they can be neither resumed nor
         // cancelled — which made cross-session resume (F-DL-003) unreachable
         // from the UI even though the queue and the `.partN` files were intact.
-        let restored = restored_tasks(self.queue_manager.get_all_tasks().await);
+        let restored = restored_tasks(handlers.queue_manager.get_all_tasks().await);
         if !restored.is_empty() {
             info!(
                 "Restoring {} unfinished task(s) to the queue view",
                 restored.len()
             );
-            let _ = self
+            let _ = handlers
                 .sender
                 .send(BackendEvent::TasksRestored { tasks: restored })
                 .await;
         }
 
         // Spawn Queue Processor (independent loop)
-        let qm_clone = self.queue_manager.clone();
+        let qm_clone = handlers.queue_manager.clone();
         tokio::spawn(async move {
             qm_clone.start().await;
         });
@@ -226,17 +252,35 @@ impl BackendActor {
         // Spawn Monitor (polls queue and sends events)
         // In a future refactor, QueueManager should push events directly.
         // For now, we port the polling logic to keep changes scoped.
-        let qm_monitor = self.queue_manager.clone();
-        let sender_monitor = self.sender.clone();
-        let db_monitor = Arc::clone(&self.db_manager);
+        let qm_monitor = handlers.queue_manager.clone();
+        let sender_monitor = handlers.sender.clone();
+        let db_monitor = Arc::clone(&handlers.db_manager);
         tokio::spawn(async move {
             Self::monitor_loop(qm_monitor, sender_monitor, db_monitor).await;
         });
 
-        while let Some(cmd) = self.receiver.recv().await {
+        // Link checks and download starts wait on the network and on yt-dlp
+        // (up to its timeout), so they run beside this loop: Pause, Cancel
+        // and Remove are never queued behind them.
+        let mut check: Option<tokio::task::JoinHandle<()>> = None;
+        let mut starting: Option<tokio::task::JoinHandle<()>> = None;
+
+        while let Some(cmd) = receiver.recv().await {
             match cmd {
-                BackendCommand::ExtractInfo { url, cookies_file } => {
-                    self.handle_extract_info(url, cookies_file).await;
+                BackendCommand::ExtractInfo {
+                    id,
+                    url,
+                    cookies_file,
+                } => {
+                    // Only the newest check is answered: ending the one
+                    // before it drops its yt-dlp (`kill_on_drop`, I-1).
+                    if let Some(older) = check.take() {
+                        older.abort();
+                    }
+                    let handlers = handlers.clone();
+                    check = Some(tokio::spawn(async move {
+                        handlers.handle_extract_info(id, url, cookies_file).await;
+                    }));
                 }
                 BackendCommand::StartDownload {
                     video_info,
@@ -246,40 +290,50 @@ impl BackendActor {
                     output_format,
                     insecure_tls,
                 } => {
-                    self.handle_start_download(
-                        *video_info,
-                        output_path,
-                        format_id,
-                        quality,
-                        output_format,
-                        insecure_tls,
-                    )
-                    .await;
+                    let previous = starting.take();
+                    let handlers = handlers.clone();
+                    starting = Some(tokio::spawn(async move {
+                        // Downloads are queued in the order they were asked for.
+                        if let Some(previous) = previous {
+                            let _ = previous.await;
+                        }
+                        handlers
+                            .handle_start_download(
+                                *video_info,
+                                output_path,
+                                format_id,
+                                quality,
+                                output_format,
+                                insecure_tls,
+                            )
+                            .await;
+                    }));
                 }
                 BackendCommand::PauseDownload(id) => {
-                    let _ = self.queue_manager.pause_task(&id).await;
+                    let _ = handlers.queue_manager.pause_task(&id).await;
                     // confirmation sent via monitor loop
                 }
                 BackendCommand::ResumeDownload(id) => {
-                    let _ = self.queue_manager.resume_task(&id).await;
+                    let _ = handlers.queue_manager.resume_task(&id).await;
                 }
                 BackendCommand::CancelDownload(id) => {
-                    let _ = self.queue_manager.cancel_task(&id).await;
+                    let _ = handlers.queue_manager.cancel_task(&id).await;
                 }
                 BackendCommand::RemoveTask(id) => {
-                    let _ = self.queue_manager.remove_task(&id).await;
+                    let _ = handlers.queue_manager.remove_task(&id).await;
                 }
                 BackendCommand::ClearCompleted => {
-                    let _ = self.queue_manager.clear_completed().await;
+                    let _ = handlers.queue_manager.clear_completed().await;
                 }
                 BackendCommand::ResumeAll => {
-                    let _ = self.queue_manager.resume_all().await;
+                    let _ = handlers.queue_manager.resume_all().await;
                 }
                 BackendCommand::UpdateLimits {
                     max_concurrent,
                     segments,
                 } => {
-                    self.queue_manager
+                    handlers
+                        .queue_manager
                         .set_limits(max_concurrent, segments)
                         .await;
                 }
@@ -289,16 +343,27 @@ impl BackendActor {
                 }
             }
         }
+        if let Some(check) = check {
+            check.abort();
+        }
     }
+}
 
-    async fn handle_extract_info(&self, url: String, cookies_file: Option<PathBuf>) {
-        let _ = self.sender.send(BackendEvent::ExtractionStarted).await;
+impl Handlers {
+    async fn handle_extract_info(&self, id: u64, url: String, cookies_file: Option<PathBuf>) {
+        let _ = self
+            .sender
+            .send(BackendEvent::ExtractionStarted { id })
+            .await;
 
         if let Some(info) = direct_file_info(self.queue_manager.engine(), &url).await {
             info!("Direct file, no yt-dlp extraction: {}", url);
             let _ = self
                 .sender
-                .send(BackendEvent::ExtractionCompleted(Ok(info)))
+                .send(BackendEvent::ExtractionCompleted {
+                    id,
+                    result: Ok(info),
+                })
                 .await;
             return;
         }
@@ -325,23 +390,16 @@ impl BackendActor {
             None => self.extractor.clone(),
         };
 
-        match extractor.extract_info(&url).await {
-            Ok(info) => {
-                let _ = self
-                    .sender
-                    .send(BackendEvent::ExtractionCompleted(Ok(info)))
-                    .await;
-            }
-            Err(e) => {
-                // Log it: the error otherwise only surfaces to the GUI, so a
-                // non-timeout failure would be invisible to anyone reading the logs.
-                warn!("Extraction failed for {}: {}", url, e);
-                let _ = self
-                    .sender
-                    .send(BackendEvent::ExtractionCompleted(Err(e.to_string())))
-                    .await;
-            }
-        }
+        let result = extractor.extract_info(&url).await.map_err(|e| {
+            // Log it: the error otherwise only surfaces to the GUI, so a
+            // non-timeout failure would be invisible to anyone reading the logs.
+            warn!("Extraction failed for {}: {}", url, e);
+            e.to_string()
+        });
+        let _ = self
+            .sender
+            .send(BackendEvent::ExtractionCompleted { id, result })
+            .await;
     }
 
     async fn handle_start_download(
@@ -355,18 +413,25 @@ impl BackendActor {
     ) {
         // Validation and setup logic ported from BackendBridge
 
-        // 1. Format Selection
-        let format = match Self::select_format(&video_info, format_id, &quality, &output_format) {
-            Ok(f) => f,
-            Err(e) => {
-                // Log it: the error otherwise only surfaces to the GUI status
-                // bar, so a failed download start would be invisible to anyone
-                // reading the logs.
-                warn!("Format selection failed for {}: {}", video_info.url, e);
-                let _ = self.sender.send(BackendEvent::Error(e)).await;
-                return;
-            }
+        // Why a start that queues nothing failed, tied to its link (UI-13).
+        let failed = |error: String| BackendEvent::StartFailed {
+            url: video_info.url.clone(),
+            error,
         };
+
+        // 1. Format Selection
+        let format =
+            match BackendActor::select_format(&video_info, format_id, &quality, &output_format) {
+                Ok(f) => f,
+                Err(e) => {
+                    // Log it: the error otherwise only surfaces to the GUI status
+                    // bar, so a failed download start would be invisible to anyone
+                    // reading the logs.
+                    warn!("Format selection failed for {}: {}", video_info.url, e);
+                    let _ = self.sender.send(failed(e)).await;
+                    return;
+                }
+            };
 
         // 2. Get Direct URL
         let download_url = match self
@@ -377,7 +442,7 @@ impl BackendActor {
             Err(e) => {
                 // Log it: same reasoning as the format-selection arm above.
                 warn!("Direct URL resolution failed for {}: {}", video_info.url, e);
-                let _ = self.sender.send(BackendEvent::Error(e)).await;
+                let _ = self.sender.send(failed(e)).await;
                 return;
             }
         };
@@ -390,7 +455,7 @@ impl BackendActor {
         let Some(output_path) = crate::utils::staged_output_path(&output_path, &task_id) else {
             let reason = format!("Cannot download to {}: no file name", output_path.display());
             warn!("{reason}");
-            let _ = self.sender.send(BackendEvent::Error(reason)).await;
+            let _ = self.sender.send(failed(reason)).await;
             return;
         };
         let mut updated_format = format.clone();
@@ -411,13 +476,7 @@ impl BackendActor {
 
         // 4. Add to Queue
         if let Err(e) = self.queue_manager.add_task(task).await {
-            let _ = self
-                .sender
-                .send(BackendEvent::DownloadFailed {
-                    task_id,
-                    error: e.to_string(),
-                })
-                .await;
+            let _ = self.sender.send(failed(e.to_string())).await;
             return;
         }
 
@@ -449,7 +508,9 @@ impl BackendActor {
             })
             .await;
     }
+}
 
+impl BackendActor {
     /// Choose the format to download.
     ///
     /// With an explicit `format_id`, returns that exact format. Otherwise the
@@ -476,7 +537,7 @@ impl BackendActor {
     /// Either way the choice travels as a concrete format: a complete format's
     /// resolved URL feeds the native engine, while a video-only pick travels
     /// as the page URL + its id so the yt-dlp path can merge in audio (see
-    /// [`Self::get_download_url`]).
+    /// [`Handlers::get_download_url`]).
     fn select_format(
         video_info: &VideoInfo,
         format_id: Option<String>,
@@ -576,7 +637,9 @@ impl BackendActor {
             .cloned()
             .ok_or_else(|| "No downloadable format found".to_string())
     }
+}
 
+impl Handlers {
     async fn get_download_url(
         &self,
         video_info: &VideoInfo,
@@ -623,7 +686,9 @@ impl BackendActor {
             Ok(direct_url)
         }
     }
+}
 
+impl BackendActor {
     async fn monitor_loop(
         qm: Arc<QueueManager>,
         sender: mpsc::Sender<BackendEvent>,
@@ -809,9 +874,7 @@ mod tests {
         .await
         .expect("db");
         let (sender, mut events) = mpsc::channel(16);
-        let (_commands, receiver) = mpsc::channel(1);
-        let actor = BackendActor {
-            receiver,
+        let actor = Handlers {
             sender,
             extractor: Arc::new(HybridExtractor::new(Vec::new(), counting.clone())),
             queue_manager: Arc::new(QueueManager::new(
@@ -828,9 +891,12 @@ mod tests {
         };
 
         let url = format!("{base}/clip.mp4");
-        actor.handle_extract_info(url.clone(), None).await;
+        actor.handle_extract_info(7, url.clone(), None).await;
         let info = loop {
-            if let BackendEvent::ExtractionCompleted(result) = events.recv().await.expect("event") {
+            if let BackendEvent::ExtractionCompleted { id, result } =
+                events.recv().await.expect("event")
+            {
+                assert_eq!(id, 7, "the answer names its request");
                 break result.expect("a direct file is described");
             }
         };
@@ -854,7 +920,7 @@ mod tests {
         }
 
         actor
-            .handle_extract_info(format!("{base}/watch"), None)
+            .handle_extract_info(8, format!("{base}/watch"), None)
             .await;
         assert_eq!(calls(), 1, "a page still goes to the extractor");
     }
@@ -893,9 +959,7 @@ mod tests {
         .expect("db");
         let db_manager = Arc::new(DatabaseManager::new(pool));
         let (sender, _events) = mpsc::channel(16);
-        let (_commands, receiver) = mpsc::channel(1);
-        let actor = BackendActor {
-            receiver,
+        let actor = Handlers {
             sender,
             extractor: Arc::new(HybridExtractor::new(Vec::new(), Arc::new(NoExtractor))),
             queue_manager: Arc::new(QueueManager::new(
@@ -987,6 +1051,328 @@ mod tests {
         assert_eq!(status, "Cancelled");
         assert!(completed_at.is_some());
         assert!(error.is_none());
+    }
+
+    /// R-1: a running backend whose link checks reach an extractor that never
+    /// answers (`/watch-quick` aside), beside a server that answers
+    /// `/watch…` as a page and holds every other request open.
+    struct Stalled {
+        commands: mpsc::Sender<BackendCommand>,
+        events: mpsc::Receiver<BackendEvent>,
+        queue: Arc<QueueManager>,
+        base: String,
+        /// Checks that reached the extractor, and those dropped unanswered.
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+        tmp: tempfile::TempDir,
+    }
+
+    /// Far longer than any command takes; far shorter than a stalled check.
+    const IN_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+    impl Stalled {
+        async fn send(&self, command: BackendCommand) {
+            self.commands.send(command).await.expect("backend running");
+        }
+
+        /// The first event `pick` accepts, which must come in time.
+        async fn expect<T>(&mut self, mut pick: impl FnMut(BackendEvent) -> Option<T>) -> T {
+            tokio::time::timeout(IN_TIME, async {
+                loop {
+                    if let Some(found) = pick(self.events.recv().await.expect("event")) {
+                        break found;
+                    }
+                }
+            })
+            .await
+            .expect("the backend answered while a link check was still running")
+        }
+
+        async fn until(&self, what: &str, done: impl Fn() -> bool) {
+            let waited = tokio::time::timeout(IN_TIME, async {
+                while !done() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            });
+            waited.await.unwrap_or_else(|_| panic!("timed out: {what}"));
+        }
+
+        fn start(&self, name: &str, format_id: &str) -> BackendCommand {
+            let url = format!("{}/{name}", self.base);
+            BackendCommand::StartDownload {
+                video_info: Box::new(VideoInfo {
+                    id: name.to_string(),
+                    title: name.to_string(),
+                    url: url.clone(),
+                    formats: vec![Format {
+                        format_id: format_id.to_string(),
+                        url,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                output_path: self.tmp.path().join("Downloads").join(name),
+                format_id: Some(format_id.to_string()),
+                quality: VideoQuality::Best,
+                output_format: OutputFormat::Best,
+                insecure_tls: false,
+            }
+        }
+    }
+
+    async fn stalled_backend() -> Stalled {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                if request
+                    .split(' ')
+                    .nth(1)
+                    .is_some_and(|p| p.starts_with("/watch"))
+                {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: text/html\r\n\
+                              Connection: close\r\n\r\n<html></html>",
+                        )
+                        .await;
+                } else {
+                    held.push(socket);
+                }
+            }
+        });
+
+        struct OnDrop(Arc<AtomicUsize>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct Never {
+            started: Arc<AtomicUsize>,
+            dropped: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl Extractor for Never {
+            fn id(&self) -> &'static str {
+                "never"
+            }
+            fn supports(&self, _url: &str) -> bool {
+                true
+            }
+            async fn extract_info(&self, url: &str) -> Result<VideoInfo> {
+                if url.ends_with("/watch-quick") {
+                    return Ok(VideoInfo {
+                        title: "quick".to_string(),
+                        url: url.to_string(),
+                        ..Default::default()
+                    });
+                }
+                self.started.fetch_add(1, Ordering::SeqCst);
+                let _dropped = OnDrop(Arc::clone(&self.dropped));
+                std::future::pending().await
+            }
+            async fn get_direct_url(&self, url: &str, format_id: &str) -> Result<String> {
+                if format_id == "slow" {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                Ok(url.to_string())
+            }
+        }
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(tmp.path().join("Downloads")).expect("downloads");
+        let event_log = Arc::new(EventLog::new(tmp.path()).await.expect("event log"));
+        let pool = crate::database::initialize_database(&format!(
+            "sqlite://{}?mode=rwc",
+            tmp.path().join("history.db").display()
+        ))
+        .await
+        .expect("db");
+        let queue = Arc::new(QueueManager::new(
+            1,
+            DownloadEngine::new(DownloadConfig::default()),
+            FileOrganizer {
+                base_dir: tmp.path().join("not-used"),
+                settings: OrganizationSettings::default(),
+            },
+            MetadataManager::new(tmp.path()),
+            event_log,
+        ));
+        let (sender, events) = mpsc::channel(100);
+        let (commands, receiver) = mpsc::channel(100);
+        let actor = BackendActor {
+            receiver,
+            handlers: Handlers {
+                sender,
+                extractor: Arc::new(HybridExtractor::new(
+                    Vec::new(),
+                    Arc::new(Never {
+                        started: Arc::clone(&started),
+                        dropped: Arc::clone(&dropped),
+                    }),
+                )),
+                queue_manager: Arc::clone(&queue),
+                db_manager: Arc::new(DatabaseManager::new(pool)),
+            },
+        };
+        tokio::spawn(actor.run());
+        Stalled {
+            commands,
+            events,
+            queue,
+            base,
+            started,
+            dropped,
+            tmp,
+        }
+    }
+
+    /// R-1: the command loop used to await a link check, so every command
+    /// after it waited for yt-dlp (up to its timeout).
+    #[tokio::test]
+    async fn pause_cancel_and_remove_are_not_behind_a_link_check() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut backend = stalled_backend().await;
+        backend
+            .send(BackendCommand::ExtractInfo {
+                id: 1,
+                url: format!("{}/watch", backend.base),
+                cookies_file: None,
+            })
+            .await;
+        backend
+            .until("the check reaches the extractor", || {
+                backend.started.load(SeqCst) == 1
+            })
+            .await;
+
+        backend
+            .send(backend.start("hold.bin", DIRECT_FORMAT_ID))
+            .await;
+        let task_id = backend
+            .expect(|event| match event {
+                BackendEvent::DownloadStarted { task_id, .. } => Some(task_id),
+                _ => None,
+            })
+            .await;
+        let status = |wanted: &'static str| {
+            move |event| match event {
+                BackendEvent::TaskStatusUpdated { status, .. } if status == wanted => Some(()),
+                _ => None,
+            }
+        };
+        backend
+            .send(BackendCommand::PauseDownload(task_id.clone()))
+            .await;
+        backend.expect(status("Paused")).await;
+        backend
+            .send(BackendCommand::CancelDownload(task_id.clone()))
+            .await;
+        backend.expect(status("Cancelled")).await;
+        backend.send(BackendCommand::RemoveTask(task_id)).await;
+        tokio::time::timeout(IN_TIME, async {
+            while !backend.queue.get_all_tasks().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("removed while the check was still running");
+
+        assert_eq!(
+            backend.dropped.load(SeqCst),
+            0,
+            "the link check ran throughout"
+        );
+    }
+
+    /// R-1: a newer check ends the one before it, and an answer names its
+    /// request, so an older link's result can't be shown for a newer one.
+    #[tokio::test]
+    async fn a_newer_link_check_ends_the_older_one() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut backend = stalled_backend().await;
+        backend
+            .send(BackendCommand::ExtractInfo {
+                id: 1,
+                url: format!("{}/watch", backend.base),
+                cookies_file: None,
+            })
+            .await;
+        backend
+            .until("the first check reaches the extractor", || {
+                backend.started.load(SeqCst) == 1
+            })
+            .await;
+        backend
+            .send(BackendCommand::ExtractInfo {
+                id: 2,
+                url: format!("{}/watch-quick", backend.base),
+                cookies_file: None,
+            })
+            .await;
+
+        let title = backend
+            .expect(|event| match event {
+                BackendEvent::ExtractionCompleted { id: 1, .. } => {
+                    panic!("the replaced check was answered")
+                }
+                BackendEvent::ExtractionCompleted { id: 2, result } => Some(result),
+                _ => None,
+            })
+            .await
+            .expect("the newer check's answer")
+            .title;
+        assert_eq!(title, "quick");
+        backend
+            .until("the older check's extraction is dropped", || {
+                backend.dropped.load(SeqCst) == 1
+            })
+            .await;
+    }
+
+    /// R-1: starts resolve beside the command loop, and still queue in the
+    /// order they were asked for. UI-13: one that queues nothing says which
+    /// link it was for.
+    #[tokio::test]
+    async fn downloads_are_queued_in_the_order_asked() {
+        let mut backend = stalled_backend().await;
+        backend.send(backend.start("first.bin", "slow")).await;
+        backend.send(backend.start("second.bin", "fast")).await;
+        let mut missing = backend.start("third.bin", "fast");
+        if let BackendCommand::StartDownload { format_id, .. } = &mut missing {
+            *format_id = Some("missing".to_string());
+        }
+        backend.send(missing).await;
+
+        let mut outcomes = Vec::new();
+        for _ in 0..3 {
+            outcomes.push(
+                backend
+                    .expect(|event| match event {
+                        BackendEvent::DownloadStarted { video_info, .. } => Some(video_info.title),
+                        BackendEvent::StartFailed { url, error } => Some(format!("{url}: {error}")),
+                        _ => None,
+                    })
+                    .await,
+            );
+        }
+        assert_eq!(outcomes[..2], ["first.bin", "second.bin"]);
+        assert!(
+            outcomes[2].ends_with("/third.bin: Format not found"),
+            "{outcomes:?}"
+        );
     }
 
     fn queued_task(id: &str, title: &str, status: TaskStatus) -> DownloadTask {
@@ -1381,9 +1767,10 @@ mod tests {
             .await
             .expect("log TaskCompleted");
 
-        let organizer = FileOrganizer::new(OrganizationSettings::default())
-            .await
-            .expect("file organizer");
+        let organizer = FileOrganizer {
+            base_dir: tmp.path().join("library"),
+            settings: OrganizationSettings::default(),
+        };
         let queue_manager = Arc::new(QueueManager::new(
             1,
             DownloadEngine::new(DownloadConfig::default()),

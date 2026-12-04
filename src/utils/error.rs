@@ -48,6 +48,7 @@ pub fn make_error_user_friendly(error: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     DiskFull,
+    CannotWrite,
     NotMedia,
     ServerBusy,
     Playlist,
@@ -86,10 +87,33 @@ pub fn classify_error(error: &str) -> ErrorKind {
             .any(|w| w == status)
     };
 
-    if has(&["not enough disk space"]) {
+    if has(&[
+        "not enough disk space",
+        "no space left on device",
+        "disk quota exceeded",
+    ]) {
         // First: the engine's message names the folder, which may contain any
-        // word the later arms look for.
+        // word the later arms look for. The other two are the system's words
+        // for a disk that filled up during the download.
         ErrorKind::DiskFull
+    } else if has(&["could not start yt-dlp"]) {
+        // The system's reason follows, in words the later arms would read as
+        // the folder's or the site's ("Permission denied", "Resource
+        // temporarily unavailable").
+        ErrorKind::Unknown
+    } else if has(&[
+        "permission denied (os error",
+        "operation not permitted (os error",
+        "read-only file system (os error",
+        "could not create output directory",
+        "unable to open for writing",
+    ]) {
+        // The download folder can't be written: the engine's own file errors
+        // ("(os error N)" is how Rust words them; "not permitted" is macOS
+        // refusing a protected folder) and yt-dlp's for its output file.
+        // yt-dlp failing to read a browser's cookies says "[Errno 13]
+        // Permission denied" without these words, and is not this.
+        ErrorKind::CannotWrite
     } else if has(&["non-media response"]) {
         // The engine refused to save a web page as the file.
         ErrorKind::NotMedia
@@ -202,6 +226,7 @@ impl ErrorKind {
                 | ErrorKind::Unknown
                 | ErrorKind::ServerBusy
                 | ErrorKind::DiskFull
+                | ErrorKind::CannotWrite
         )
     }
 
@@ -215,6 +240,10 @@ impl ErrorKind {
             ErrorKind::DiskFull => {
                 "There isn't enough free space for this download. Free up space or choose \
                  another folder, then try again"
+            }
+            ErrorKind::CannotWrite => {
+                "Rustloader can't save to the download folder. Check the folder's \
+                 permissions or choose another Download Location in Settings, then try again"
             }
             ErrorKind::NotMedia => {
                 "The link gave a web page instead of the file. It may have expired; get a \
@@ -460,6 +489,40 @@ mod tests {
                 ErrorKind::ServerBusy,
             ),
             ("probe got unexpected status 404", ErrorKind::Unavailable),
+            ("No space left on device (os error 28)", ErrorKind::DiskFull),
+            (
+                "ERROR: unable to write data: [Errno 28] No space left on device",
+                ErrorKind::DiskFull,
+            ),
+            ("Permission denied (os error 13)", ErrorKind::CannotWrite),
+            // A yt-dlp that may not be run is not a folder problem, and a
+            // reply the engine can't use is not a bad link.
+            (
+                "could not start yt-dlp: Permission denied (os error 13)",
+                ErrorKind::Unknown,
+            ),
+            (
+                "could not start yt-dlp: Resource temporarily unavailable (os error 35)",
+                ErrorKind::Unknown,
+            ),
+            (
+                "the reply's Content-Range can't be read",
+                ErrorKind::Unknown,
+            ),
+            (
+                "Operation not permitted (os error 1)",
+                ErrorKind::CannotWrite,
+            ),
+            (
+                "could not create output directory /Volumes/Locked/Rustloader/Temp/t1: \
+                 Read-only file system (os error 30)",
+                ErrorKind::CannotWrite,
+            ),
+            (
+                "ERROR: unable to open for writing: [Errno 13] Permission denied: \
+                 '/Volumes/Locked/clip.mp4.part'",
+                ErrorKind::CannotWrite,
+            ),
             (
                 "HTTP error: HTTP status client error (403 Forbidden) for url \
                  (https://a.example/f.mp4)",
@@ -468,6 +531,19 @@ mod tests {
         ] {
             assert_eq!(classify_error(raw), kind, "{raw:?}");
         }
+    }
+
+    /// A browser's cookie store that yt-dlp may not read is not a download
+    /// folder problem.
+    #[test]
+    fn a_cookie_store_that_cannot_be_read_is_not_a_folder_problem() {
+        assert_ne!(
+            classify_error(
+                "ERROR: [Errno 13] Permission denied: \
+                 '/Users/me/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies'"
+            ),
+            ErrorKind::CannotWrite
+        );
     }
 
     #[test]

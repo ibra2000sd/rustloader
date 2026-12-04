@@ -36,4 +36,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self): self._serve(True)
     def do_HEAD(self): self._serve(False)
 ThreadingHTTPServer.daemon_threads = True
+# With the default queue of 5, one of 16 connections opened at once fails in
+# about one run in five; the client then waits its 2 s retry, and that is what
+# gets timed.
+ThreadingHTTPServer.request_queue_size = 128
 ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()

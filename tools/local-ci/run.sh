@@ -72,14 +72,15 @@ if [ "${1:-}" = "--e2e" ]; then
   step "e2e: stray WAL refused" "$e2"; [ "$e2" = PASS ] || fail=1
 
   # A database file that isn't one: reported, then the dialog waits on screen.
-  # Left alone, the file stays exactly as it was. Answered OK, the file is
-  # renamed aside and the app restarts itself (stopped here by its exact path).
+  # Left alone, the file stays exactly as it was, with only the instance lock
+  # (I-14) beside it. Answered OK, the file is renamed aside and the app
+  # restarts itself (stopped here by its exact path).
   H=$(fakehome home4); D="$H/Library/Application Support/Rustloader"; mkdir -p "$D"; chmod 700 "$D"; head -c 8192 /dev/urandom > "$D/rustloader.db"; h0=$(shasum -a 256 "$D/rustloader.db")
   HOME=$H "$B" > "$W/e5.log" 2>&1 & G=$!; sleep 8; kill $G 2>/dev/null; wait $G 2>/dev/null
   moved=$(ls "$D" | grep -c '^rustloader\.db\.unreadable-')
   if [ "$moved" -gt 0 ]; then sleep 4; pkill -xf "$B"; sleep 1; fi
   e5=$(grep -q "^ERROR: Rustloader could not open its database" "$W/e5.log" && ! grep -q "panicked" "$W/e5.log" \
-    && { { [ "$moved" = 0 ] && [ "$(shasum -a 256 "$D/rustloader.db")" = "$h0" ] && [ "$(ls -A "$D")" = rustloader.db ]; } \
+    && { { [ "$moved" = 0 ] && [ "$(shasum -a 256 "$D/rustloader.db")" = "$h0" ] && [ "$(ls -A "$D" | tr '\n' ' ')" = "rustloader.db rustloader.lock " ]; } \
       || { [ "$moved" = 1 ] && grep -q "^Moved the unreadable database" "$W/e5.log" && [ -s "$D/rustloader.db" ]; }; } && echo PASS || echo FAIL)
   step "e2e: unreadable DB reported" "$e5 ($([ "$moved" = 0 ] && echo "dialog left open" || echo "OK chosen: moved aside, restarted"))"; [ "$e5" = PASS ] || fail=1
 

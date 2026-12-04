@@ -29,9 +29,12 @@
 #
 # Output: dist/Rustloader.app and dist/Rustloader-<version>.dmg, or under
 # $DIST instead (DIST=dist/preview builds beside an existing app, untouched).
-# The .app is NOT signed or notarized — first launch needs right-click > Open
-# (or `xattr -dr com.apple.quarantine Rustloader.app`). For the signing +
-# notarization procedure (Developer ID required), see SIGNING.md.
+# A build of anything but the version's tag is a development build: its .dmg
+# is Rustloader-<version>-dev-<commit>.dmg, never a release's name.
+# The .app is NOT signed or notarized — macOS refuses the first launch until
+# it is allowed in System Settings > Privacy & Security > Open Anyway (or,
+# before macOS 15, Control-click > Open). For the signing + notarization
+# procedure (Developer ID required), see SIGNING.md.
 #
 # Every bundled tool is a pinned, reviewed version checked against its
 # publisher's checksum (and Apple signature, where the publisher signs)
@@ -63,17 +66,28 @@ UNI="$DEPS/universal"
 DIST="${DIST:-dist}"
 # Which source this is: a release is a build of its version's tag; anything
 # else is a development build, named by its commit (also in --version and
-# the app's About lines, through build.rs).
+# the app's About lines, through build.rs, which decides the same way).
 COMMIT="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-if [ "$(git describe --tags --exact-match HEAD 2>/dev/null)" = "v$VERSION" ]; then
+SHORT="$(git rev-parse --short=7 HEAD 2>/dev/null || true)"
+# Without git nothing says which source this is.
+[ -n "$SHORT" ] || { echo "ERROR: build from a git checkout"; exit 1; }
+TAG="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+if [ "${TAG#v}" = "$VERSION" ]; then
     BUILD_NOTE=""
 else
-    BUILD_NOTE=" (development build ${COMMIT:0:7})"
+    BUILD_NOTE=" (development build $SHORT)"
 fi
-git diff --quiet HEAD 2>/dev/null \
-    || echo "WARNING: uncommitted changes; the build is labelled with $COMMIT but contains them"
+if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    # A release's name promises the tag's source and nothing else. (Files
+    # git doesn't track are not looked at.)
+    [ -n "$BUILD_NOTE" ] \
+        || { echo "ERROR: a release build needs a clean checkout of the tag"; exit 1; }
+    echo "WARNING: uncommitted changes; the build is labelled with $COMMIT but contains them"
+fi
 APP="$DIST/$APP_NAME.app"
-DMG="$DIST/$APP_NAME-$VERSION.dmg"
+DMG="$DIST/$APP_NAME-$VERSION${BUILD_NOTE:+-dev-$SHORT}.dmg"
+# Where cargo puts its output.
+TARGET="${CARGO_TARGET_DIR:-target}"
 
 # Every Mach-O placed in the bundle must carry both slices.
 assert_universal() {
@@ -88,13 +102,13 @@ rustup target list --installed | grep -q x86_64-apple-darwin \
     || rustup target add x86_64-apple-darwin
 rustup target list --installed | grep -q aarch64-apple-darwin \
     || rustup target add aarch64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
-cargo build --release --target aarch64-apple-darwin
-mkdir -p target/universal
-lipo -create -output target/universal/rustloader \
-    target/x86_64-apple-darwin/release/rustloader \
-    target/aarch64-apple-darwin/release/rustloader
-assert_universal target/universal/rustloader
+cargo build --locked --release --target x86_64-apple-darwin
+cargo build --locked --release --target aarch64-apple-darwin
+mkdir -p "$TARGET/universal"
+lipo -create -output "$TARGET/universal/rustloader" \
+    "$TARGET/x86_64-apple-darwin/release/rustloader" \
+    "$TARGET/aarch64-apple-darwin/release/rustloader"
+assert_universal "$TARGET/universal/rustloader"
 
 echo "[2/7] fetching bundled dependencies (cache: $DEPS)"
 # The pins, each with its publisher's checksum:
@@ -171,11 +185,42 @@ echo "[3/7] assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
 
-cp target/universal/rustloader "$APP/Contents/MacOS/Rustloader"
+cp "$TARGET/universal/rustloader" "$APP/Contents/MacOS/Rustloader"
 cp -R "$DEPS/ytdlp_onedir" "$APP/Contents/Resources/bin/yt-dlp_dir"
 ln -s "yt-dlp_dir/yt-dlp_macos" "$APP/Contents/Resources/bin/yt-dlp"
 cp "$UNI/ffmpeg" "$UNI/ffprobe" "$UNI/deno" "$APP/Contents/Resources/bin/"
 cp assets/icons/AppIcon.icns "$APP/Contents/Resources/"
+
+# The bundled tools are other projects' programs under their own licences;
+# two of these builds are GPL. Say so inside the app, with the licence text.
+cp assets/licenses/GPL-3.0.txt "$APP/Contents/Resources/GPL-3.0.txt"
+cat > "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt" << EOF
+Rustloader $VERSION is MIT licensed (https://github.com/ibra2000sd/rustloader).
+
+Contents/Resources/bin holds separate programs from other projects, which
+Rustloader starts as its helpers. They are not part of Rustloader and keep
+their own licences:
+
+yt-dlp $YTDLP_VERSION (official macOS build, unmodified)
+  https://github.com/yt-dlp/yt-dlp/releases/tag/$YTDLP_VERSION
+  yt-dlp itself is released under the Unlicense. This packaged build
+  includes GPLv3+ licensed code, so as a whole it is licensed under the
+  GNU General Public License, version 3 or later. Its components and their
+  licences: bin/yt-dlp_dir/_internal/THIRD_PARTY_LICENSES.txt
+
+ffmpeg and ffprobe $FFMPEG_VERSION (the Intel and Apple Silicon builds from
+https://ffmpeg.martin-riedl.de, joined into one file each, otherwise unmodified)
+  Built with --enable-gpl --enable-version3: licensed under the GNU General
+  Public License, version 3 or later. Source: https://ffmpeg.org/download.html
+  The build's configuration and libraries are printed by: bin/ffmpeg -version
+
+deno $DENO_VERSION (the official Intel and Apple Silicon builds, joined into one
+file, otherwise unmodified)
+  https://github.com/denoland/deno/releases/tag/v$DENO_VERSION
+  MIT licensed.
+
+The GNU General Public License, version 3, is in GPL-3.0.txt beside this file.
+EOF
 chmod +x "$APP/Contents/MacOS/Rustloader" "$APP/Contents/Resources/bin/"*
 
 cat > "$APP/Contents/Info.plist" << EOF
@@ -204,7 +249,7 @@ cat > "$APP/Contents/Info.plist" << EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>12.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSApplicationCategoryType</key>
@@ -222,18 +267,23 @@ assert_universal "$APP/Contents/Resources/bin/ffprobe"
 assert_universal "$APP/Contents/Resources/bin/yt-dlp_dir/yt-dlp_macos"
 
 echo "[5/7] verifying bundle layout (native slice)"
-"$APP/Contents/MacOS/Rustloader" --version
+# The native slice reports this version and commit: a target folder shared
+# with another checkout can hand back that checkout's build.
+BUILT="$("$APP/Contents/MacOS/Rustloader" --version)"
+echo "$BUILT"
+[ "$BUILT" = "rustloader $VERSION$BUILD_NOTE" ] \
+    || { echo "ERROR: the packaged binary is not $VERSION$BUILD_NOTE"; exit 1; }
 test -x "$APP/Contents/Resources/bin/yt-dlp"
 
 (cd "$APP/Contents/Resources/bin" \
-    && shasum -a 256 yt-dlp_dir/yt-dlp_macos deno ffmpeg ffprobe) > "dist/bundled-tools-$VERSION.sha256"
+    && shasum -a 256 yt-dlp_dir/yt-dlp_macos deno ffmpeg ffprobe) > "$DIST/bundled-tools-$VERSION.sha256"
 echo "[6/7] creating $DMG"
 STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" > /dev/null
-rm -rf "$STAGE"
 
 echo "[7/7] done"
 du -sh "$APP" "$DMG"

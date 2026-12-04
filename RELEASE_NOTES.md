@@ -1,3 +1,7 @@
+> **Historical document.** It describes v0.9.0 (July 2026) and is kept as it was written.
+> For the current state see [README.md](README.md), [CHANGELOG.md](CHANGELOG.md)
+> and [KNOWN_ISSUES.md](KNOWN_ISSUES.md). Rustloader is macOS-only after v0.12.0.
+
 # Rustloader v0.9.0 Release Notes
 
 **Release Date**: July 2026
