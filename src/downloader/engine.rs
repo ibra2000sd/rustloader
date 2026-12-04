@@ -466,20 +466,18 @@ fn available_space(dir: &Path) -> Option<u64> {
     {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-        // macOS: what Apple says to check before storing data the user asked
-        // for, which counts space the system can purge; else statfs (its
-        // statvfs block counts are only 32-bit).
+        // macOS: statfs (its statvfs block counts are only 32-bit), and what
+        // Apple says to check before storing data the user asked for, which
+        // also counts space the system can purge.
         #[cfg(target_os = "macos")]
         {
-            if let Some(free) = important_usage_capacity(dir) {
-                return Some(free);
-            }
             // SAFETY: `path` is NUL-terminated and `stats` is a writable statfs.
             let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
             if unsafe { libc::statfs(path.as_ptr(), &mut stats) } != 0 || stats.f_blocks == 0 {
                 return None;
             }
-            Some(stats.f_bavail.saturating_mul(u64::from(stats.f_bsize)))
+            let free = stats.f_bavail.saturating_mul(u64::from(stats.f_bsize));
+            Some(larger_free(important_usage_capacity(dir), free))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -498,6 +496,23 @@ fn available_space(dir: &Path) -> Option<u64> {
     {
         let _ = dir;
         None
+    }
+}
+
+/// The free space to go by on macOS. The figure for important usage adds
+/// purgeable space to the free space, so it can't be the smaller one: when it
+/// is (macOS has given almost nothing for a volume with room), it is wrong.
+#[cfg(any(target_os = "macos", test))]
+fn larger_free(important: Option<u64>, free: u64) -> u64 {
+    match important {
+        Some(important) if important < free => {
+            warn!(
+                "macOS reports {important} bytes for important usage where {free} are free; going by the free space"
+            );
+            free
+        }
+        Some(important) => important,
+        None => free,
     }
 }
 
@@ -3245,6 +3260,15 @@ mod tests {
             let err = ensure_free_space(&out, u64::MAX).expect_err("no disk is that big");
             assert!(err.to_string().contains("Not enough disk space"), "{err}");
         }
+    }
+
+    /// A figure for important usage below the free space is not believed: a
+    /// download was refused for "0.00 GB free" on a volume with room.
+    #[test]
+    fn a_smaller_important_usage_figure_loses_to_the_free_space() {
+        assert_eq!(larger_free(Some(0), 10), 10);
+        assert_eq!(larger_free(Some(20), 10), 20);
+        assert_eq!(larger_free(None, 10), 10);
     }
 
     /// Answers every request as a ranged server for a file of `total` bytes,

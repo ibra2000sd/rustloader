@@ -95,6 +95,10 @@ from 0.12.0.
   the whole list come up empty at every launch.
 - A download that can't be saved because its folder can't be written, or the
   disk is full, says so, instead of "Unable to process this URL".
+- A direct download is no longer refused as "Not enough disk space" when
+  macOS gives almost nothing as the space for important files on a volume
+  that has room: the check now also asks for the plain free space and goes
+  by the larger figure.
 - A start that fails no longer ends another link's pending start.
 - Open File, Show in Folder and Download Update no longer freeze the window
   while the system opens them, and give up after five minutes if it never
