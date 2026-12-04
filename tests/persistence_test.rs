@@ -40,6 +40,7 @@ async fn test_persistence_rehydration() {
             timestamp: Utc::now(),
             output_format: Default::default(),
             insecure_tls: false,
+            torrent: None,
         },
         QueueEvent::TaskStarted {
             task_id: task_id.clone(),
@@ -127,6 +128,7 @@ async fn test_persistence_corruption_resilience() {
         timestamp: Utc::now(),
         output_format: Default::default(),
         insecure_tls: false,
+        torrent: None,
     };
 
     let valid_json = serde_json::to_string(&valid_event).unwrap();
@@ -193,6 +195,7 @@ async fn test_persistence_insecure_tls_backward_compat() {
         timestamp: Utc::now(),
         output_format: Default::default(),
         insecure_tls: true,
+        torrent: None,
     };
     let flagged_json = serde_json::to_string(&flagged).unwrap();
     assert!(
@@ -213,6 +216,7 @@ async fn test_persistence_insecure_tls_backward_compat() {
         timestamp: Utc::now(),
         output_format: Default::default(),
         insecure_tls: false,
+        torrent: None,
     };
     let mut old_value: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();

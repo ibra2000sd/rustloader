@@ -10,9 +10,11 @@ pub mod diagnostics;
 pub mod engine_update;
 pub mod error;
 pub mod metadata;
+pub mod opened;
 pub mod openpgp;
 pub mod organizer;
 pub mod platform;
+pub(crate) mod public_fetch;
 pub mod update_check;
 pub mod version;
 

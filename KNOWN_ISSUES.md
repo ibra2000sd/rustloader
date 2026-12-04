@@ -1,7 +1,7 @@
 # Known Issues - Rustloader
 
-This document tracks known issues and limitations. Last reviewed 2026-12-04
-against v0.13.0. "After v0.12.0" in an entry means from v0.13.0 on.
+This document tracks known issues and limitations. Last reviewed 2026-12-05
+against v0.14.0. "After v0.12.0" in an entry means from v0.13.0 on.
 
 ---
 
@@ -225,6 +225,58 @@ previous session left unfinished is ended when the list is opened, so this
 needs the disk to be full at that moment too, or two such writes in one
 session.
 **Workaround**: Free disk space; add the download again if its row is gone.
+
+#### ISSUE-020: What torrent support does not do
+**Status**: Known limitations of 0.14.0, the first release with torrents
+**Impact**:
+- A BitTorrent v2-only torrent is refused, with a message that says so. A
+  hybrid torrent is downloaded by its v1 part.
+- No protocol encryption: peers that require it do not connect.
+  Connections are TCP only (no uTP).
+- No web seeds: a torrent that relies on them and has no peers does not
+  download.
+- A file is downloaded or left out; there are no priorities among files.
+  Pieces are fetched in file order, not rarest first.
+- No download speed limit for torrents. The upload limit is one for all
+  torrents together; there is no limit or ratio per torrent and no schedule.
+- After Resume, or after Rustloader is opened again, what is on disk is
+  hashed before the download goes on. For a large torrent that takes a
+  while.
+- A finished torrent that was not being shared can't be shared or rechecked
+  after Rustloader is opened again.
+- Torrents are not downloaded from the command line.
+- Watch opens the film in another app (QuickTime Player, IINA or VLC);
+  Rustloader has no player of its own. If the swarm is slower than the
+  film, playback waits.
+**Workaround**: None in Rustloader.
+**Details**: `docs/engineering/m2/PROTOCOL_MATRIX.md`, feature by feature.
+
+#### ISSUE-021: Torrents: what others can see, and what the security review left
+**Status**: Known limitation
+**Impact**: As with any BitTorrent client, the peers and trackers of a
+torrent see this Mac's public network address while the torrent is checked,
+downloaded or shared. Rustloader has no proxy or network-interface setting
+for torrents. A peer address that a tracker, the DHT or another peer gives is
+connected to wherever it is, this Mac and its own network included (a
+BitTorrent handshake and nothing else). While a magnet link is checked,
+each of up to 128 peers may send up to 32 MiB of file-list data before it is
+checked against the link. The full list is in
+`docs/engineering/m2/ARCHITECTURE.md`, section 11.
+**Workaround**: Add torrents from sources you trust. If your address must
+not be seen, use the system's VPN; Rustloader does not check that one is on.
+
+#### ISSUE-022: Torrents: how far they were tested
+**Status**: Known limitation
+**Impact**: Torrents were tested on a swarm inside one Intel Mac
+(macOS 13); CI runs the same tests on GitHub's Apple Silicon and Intel
+runners. On the public network there was one run by hand: search results from all three
+sources opened, a 12 MB dataset downloaded and verified, and a magnet link's
+file list fetched from a peer. Not seen: an upload to a public peer, a large
+or interrupted download on a public swarm, a private tracker, and the window
+used by a person on Apple Silicon. Trackers, DHT and peer exchange are the
+engine's own code (librqbit 9.1.0) and have no tests here beyond which
+addresses they may reach.
+**Workaround**: None; reports are welcome.
 
 #### ISSUE-006: Unmaintained/unsound transitive dependencies
 **Status**: Monitoring

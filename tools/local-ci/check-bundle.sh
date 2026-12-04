@@ -74,6 +74,18 @@ sleep 15; alive=$(ps -p $G >/dev/null && echo yes || echo no); kill $G 2>/dev/nu
 mode=$(stat -f '%Lp' "$D" 2>/dev/null)
 step "GUI start, Finder PATH" "$([ "$alive" = yes ] && [ -e "$D/rustloader.db" ] && [ "$mode" = 700 ] && echo "PASS (data folder $mode)" || echo "FAIL (alive=$alive mode=$mode; see $W/gui.log)")"
 
+# macOS is told the app opens magnet links and .torrent files, and what it
+# hands over reaches the window.
+P="$APP/Contents/Info.plist"; pb() { /usr/libexec/PlistBuddy -c "Print :$1" "$P" 2>/dev/null; }
+ok=yes
+[ "$(pb CFBundleURLTypes:0:CFBundleURLSchemes:0)" = magnet ] || ok="no (magnet scheme)"
+[ "$(pb CFBundleDocumentTypes:0:LSItemContentTypes:0)" = org.bittorrent.torrent ] || ok="no (document type)"
+[ "$(pb CFBundleDocumentTypes:0:LSHandlerRank)" = Alternate ] || ok="no (handler rank)"
+[ "$(pb UTImportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0)" = torrent ] || ok="no (imported type)"
+step "Info.plist: magnet links, .torrent" "$([ "$ok" = yes ] && echo PASS || echo "FAIL: $ok")"
+"$ROOT/tools/local-ci/check-open-handler.sh" "$EXE" > "$W/open.log" 2>&1
+step "links and files from macOS" "$([ $? = 0 ] && echo PASS || echo "FAIL (see $W/open.log)")"
+
 if [ "${2:-}" = "--youtube" ]; then
   # A real site, through the bundled yt-dlp, deno and ffmpeg.
   H=$(fakehome youtube)

@@ -147,7 +147,7 @@ pub fn staged_library_root(path: &Path, task_id: &str) -> Option<PathBuf> {
 /// Move `from` to `to` unless something is already at `to`
 /// (`AlreadyExists`). A hard link refuses an existing target atomically; a
 /// file system without hard links falls back to [`rename_into_claim`].
-async fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) async fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
     match fs::hard_link(from, to).await {
         Ok(()) => {
             match fs::remove_file(from).await {

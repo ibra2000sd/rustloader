@@ -4,6 +4,7 @@ pub mod clip;
 pub mod download_item;
 pub mod history_item;
 pub mod progress_bar;
+pub mod torrent_files;
 pub mod ui;
 
 // Re-export for convenience

@@ -3,8 +3,9 @@
 
 use crate::backend::actor::DIRECT_FORMAT_ID;
 use crate::extractor::VideoInfo;
-use crate::gui::app::{breakable, quality_choices, Analysis, Message, TorrentSummary};
+use crate::gui::app::{breakable, quality_choices, Analysis, Message, TorrentCard};
 use crate::gui::components::clip;
+use crate::gui::components::torrent_files::{size, torrent_files};
 use crate::gui::components::ui::{self, action, Kind};
 use crate::gui::icons::{icon, Icon};
 use crate::gui::theme;
@@ -56,7 +57,7 @@ pub fn main_view(p: MainProps<'_>) -> Element<'static, Message> {
             .size(24)
             .font(theme::FONT_UI_SEMIBOLD)
             .style(theme::fg_1()),
-        text("Paste a link to a video or a file.")
+        text("Paste a link to a video, a file or a torrent.")
             .size(13)
             .style(theme::fg_3()),
     ]
@@ -198,7 +199,10 @@ pub fn main_view(p: MainProps<'_>) -> Element<'static, Message> {
 
     page = page.push(match p.analysis {
         Analysis::Idle => empty_state(),
-        Analysis::Checking(_) => checking_card(),
+        Analysis::Checking(link) if link.trim_start().starts_with("magnet:") => checking_card(
+            "Looking for peers with this torrent's file list. This can take up to two minutes…",
+        ),
+        Analysis::Checking(_) => checking_card("Checking your link…"),
         Analysis::Ready(_, info, insecure_tls) => {
             if is_direct(info) {
                 file_card(info, *insecure_tls, &p)
@@ -207,7 +211,8 @@ pub fn main_view(p: MainProps<'_>) -> Element<'static, Message> {
             }
         }
         Analysis::Failed { kind, detail } => failure_card(*kind, detail, p.show_error_details),
-        Analysis::Torrent(summary) => torrent_card(summary),
+        Analysis::Torrent(card) => torrent_card(card, &p),
+        Analysis::TorrentFailed(why) => torrent_failure_card(why),
     });
 
     // One scrolling page: nothing is squeezed to zero height at 900x600.
@@ -260,7 +265,6 @@ fn link_card(p: &MainProps<'_>) -> Element<'static, Message> {
     ));
 
     let checking = matches!(p.analysis, Analysis::Checking(_));
-    let torrent = matches!(p.analysis, Analysis::Torrent(_));
     let label = if checking {
         "Checking…"
     } else if p.starting {
@@ -273,7 +277,7 @@ fn link_card(p: &MainProps<'_>) -> Element<'static, Message> {
             Icon::Download,
             label,
             Kind::Primary,
-            (!p.url.is_empty() && !checking && !p.starting && !torrent)
+            (!p.url.is_empty() && !checking && !p.starting)
                 .then_some(Message::DownloadButtonPressed),
         )
         .padding([11, 18]),
@@ -311,16 +315,23 @@ fn empty_state() -> Element<'static, Message> {
                 .size(17)
                 .font(theme::FONT_UI_SEMIBOLD)
                 .style(theme::fg_1()),
-            text("A video page or a file's address. Downloads continue where they stopped if interrupted.")
+            text("A video page, a file's address or a magnet link. Downloads continue where they stopped if interrupted.")
                 .size(13)
                 .horizontal_alignment(iced::alignment::Horizontal::Center)
                 .style(theme::fg_3()),
             row![
                 chip(Icon::Video, "Video sites"),
                 chip(Icon::File, "Direct files"),
+                chip(Icon::Torrent, "Torrents"),
                 chip(Icon::Retry, "Resumes"),
             ]
             .spacing(8),
+            action(
+                Icon::OpenFile,
+                "Open a .torrent file…",
+                Kind::Secondary,
+                Some(Message::OpenTorrentFile),
+            ),
         ]
         .spacing(12)
         .align_items(Alignment::Center),
@@ -333,7 +344,7 @@ fn empty_state() -> Element<'static, Message> {
 }
 
 /// While the link is checked: the shape of the card to come.
-fn checking_card() -> Element<'static, Message> {
+fn checking_card(doing: &str) -> Element<'static, Message> {
     let bar = |width: f32| -> Element<'static, Message> {
         container(Space::new(Length::Fixed(width), Length::Fixed(12.0)))
             .style(iced::theme::Container::Custom(Box::new(
@@ -352,7 +363,7 @@ fn checking_card() -> Element<'static, Message> {
                     theme::ThumbnailFrame
                 ))),
             column![
-                text("Checking your link…").size(14).style(theme::fg_2()),
+                text(doing.to_string()).size(14).style(theme::fg_2()),
                 bar(260.0),
                 bar(180.0),
                 bar(120.0),
@@ -671,47 +682,111 @@ fn labelled<'a>(label: &str, control: Element<'a, Message>) -> Element<'a, Messa
     .into()
 }
 
-/// A torrent, summarised from its link: Rustloader doesn't download these.
-fn torrent_card(summary: &TorrentSummary) -> Element<'static, Message> {
-    let title = summary
-        .name
-        .clone()
-        .unwrap_or_else(|| "Torrent".to_string());
-    let mut facts = row![ui::pill("Torrent", theme::warning())]
-        .spacing(12)
-        .align_items(Alignment::Center);
-    if let Some(hash) = &summary.hash {
-        let short: String = hash.chars().take(12).collect();
-        facts = facts.push(ui::fact(Icon::Info, format!("{short}…")));
+/// A torrent whose files are known: what it holds, the files to tick, and
+/// where they will be saved.
+fn torrent_card(card: &TorrentCard, p: &MainProps<'_>) -> Element<'static, Message> {
+    let preview = &card.preview;
+    let count = |n: usize, one: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    };
+    let facts = row![
+        ui::pill("Torrent", theme::accent()),
+        ui::pill(
+            if preview.private { "Private" } else { "Public" },
+            theme::fg_2()
+        ),
+        ui::fact(Icon::Size, size(preview.total_bytes)),
+        ui::fact(Icon::File, count(preview.files.len(), "file")),
+        ui::fact(Icon::Globe, count(preview.trackers.len(), "tracker")),
+    ]
+    .spacing(12)
+    .align_items(Alignment::Center);
+
+    let mut notes = column![].spacing(4);
+    let mut note = |words: &str| {
+        notes = std::mem::replace(&mut notes, column![]).push(
+            text(words.to_string())
+                .size(12)
+                .shaping(theme::SHAPING_CONTENT)
+                .style(theme::fg_3()),
+        );
+    };
+    if preview.private {
+        note("Private torrent: peers come from its own tracker only.");
+    } else if preview.trackers.is_empty() {
+        note("No trackers: peers are found through the DHT only, which can take longer.");
     }
-    if summary.trackers > 0 {
-        facts = facts.push(ui::fact(
-            Icon::Globe,
-            match summary.trackers {
-                1 => "1 tracker".to_string(),
-                n => format!("{n} trackers"),
-            },
-        ));
+    if preview.hybrid {
+        note("Hybrid torrent: Rustloader downloads it through its BitTorrent v1 part.");
     }
-    card(
+    if preview.files.len() > 1 {
+        note(
+            "Neighbouring files share a piece where they meet, so a little of a file you \
+             leave out may be downloaded too. It is deleted when the torrent finishes.",
+        );
+    }
+    note("Saved in the Torrents folder of your library. While it downloads, Rustloader also uploads the pieces it has to other peers.");
+
+    card_body(column![
         row![
-            ui::tile(Icon::Torrent, 56.0, theme::warning()),
+            ui::tile(Icon::Torrent, 56.0, theme::accent()),
             column![
-                text(breakable(&title))
+                text(breakable(&preview.name))
                     .size(17)
                     .font(theme::FONT_UI_SEMIBOLD)
                     .shaping(theme::SHAPING_CONTENT)
                     .style(theme::fg_1()),
                 facts,
-                text("Rustloader can't download torrents yet. Open this link in a torrent app.")
-                    .size(13)
-                    .style(theme::fg_2()),
+                text(format!("Info-hash {}", preview.info_hash))
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .style(theme::fg_3()),
             ]
             .spacing(10)
             .width(Length::Fill),
         ]
         .spacing(18)
         .align_items(Alignment::Center),
+        ui::divider(),
+        torrent_files(preview, &card.selected, None, None, None),
+        ui::divider(),
+        destination(p),
+        notes,
+    ])
+}
+
+fn card_body(body: iced::widget::Column<'static, Message>) -> Element<'static, Message> {
+    card(body.spacing(14))
+}
+
+/// A torrent that can't be added: the engine's sentence says why and what
+/// to do.
+fn torrent_failure_card(why: &str) -> Element<'static, Message> {
+    card(
+        row![
+            ui::tile(Icon::Error, 44.0, theme::danger_400()),
+            column![
+                text("Couldn't add this torrent")
+                    .size(15)
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .style(theme::fg_1()),
+                text(breakable(why))
+                    .size(13)
+                    .shaping(theme::SHAPING_CONTENT)
+                    .style(theme::fg_2()),
+                action(
+                    Icon::Retry,
+                    "Try Again",
+                    Kind::Secondary,
+                    Some(Message::DownloadButtonPressed),
+                ),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        ]
+        .spacing(16)
+        .align_items(Alignment::Start),
     )
 }
 

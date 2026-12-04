@@ -2,7 +2,7 @@
 //!
 //! The GUI polls the clipboard on a timer (only while the Settings toggle is
 //! ON) and uses these helpers to decide whether the current clipboard text is
-//! a *newly copied* http(s) URL worth offering to download. Everything here is
+//! a *newly copied* http(s) URL or magnet link worth offering to download. Everything here is
 //! pure and synchronous so it can be unit-tested without a clipboard; the
 //! actual read stays in `gui::clipboard::get_clipboard_content()`.
 //!
@@ -11,8 +11,8 @@
 //! silently.
 
 /// Return the trimmed clipboard text if (and only if) it looks like a single
-/// http(s) URL. Anything else — other schemes, multi-line text, prose,
-/// scheme-only strings — yields `None`.
+/// http(s) URL or is a magnet link Rustloader can read. Anything else — other
+/// schemes, multi-line text, prose, scheme-only strings — yields `None`.
 pub fn detect_url(content: &str) -> Option<String> {
     let trimmed = content.trim();
     // A URL is a single token: internal whitespace or control chars mean this
@@ -21,8 +21,12 @@ pub fn detect_url(content: &str) -> Option<String> {
         return None;
     }
 
-    // http(s) only, scheme matched case-insensitively (byte-wise, so no risk
-    // of slicing inside a multi-byte character).
+    if crate::torrent::parse_magnet(trimmed).is_ok() {
+        return Some(trimmed.to_string());
+    }
+
+    // Otherwise http(s) only, scheme matched case-insensitively (byte-wise, so
+    // no risk of slicing inside a multi-byte character).
     let bytes = trimmed.as_bytes();
     let scheme_len = if bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
         8
@@ -124,6 +128,14 @@ mod tests {
             detect_url("https://user@example.com:8443/x"),
             Some("https://user@example.com:8443/x".to_string())
         );
+    }
+
+    #[test]
+    fn detects_a_magnet_link_and_not_something_that_only_starts_like_one() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a";
+        assert_eq!(detect_url(magnet), Some(magnet.to_string()));
+        assert_eq!(detect_url("magnet:?xt=urn:btih:nothex"), None);
+        assert_eq!(detect_url("magnet:"), None);
     }
 
     #[test]

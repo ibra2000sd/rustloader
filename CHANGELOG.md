@@ -14,6 +14,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.14.0] - 2026-12-05
+
+The first release with torrents. What torrent support does not do is in
+`KNOWN_ISSUES.md` (ISSUE-020 to ISSUE-022).
+
+### Added
+- **Torrents.** Paste a magnet link, or open a `.torrent` file (the
+  "Open a .torrent file…" button, a file dropped on the window, or a web
+  address ending in `.torrent`). Rustloader shows what the torrent holds
+  before it fetches anything: its name, size, files, trackers, whether it is
+  private, and its info-hash. Tick the files or folders you want. The
+  download runs in the Queue with Pause, Resume and Cancel, shows its peers
+  and each file's progress, and its file choice can be changed while it
+  runs. Every piece is verified before a file counts as downloaded, and
+  again after a pause or a restart. Finished files are saved in the
+  `Torrents` folder of your library. BitTorrent v1 and hybrid torrents;
+  a v2-only torrent is refused with a message that says so.
+- While a torrent downloads, Rustloader uploads the pieces it already has to
+  other peers, as the protocol expects. A finished torrent stops unless you
+  choose to share it.
+- **Sharing a finished torrent.** A finished torrent's row in the Queue has
+  Seed and Stop seeding. Rustloader checks every piece of the files first
+  and uploads only what matches; it reads the files in your library and
+  never writes to them. If a file changes while it is shared, sharing stops
+  and the row says so. Settings → Downloads → "Sharing finished torrents"
+  can share every torrent as it finishes (off by default), stop sharing
+  after half, one, two or three times the torrent's size has been uploaded,
+  and limit the upload speed of all torrents together. A torrent you were
+  sharing is shared again the next time Rustloader opens. While you share,
+  other peers can see this Mac's network address.
+- **Recheck.** A finished torrent's row can check its files against the
+  torrent again and says which, if any, are no longer as downloaded. Nothing
+  is changed or downloaded by a check.
+- **Delete files…** on a finished torrent's row removes the torrent from the
+  list and deletes the files it downloaded, after asking. They are deleted
+  for good, not moved to the Trash. Only the files the torrent itself
+  downloaded are deleted: anything else you put in its folder stays, and so
+  does the folder. Remove, as before, leaves the files where they are.
+- **Watch while it downloads.** A torrent's row in the Queue shows Watch
+  when one of the files it is downloading is video or audio; the files panel
+  shows it beside each such file. The film opens in QuickTime Player (mp4,
+  mov, m4a, mp3 and the other kinds macOS reads), or in IINA or VLC for
+  other containers such as mkv if one of them is installed. Nothing is
+  converted. The player is given only pieces that have been verified, and
+  Rustloader fetches from where the player is reading first; if the swarm is
+  slower than the film, playback waits. The film is served from this Mac to
+  this Mac only, at an address that holds a one-time key, and the address
+  stops working when the download is paused, cancelled or removed.
+- **Search.** A new Search page looks for torrents in three sources that
+  publish what they hold: the Internet Archive, Academic Torrents (research
+  datasets, papers, courses) and the release lists of Arch Linux, Debian,
+  Fedora and Ubuntu. Each result shows its size, date, publisher and the
+  licence its source records. "Add" opens the result on New Download, where
+  its files are listed before anything is downloaded; "Page" opens it at
+  the source. Internet Archive results are limited to items that declare a
+  Creative Commons licence or the public domain unless you untick that.
+  Only the Internet Archive is sent the words you type; the other two lists
+  are fetched and searched on your Mac. Nothing is looked up until you press
+  Search.
+- With "Copied links" on, a copied magnet link is offered the same way as a
+  web link.
+- **Magnet links and `.torrent` files open in Rustloader.** Click a magnet
+  link in a browser and choose Rustloader, or open a `.torrent` file from
+  Finder (Open With → Rustloader, or drop it on the app's icon). Rustloader
+  shows the torrent on New Download: its files are listed and nothing is
+  downloaded until you press Download. A magnet link that arrives this way
+  is put in the link field and looked up when you press Download, not
+  before: looking it up contacts the link's trackers and peers. Rustloader
+  does not make itself the default app for either; your browser and Finder
+  ask you.
+- The browser extension (0.4.0) sends a magnet link you right-click to
+  Rustloader the same way. No cookies and no page address are sent with a
+  magnet link.
+
+### Changed
+- A web address ending in `.torrent` now opens the torrent it describes
+  instead of saving the `.torrent` file itself. That also holds for a link
+  sent by the browser extension, which used to be downloaded at once.
+- On the command line, a magnet link or `.torrent` file is answered with a
+  sentence saying to use the window, instead of "Unable to process this
+  URL".
+- A finished row in the Queue shows the size of what is on disk, also when
+  the link gave no size.
+
+### Security
+- A `.torrent` file's web address, and every redirect on the way to it, must
+  be a public address: a link can no longer make Rustloader fetch from this
+  Mac or from the network it is on. These fetches, like thumbnail fetches,
+  do not go through a system proxy and no longer follow a redirect from
+  https to http.
+- Torrents were reviewed as an attacker would use them before this release.
+  What a torrent file or a peer sends is checked before anything is written:
+  file names, sizes, the number of files, and that its list of pieces fits
+  its size. Trackers on this Mac or its own network are not contacted, also
+  when a tracker's name resolves there or a tracker redirects there, and a
+  tracker's reply is limited in size and time. A magnet link with a
+  malformed id is refused. Four of these checks are additions to the torrent
+  engine (librqbit 9.1.0) that Rustloader carries as patches (`patches/`).
+
+---
+
 ## [0.13.0] - 2026-12-04
 
 The first release for macOS only. Downloads are checked more strictly,
@@ -694,7 +795,8 @@ top of 0.8.0, plus authenticated-site support.
 
 ---
 
-[Unreleased]: https://github.com/ibra2000sd/rustloader/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/ibra2000sd/rustloader/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/ibra2000sd/rustloader/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/ibra2000sd/rustloader/compare/v0.12.0...v0.13.0
 [0.9.0]: https://github.com/ibra2000sd/rustloader/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/ibra2000sd/rustloader/compare/v0.8.0...v0.8.1

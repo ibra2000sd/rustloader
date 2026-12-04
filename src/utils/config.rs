@@ -69,6 +69,11 @@ pub struct AppSettings {
     /// Settings; never sent anywhere by the app.
     #[serde(default)]
     pub bridge_token: Option<String>,
+
+    /// When finished torrents are shared with other peers. Off by default:
+    /// nothing is uploaded after a download unless the user asks.
+    #[serde(default)]
+    pub seeding: crate::torrent::SeedingRules,
 }
 
 fn default_check_updates_on_launch() -> bool {
@@ -95,6 +100,7 @@ impl Default for AppSettings {
             check_updates_on_launch: true,
             browser_bridge: false,
             bridge_token: None,
+            seeding: Default::default(),
         }
     }
 }

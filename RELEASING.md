@@ -34,8 +34,10 @@ twice: on the Apple Silicon runner that built it, and on an Intel runner
 from the mounted `.dmg`. It checks that every program carries both
 architectures and needs no newer macOS than the app declares, that the
 licences are inside, that the bundled tools start, that the packaged program
-downloads a file intact, and that the window starts. A failed check means no
-draft.
+downloads a file intact, that the window starts, and that a magnet link and
+a `.torrent` file handed over by macOS reach it
+(`tools/local-ci/check-open-handler.sh`, which runs the program in a
+throwaway bundle of its own). A failed check means no draft.
 
 Hyphenated tags (`v0.13.0-rc.1`) publish as pre-releases.
 

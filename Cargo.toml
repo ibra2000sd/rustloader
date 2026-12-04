@@ -1,6 +1,6 @@
 [package]
 name = "rustloader"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 
@@ -77,6 +77,9 @@ clap = { version = "4.5", features = ["derive"] }
 # Directory operations
 dirs = "5.0"
 open = "5.3.3"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+# The parser librqbit's UPnP crate already builds; reads Academic Torrents' feed.
+quick-xml = { version = "0.41", features = ["serialize"] }
 
 [profile.release]
 opt-level = "z"          # Optimize for size
@@ -93,6 +96,9 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+# The version winit 0.29 uses: `utils::opened` adds a method to winit's
+# application delegate. Keep in step with winit.
+objc2 = "0.4"
 
 [dev-dependencies]
 tokio-test = "0.4"
@@ -123,3 +129,9 @@ sqlx-postgres = { path = "patches/sqlx-postgres-unused" }
 # iced_wgpu 0.12.1 with one upstream bug fixed (patches/iced_wgpu/PATCHED.md).
 # Remove this with the iced upgrade too.
 iced_wgpu = { path = "patches/iced_wgpu" }
+# librqbit 9.1.0's crates with two checks added: a torrent's piece length
+# (patches/librqbit-core/PATCHED.md) and the size and time of a tracker's
+# reply (patches/librqbit-tracker-comms/PATCHED.md). Remove each when a
+# librqbit release has its check.
+librqbit-core = { path = "patches/librqbit-core" }
+librqbit-tracker-comms = { path = "patches/librqbit-tracker-comms" }

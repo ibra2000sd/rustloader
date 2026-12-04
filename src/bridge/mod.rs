@@ -400,7 +400,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
 /// True when the `Host` header names this loopback server (with or without
 /// the port). Anything else — a real hostname resolving here via DNS
 /// rebinding, another IP — is rejected.
-fn host_is_loopback(host: &str, port: u16) -> bool {
+pub(crate) fn host_is_loopback(host: &str, port: u16) -> bool {
     let name = host
         .strip_suffix(&format!(":{port}"))
         .unwrap_or(host)
@@ -478,12 +478,20 @@ async fn route(
             };
             let url = body.url.trim().to_string();
             let lower = url.to_ascii_lowercase();
-            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-                return json_response(422, r#"{"error":"only http(s) urls are accepted"}"#);
+            // A magnet link is taken only if it is one New Download would
+            // read; the window shows the torrent and starts nothing.
+            let magnet = lower.starts_with("magnet:") && crate::torrent::parse_magnet(&url).is_ok();
+            if !(magnet || lower.starts_with("http://") || lower.starts_with("https://")) {
+                return json_response(
+                    422,
+                    r#"{"error":"only http(s) urls and magnet links are accepted"}"#,
+                );
             }
 
             let cookies_file = match body.cookies.as_deref() {
-                Some(cookies) if !cookies.is_empty() => {
+                // A magnet link names no site: cookies sent with one are
+                // not kept.
+                Some(cookies) if !cookies.is_empty() && !magnet => {
                     let path = cookie_dir.join(format!("cookies-{}.txt", uuid::Uuid::new_v4()));
                     match write_netscape_cookies(&path, cookies) {
                         Ok(()) => Some(path),
@@ -929,6 +937,38 @@ mod tests {
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 422"), "got: {resp}");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_magnet_link_is_taken_without_cookies_and_a_bad_one_is_refused() {
+        let (port, mut rx, _pairing, dir) = spawn_test_server("tok").await;
+        let host = format!("127.0.0.1:{port}");
+        let send = |body: &'static str| {
+            let request = post("/api/v1/download", port, &host, Some("tok"), body);
+            async move { raw_request(port, &request).await }
+        };
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a";
+        let body = r#"{
+            "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=a",
+            "cookies": [{"name":"SID","value":"s3cr3t","domain":".example.com","path":"/","secure":true,"httpOnly":true,"expires":1793577600}]
+        }"#;
+        let resp = send(body).await;
+        assert!(resp.starts_with("HTTP/1.1 202"), "got: {resp}");
+        let req = rx.recv().await.expect("request delivered");
+        assert_eq!(req.url, magnet);
+        assert_eq!(req.cookies_file, None);
+        let kept = std::fs::read_dir(&dir.path).map_or(0, |entries| entries.count());
+        assert_eq!(kept, 0, "cookies sent with a magnet link are not written");
+
+        // Not a link New Download would read: no info-hash; a v2-only one.
+        for body in [
+            r#"{"url":"magnet:?dn=nothing"}"#,
+            r#"{"url":"magnet:?xt=urn:btmh:1220caf1e1c30e81cb361b9ee167c4aa64228a7fa4fa9f6105232b28ad099f3a302e"}"#,
+        ] {
+            let resp = send(body).await;
+            assert!(resp.starts_with("HTTP/1.1 422"), "got: {resp}");
+        }
         assert!(rx.try_recv().is_err());
     }
 

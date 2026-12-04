@@ -12,7 +12,19 @@
 # so there is no runtime DoS surface. A real fix (quick-xml >=0.41) is blocked:
 # wayland-scanner 0.31 requires ^0.39, pinned transitively by iced 0.12. Revisit
 # and remove these two ignores when iced/winit are upgraded (tracked post-0.9.0).
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]
+#
+# RUSTSEC-2026-0293 is a double free in ringbuf's `Consumer::skip` and
+# `Consumer::clear` when an ELEMENT's `Drop` panics. ringbuf 0.4.8 reaches this
+# project only through librqbit-utp 0.7.0 (uTP, a non-optional dependency of
+# librqbit 9.1.0), whose one ring buffer is `SharedRb<Heap<u8>>`
+# (librqbit-utp/src/stream_tx.rs): a `u8` has no `Drop`, so the faulty path
+# cannot run. Rustloader also keeps librqbit's TCP-only listener
+# (src/torrent/engine.rs), so no uTP stream is opened at run time. The fix
+# (ringbuf >=0.5.2) is blocked: librqbit-utp 0.7.0, its newest release
+# (checked 2026-12-04), requires ringbuf ^0.4. Remove this ignore when
+# librqbit-utp releases on a fixed ringbuf, and look at it again before uTP is
+# ever turned on or if the advisory text changes.
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0194", "RUSTSEC-2026-0195", "RUSTSEC-2026-0293"]
 
 # Severity threshold for warnings
 # Only report vulnerabilities of this severity level or higher

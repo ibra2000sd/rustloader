@@ -222,6 +222,12 @@ through the normal `ExtractInfo` flow. Errors: `401` bad/missing token,
 `400` malformed, `422` non-http(s) URL (reuse `clipboard_monitor::detect_url`
 validation), `429` if flooded.
 
+Since 0.14.0 a `magnet:` link is accepted too, if `torrent::parse_magnet`
+reads it. It is not started: the GUI puts it (and any http(s) address ending
+`.torrent`) in New Download's field, where the torrent's files are listed
+and the user presses Download (invariant I-22). No cookie file is written
+for a magnet link.
+
 Versioning: `api` field in ping + `/api/v1/` path prefix; unknown JSON fields
 ignored (forward-compatible).
 
@@ -252,7 +258,7 @@ jar, is already user-readable).
 | Token brute force | 128-bit token; constant-time compare; 429 rate-limit on auth failures |
 | Token leakage | Never logged (tracing filters); shown only in Settings on demand |
 | Cookie file exposure | `0600`, app-config dir (not `/tmp`), per-task, deleted on completion; never logged |
-| Malicious/oversized payloads | 1 MiB body cap; serde strict types; URL validated http(s)-only before touching yt-dlp |
+| Malicious/oversized payloads | 1 MiB body cap; serde strict types; URL validated http(s)-only before touching yt-dlp; a magnet link is parsed and only shown |
 
 `yt-dlp` invocation of extension-supplied URLs is unchanged from user-typed
 URLs (same extraction pipeline, same timeout bounds — **I-1**).

@@ -1,12 +1,12 @@
 # 🚀 Rustloader - High-Performance Video Downloader
 
-[![Version](https://img.shields.io/badge/version-0.13.0-blue.svg)](https://github.com/ibra2000sd/rustloader/releases)
+[![Version](https://img.shields.io/badge/version-0.14.0-blue.svg)](https://github.com/ibra2000sd/rustloader/releases)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](https://github.com/ibra2000sd/rustloader)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-passing-success.svg)](tests/)
 
-Rustloader is a video downloader for macOS (Intel and Apple Silicon) that combines the extraction capabilities of **yt-dlp** with a blazing-fast **Rust-based download engine** and a simple, practical GUI built with the **Iced framework**.
+Rustloader is a video downloader for macOS (Intel and Apple Silicon) that combines the extraction capabilities of **yt-dlp** with a blazing-fast **Rust-based download engine** and a simple, practical GUI built with the **Iced framework**. From v0.14.0 it also downloads torrents: magnet links and `.torrent` files, with a search of sources that publish what they hold.
 
 > **Platform policy.** Rustloader is developed and released for macOS only.
 > v0.12.0 was the last release with Windows and Linux builds; they stay on
@@ -33,6 +33,7 @@ Rustloader is a video downloader for macOS (Intel and Apple Silicon) that combin
 | **v0.10.x–v0.11.x** | ✅ Complete | Browser extension, macOS app with bundled tools, security fixes (0.11.1) |
 | **v0.12.x** | ✅ Complete | Redesigned interface, link preview, update notice, safer download engine. Last release with Windows and Linux builds |
 | **v0.13.x** | ✅ Complete | macOS only: stricter checks on what a server sends, reliable Pause, Cancel and Quit, licences and source of the bundled tools |
+| **v0.14.x** | ✅ Complete | Torrents: magnet links and `.torrent` files, the file list before anything downloads, every piece verified, watching while downloading, a search of three open sources, sharing only on request |
 | **v1.0.0** | 🔴 Planned | Production release with full test coverage |
 
 See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation status.
@@ -40,6 +41,16 @@ See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation s
 ---
 
 ## ✨ What's New
+
+### v0.14.0 Highlights
+
+- 🧲 **Torrents**: paste a magnet link or open a `.torrent` file, see its files, size and trackers, and tick what you want before anything is downloaded. BitTorrent v1 and hybrid torrents
+- ✅ **Every piece is verified** before a file counts as downloaded, and again after a pause or a restart. Finished files land in the `Torrents` folder of your library
+- ▶️ **Watch while it downloads**: a video or audio file of a running torrent opens in QuickTime Player, IINA or VLC, from verified pieces only
+- 🔎 **Search**: the Internet Archive, Academic Torrents and the release lists of Arch Linux, Debian, Fedora and Ubuntu, with each result's size, date and licence
+- 🌱 **Sharing is your choice**: a finished torrent is shared only when you ask, with a ratio and an upload limit in Settings
+- 🖱️ **Opens from the browser and Finder**: a clicked magnet link or a `.torrent` file opens on New Download and starts nothing by itself; the browser extension (0.4.0) sends magnet links too
+- 🔒 **Reviewed as an attacker would use it**: what a torrent file, a peer or a tracker sends is checked and limited before anything is written. What is not supported is listed in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)
 
 ### v0.13.0 Highlights
 
@@ -69,6 +80,9 @@ See the [CHANGELOG](CHANGELOG.md) for the full list.
 | **Multi-threaded Downloads** | Up to 16 parallel segments for maximum speed |
 | **1000+ Site Support** | Powered by yt-dlp for broad compatibility |
 | **Pause/Resume Control** | Byte-level resume for segmented direct downloads (identity-guarded, works across app restarts); other paths restart the transfer — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#issue-001-resume-scope-is-limited-to-segmented-direct-media-downloads) |
+| **Torrents and Magnet Links** | BitTorrent v1 and hybrid torrents: the file list before anything downloads, a choice of files, every piece verified, Pause and Resume across restarts. Not supported: v2-only torrents, protocol encryption, uTP, web seeds — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#issue-020-what-torrent-support-does-not-do) |
+| **Watch While Downloading** | A torrent's video or audio opens in QuickTime Player, IINA or VLC while the rest arrives |
+| **Torrent Search** | The Internet Archive, Academic Torrents and four Linux distributions' release lists |
 | **Queue Management** | Handle multiple downloads concurrently (up to 5) |
 | **Quality Organization** | Auto-organize files into High/Standard/Low quality folders |
 | **Simple GUI** | Clean, dark-themed interface focused on functionality |
@@ -223,6 +237,12 @@ Or run the compiled binary:
 4. Monitor progress in the download list
 5. Find your files in `~/Downloads/Rustloader/`
 
+**Torrents:** paste a magnet link, press "Open a .torrent file…" or drop the
+file on the window, then press "Download" once to see what the torrent
+holds. Tick the files you want and press "Download" again. Finished files
+are in `~/Downloads/Rustloader/Torrents/`. Command-line mode does not
+download torrents.
+
 ### Command Line Mode
 
 Pass a URL to download without the GUI (see `rustloader --help` for quality,
@@ -297,6 +317,7 @@ Downloads are automatically organized in a `Rustloader` folder inside the downlo
 │   ├── High-320kbps/
 │   ├── Medium-192kbps/
 │   └── Standard-128kbps/
+├── Torrents/                   (finished torrents: a file, or a folder for each)
 └── Temp/                       (downloads in progress, one folder each)
 ```
 
@@ -402,6 +423,7 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for current limitations.
 **Quick summary:**
 - Resume is byte-level only for segmented direct downloads; small files and the yt-dlp/HLS path restart on interruption
 - Release builds are unsigned (see "First run on macOS" above)
+- Torrents: v2-only torrents, protocol encryption, uTP and web seeds are not supported; tested on a local swarm on an Intel Mac and in one run on the public network
 
 ---
 
@@ -425,7 +447,9 @@ The macOS app also contains yt-dlp, ffmpeg, ffprobe and deno: separate
 programs from other projects, under their own licences. The yt-dlp and ffmpeg
 builds it contains are GPLv3+. `THIRD-PARTY-NOTICES.txt` inside the app
 (`Contents/Resources`) lists each one, and `RUST-CRATES-LICENSES.txt` beside it
-lists the Rust crates compiled into Rustloader. The source code of the yt-dlp
+lists the Rust crates compiled into Rustloader, the torrent engine librqbit
+(Apache-2.0) among them; two of its crates are built from the patched copies
+in `patches/`. The source code of the yt-dlp
 and ffmpeg builds is on each release page from v0.13.0, as
 `yt-dlp-<version>-source.tar` and `ffmpeg-<version>-source.tar`.
 
@@ -434,6 +458,7 @@ and ffmpeg builds is on each release page from v0.13.0, as
 ## 🙏 Acknowledgments
 
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) - Video extraction engine
+- [librqbit](https://github.com/ikatson/rqbit) - BitTorrent engine
 - [Iced](https://github.com/iced-rs/iced) - Cross-platform GUI framework
 - [Tokio](https://tokio.rs/) - Async runtime for Rust
 - [SQLx](https://github.com/launchbadge/sqlx) - Database toolkit

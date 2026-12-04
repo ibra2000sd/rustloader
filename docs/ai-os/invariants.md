@@ -180,6 +180,252 @@ write: flags `0081`, time, `Rustloader`). "Open File" hands a server-named
 file to the system; with the mark, macOS applies its first-open check
 (Gatekeeper) to an app, script or disk image. Best effort: a volume that keeps no extended attributes
 gets a warning in the log, not a failed download. The CLI does not set it.
+A torrent's files are each marked before they are moved to the library
+(`torrent::library::into_library`).
+
+## I-16 — A torrent's metadata is checked before anything is written, and the session gets only what was checked
+A `.torrent` file and the metadata a peer sends for a magnet link go through
+one function (`TorrentEngine::read`). It refuses a file over 64 MiB, more than
+4,096 files (or 8,192 entries counting padding), a list of pieces that is not
+one hash for each piece the size needs, and any file name that is empty, `.` or `..`, longer than 255
+bytes, holds a separator, a control character or a text-reordering character,
+or is the same as another ignoring letter case (`torrent::preview`). A torrent
+with one refused name is refused whole: the engine writes names as they are.
+After the add, every listed file must be a plain file with its own inode in
+the task's folder (`distinct_files`), which catches two spellings of one name.
+The session is never given the user's bytes or link: it gets the torrent
+written again with the info dictionary byte for byte and only the trackers
+Rustloader kept (http, https and udp; at most 100; no address written as
+loopback, private, link-local or reserved, and no name of the user's own
+network: one without a dot, or under `.local`, `.localhost`, `.lan`,
+`.home.arpa` or `.internal`; `torrent::input::is_tracker`), and
+a magnet link rebuilt from the hash and those trackers. `so=` in a magnet link
+is read by Rustloader into a list no longer than the file limit, never by the
+engine.
+
+Four checks are in librqbit itself, in copies Rustloader patches
+(`[patch.crates-io]`, each with a `PATCHED.md`), because a magnet link's id,
+a peer's metadata and a tracker's reply are read there before Rustloader
+sees them, and the release build aborts on a panic:
+- `patches/librqbit-core`: a piece length of 0, or more pieces than `u32`
+  counts, is an error. It was a division by zero: one torrent, or one peer
+  answering a magnet link's check, closed the app.
+- `patches/librqbit-core`: a magnet link's id that decodes from base32 to
+  the wrong number of bytes is an error. It was a panic: one link closed
+  the app.
+- `patches/librqbit-tracker-comms`: an HTTP tracker's reply is read up to
+  1 MiB and for 30 seconds. It was read whole, with no limit.
+- `patches/librqbit-tracker-comms`: an announce goes to public addresses
+  only. A tracker's name is called at its public addresses, over HTTP and
+  UDP, and a redirect is followed only to a public address; `is_tracker`
+  above judges an address written as numbers. HTTP announces use no proxy
+  and not the session's bind device, so `SessionOptions` sets neither.
+A librqbit upgrade keeps the four, from upstream or from the patches
+(`a_torrent_whose_piece_length_cannot_be_right_is_refused`,
+`links_that_are_not_usable_magnets_are_refused`,
+`a_tracker_that_never_stops_answering_is_hung_up_on`,
+`a_tracker_cannot_send_an_announce_into_this_network`).
+
+Known limits (the security review of 2026-12-05,
+`docs/engineering/m2/ARCHITECTURE.md` section 11):
+- A peer address that a tracker, the DHT or another peer gives is connected
+  to wherever it is, this Mac and its network included: a BitTorrent
+  handshake and nothing else.
+- While a magnet link is checked, each of up to 128 peers may send up to
+  32 MiB of metadata before it is hashed (librqbit).
+- `distinct_files` runs after the engine has opened the files, and judges
+  each file, not the folders above it. Someone who can already write in the
+  task's folder under `Temp` (the same user) could point a subfolder
+  elsewhere; a torrent cannot, since the engine creates no link.
+
+## I-17 — A stopped torrent is out of the session, and the engine's pause is never used
+librqbit 9.1.0's pause can strand a piece or be lost
+(`docs/engineering/m2/TORRENT_ENGINE_DECISION.md`, section 3.4). Dropping
+`TorrentEngine::download` (Pause, Cancel, Remove, Quit, a change of selection)
+takes the torrent out of the session with its files closed; the data and the
+kept file list stay. The next call adds it again over its data, and every
+piece is hashed before the rest is downloaded. The add runs in a task that is
+never dropped half-way, behind a stop flag read under the same lock as the
+stop, so a stop at any moment either finds the torrent in the session or
+keeps it from being added. A torrent that finished is taken out before its
+task completes: nothing is uploaded unless the user asked for it (I-21).
+The pause that is never used is the pause of a live torrent; a recheck of a
+finished torrent is added paused and never goes live (I-21). librqbit is
+named only inside `src/torrent/`.
+
+## I-18 — A torrent download is a queue task like any other
+There is one task state machine (I-4). A torrent task is a `DownloadTask`
+with `torrent: Some(TorrentSpec)`; the spec (info-hash, magnet link, selected
+files) is in the task's `TaskAdded` line, a later choice of files is a
+`TorrentSelection` line, and whether a finished torrent is shared, with what
+it has uploaded, is a `TorrentSharing` line (all additive, I-6). It is written
+in its own
+`<library>/Temp/<task id>/<name>/` (I-13) and its selected files are moved to
+`<library>/Torrents` when all of them are verified, never over anything
+there; the stubs of the files left out are deleted with the task folder.
+`add_task` refuses a torrent that an unfinished task already holds. Cancel and
+Remove delete the data of an **unfinished** torrent only
+(`DownloadTask::unfinished_torrent`), and only the task's own folder
+under `Temp`, never through a symlink; the files of a finished torrent are
+the user's and no queue action deletes them (the one deletion there is, is
+I-21's). When a torrent's row goes, its kept file list goes too, unless
+another listed task names the same torrent: Cancel or Remove of a second,
+unfinished task of a finished torrent stops only that task's download and
+leaves the finished copy's file list and its sharing. A finished torrent that could
+not be moved stays, complete, in its task folder (a later start does not move
+it: no log line holds its list of selected files).
+
+## I-19 — The watch server gives one file's verified bytes to this Mac, and nothing else to anyone
+Watch while downloading is an HTTP server (`src/stream/`) a media player
+reads from. It is the only thing in Rustloader that serves file contents, so
+its rules are narrow and each has a test
+(`a_player_reads_its_file_while_the_torrent_downloads_and_nobody_else_reads_anything`,
+`a_finished_download_goes_on_playing_from_the_library_and_only_its_own_file`):
+- **Where.** It binds `127.0.0.1` on a port the system picks, only while a
+  session is open, and answers only a request whose `Host` is this Mac's own
+  name with that port (a page that points its own name here is refused).
+- **Who.** Every address carries a session token: 128 random bits, compared
+  in constant time, made for one file of one task. No token, no answer.
+- **What.** A request names no path. The file is the session's: one of the
+  files the task was told to download (`TorrentError::NotSelected`
+  otherwise), by its place in the checked preview (I-16). Whatever follows
+  the token in the address is ignored.
+- **Which bytes.** While the torrent runs, bytes come from
+  `TorrentEngine::stream`, which hands over verified pieces only and waits
+  for the rest. After it finishes they come from the library's file, and only
+  if that is a plain file of the length the torrent gave (not a link, and
+  the file opened is the one that was looked at).
+- **To a player, not a page.** `GET` and `HEAD` only. A request with an
+  `Origin`, or a `Sec-Fetch-Site` other than `none`/`same-origin`, is
+  refused, and no reply carries a CORS header.
+- **Bounded.** Four connections, an 8 KiB request head, a time limit on every
+  read and write.
+- **Closed after use.** A session ends when its download is paused, fails, is
+  cancelled or is removed; a finished one ends ten minutes after the last
+  read. The port closes with the last session.
+A change that adds a second route, a path parameter, a wildcard bind or a
+CORS header breaks this invariant.
+
+Known limits, both on this Mac only: the address with its token is an
+argument of `/usr/bin/open` for a moment, where another account's `ps` can
+read it; and the four connections are counted before the token is read, so a
+local process can keep a player waiting.
+
+## I-20 — Search asks only its sources' own hosts, shows their words as plain text, and starts nothing
+Search (`src/search/`) is the one place Rustloader goes to the network for
+something the user did not paste. Its rules, each with a test:
+- **Whom.** The sources are a fixed list in the code (`search::PROVIDERS`),
+  each with its hosts. `SearchCoordinator` refuses a request that is not
+  https on one of the source's hosts, and fetches through
+  `utils::public_fetch` (public addresses only, no redirect followed, no
+  cookies, no proxy, the `rustloader/<version>` User-Agent, a time and a
+  size limit)
+  (`a_result_is_shown_only_with_links_on_its_sources_own_hosts`,
+  `every_list_is_asked_on_its_projects_own_host`).
+- **When.** Only when the user presses Search or More results; typing asks
+  nothing. The words go only to a source whose `sends_words` says so, and the
+  page says which (`the_feed_is_searched_here_and_gives_each_entry_its_torrent`).
+- **How often.** An answer is kept for the time its provider names and not
+  asked for again; a source's `429` or `Retry-After` stops requests to it
+  until the pause ends (`a_search_reads_the_source_once_and_keeps_the_answer`,
+  `a_source_that_asks_for_a_pause_is_left_alone`).
+- **What is shown.** A result is dropped unless its page and its `.torrent`
+  address are https on the source's hosts, or its magnet link is one
+  `torrent::parse_magnet` accepts. Every text from a source goes through
+  `search::tidy`: no markup, no control or direction-changing characters,
+  bounded length (`text_from_a_source_is_made_plain`).
+- **Nothing starts.** "Add" hands the link to New Download's check, the same
+  path as a pasted link (I-16 for what the torrent holds); the user presses
+  Download. Search never sends `StartTorrent`
+  (`a_results_link_is_one_new_download_reads_as_a_torrent`, and the Search
+  scenario of `tests/gui_headless.rs`).
+- **What is claimed.** A licence shown is the one the source records; the
+  page says so and Rustloader adds no claim of its own.
+A new source needs its terms read and recorded in
+`docs/engineering/m2/SEARCH.md` in the same change. A source that needs a
+key, a login or a scrape of pages meant for people breaks this invariant.
+
+## I-21 — A finished torrent's files are only read; they are shared when asked, and deleted by one confirmed choice
+What Rustloader does with a torrent after it is `Completed` (Recheck, Seed,
+Delete files), each with a test:
+- **Read, never written.** A recheck and a share give the engine
+  `torrent::placed::Placed` in place of its own file storage. It opens what
+  the library holds (a plain file of the torrent's length, not a link, the
+  same inode it looked at), refuses every write, and creates, resizes and
+  removes nothing. The torrent is added wanting no file, so nothing is asked
+  of a peer (`a_finished_torrent_is_checked_where_it_lies_and_nothing_is_written`).
+- **Checked before it is shared.** Every piece is hashed when a share starts,
+  and only pieces that match are uploaded. A file that is missing, another
+  length or another content is not shared, and the row names it. A file whose
+  length or modification time changes while it is shared is not read again
+  and the share ends (`TorrentError::Changed`)
+  (`a_finished_torrent_is_shared_from_the_library_until_it_is_stopped_or_changes`,
+  `a_file_that_changed_after_it_was_opened_is_not_read_again`). A recheck is
+  added paused: it hashes and never goes live.
+- **Only when asked.** Nothing is uploaded after a download finishes unless
+  the user pressed Seed on the row or turned on "Share a torrent when its
+  download finishes" (off by default, `SeedingRules`). The choice and the
+  uploaded total are task state in the event log (`TorrentSharing`); a
+  torrent shared when the app closed is shared again at the next start, and
+  no other finished torrent keeps its row or its file list over a restart
+  (`a_finished_torrent_is_shared_by_the_rules_and_again_after_a_restart`,
+  `a_shared_torrent_keeps_its_row_and_file_list_over_a_restart_and_no_other_does`).
+  Stop seeding, Remove and Delete files take it out of the session.
+- **One owner.** A download owns its torrent: a check or a share is refused
+  while one runs, and a download that starts takes their place. The newer
+  of two checks or shares of one torrent replaces the older.
+- **No new state.** The task stays `Completed` (I-4, I-18). "Seeding" and
+  "Verifying…" on its row come from `BackendEvent::TorrentShare`, not from
+  the queue.
+- **Deleting is one confirmed choice.** "Delete files…" asks, naming how many
+  files and that they can't be brought back; the second press deletes. It is
+  the only place Rustloader deletes a finished download, and it is permanent
+  (nothing goes to the Trash). `library::delete_placed` deletes the files the
+  torrent's own list names and the task downloaded, and nothing else: only
+  directly under a folder named `Torrents`, only plain files, by paths with
+  no `..` (every name is checked before the first file goes) and no link in
+  them (each file, and the folders above it, are looked at just before it is
+  deleted). The kept file list is used only if it is this torrent's
+  (`a_kept_file_list_of_another_torrent_is_not_used`). A folder goes only when that leaves it empty
+  (`deleting_a_torrent_takes_its_own_files_and_nothing_else`,
+  `deleting_a_torrent_follows_no_link_and_leaves_no_other_folder`). Without
+  the kept file list nothing is deleted and the row says to use Finder.
+
+## I-22 — A torrent that comes from outside the window is shown, never started
+A magnet link or `.torrent` file can reach Rustloader without being typed:
+macOS hands one over when a link is clicked in a browser or a file is opened
+from Finder (`utils::opened`, `Message::OpenedBySystem`), the browser
+extension posts one to the bridge, a search result is added (I-20), a copied
+link is offered. Every one of these ends in New Download's field
+(`RustloaderApp::put_in_field`); the download starts only when the user
+presses Download on the card that lists the files. None of them sends
+`StartTorrent`.
+- What is checked without a press of the user's in Rustloader is only what
+  asks nothing of the network, or what the user asked for elsewhere: a
+  `.torrent` file is read (I-16); a link from the paired extension, and a
+  search result the user added, are checked (`check_in_field`).
+- A magnet link macOS hands over waits in the field, with a sentence that
+  says so. Checking a magnet link joins its swarm: its trackers and peers
+  are asked, and learn this Mac's address. Any page or app can hand a link
+  over, so that check is the user's press.
+- `utils::opened` holds text only. It reads, checks and starts nothing; an
+  address over 64 KiB or past the 32nd of one request is dropped. The window
+  takes a magnet link or a `file:` address ending `.torrent` from it and
+  refuses anything else with a sentence, also an http(s) address.
+- The bridge takes a magnet link only if `torrent::parse_magnet` reads it,
+  and writes no cookie file for one; the window deletes a cookie file that
+  came with any torrent address. The extension sends a magnet link alone:
+  no cookies, no page address.
+- The bundle declares the `magnet` scheme and the `.torrent` type as an
+  alternate viewer. Rustloader never makes itself the default app for
+  either: that is the user's choice in the browser or Finder.
+Tests: the handed-over scenarios of `tests/gui_headless.rs`,
+`a_magnet_link_is_taken_without_cookies_and_a_bad_one_is_refused`,
+`addresses_arrive_in_order_and_an_overlong_one_is_dropped`,
+`extension/chrome/target.test.js`, and `tools/local-ci/check-open-handler.sh`
+(real Apple Events to a throwaway bundle; it needs a desktop, so it runs in
+the bundle check and not in `cargo test`). The method is added to winit
+0.29's delegate class by name: a winit upgrade must run that script.
 
 ---
 
