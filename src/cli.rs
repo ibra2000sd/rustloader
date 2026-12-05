@@ -263,6 +263,15 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .target_url()
         .context("no URL provided for CLI download")?
         .to_string();
+    // Torrents need the window: what they hold is shown before anything is
+    // fetched, and the command line has no such step.
+    if crate::gui::app::torrent_source(&url).is_some() {
+        anyhow::bail!(
+            "Magnet links and .torrent files are downloaded in the Rustloader window: open \
+             Rustloader and paste the link, or open the file with it. The command line \
+             downloads web links only."
+        );
+    }
     let options = cli.to_ytdlp_options();
     if cli.experimental_aria2c {
         eprintln!(
@@ -380,6 +389,22 @@ mod tests {
         // Network/site errors still go through the friendly mapper.
         assert!(!is_local_output_error("dns error: failed to resolve host"));
         assert!(!is_local_output_error("HTTP error: 404 Not Found"));
+    }
+
+    #[tokio::test]
+    async fn a_torrent_on_the_command_line_is_sent_to_the_window() {
+        for link in [
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "/tmp/some.torrent",
+            "https://example.org/some.torrent",
+        ] {
+            let cli = Cli::try_parse_from(["rustloader", link]).unwrap();
+            let refused = run(&cli).await.expect_err("not downloaded here");
+            assert!(
+                refused.to_string().contains("Rustloader window"),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ this file **in the same PR** (per `CLAUDE.md`'s operating rules).
 4. Do not mark the change complete until every touched invariant has a
    recorded pass. If one fails, fix it or escalate — don't silently proceed.
 
-## Checklist (I-1 … I-15)
+## Checklist (I-1 … I-22)
 
 ### I-1 — Every external-process call is timeout-bounded and kills on timeout
 **Touches:** any new/modified `Command`, `child.wait()`, or subprocess spawn
@@ -112,6 +112,10 @@ and ffmpeg builds are GPLv3+, so a changed pin of either also needs its source
 archive on the release (`scripts/bundled-tools-source.py`, `RELEASING.md`;
 `check-bundle.sh` fails when the notices don't name the archives) — see
 [`adr/0002-external-subprocess-no-gpl-bundling.md`](../../../docs/ai-os/adr/0002-external-subprocess-no-gpl-bundling.md).
+The build script signs the bundle ad hoc (hardened runtime, no `--deep`)
+after the tools are in place: a new step that changes the bundle goes before
+that one, or `codesign --verify --deep --strict` fails in the script and in
+`check-bundle.sh`.
 
 ### I-10 — CI is the gate, on macOS
 **Touches:** every change.
@@ -170,6 +174,91 @@ recent files: older versions take no lock).
 `utils::platform::mark_downloaded`, or anything that opens a downloaded file.
 **Check:** the mark is set on the file's final path after organizing; run
 `cargo test a_download_is_written_in_temp_and_lands_in_videos` on macOS.
+
+### I-16 — A torrent's metadata is checked before anything is written, and the session gets only what was checked
+**Touches:** `src/torrent/input.rs`, `src/torrent/preview.rs`,
+`TorrentEngine::read`, and anything that hands a torrent, a magnet link or a
+tracker to the session.
+**Check:** `grep -rln "librqbit::" src` lists only files under
+`src/torrent/`; run `cargo test --lib torrent::` (the name, size and tracker
+refusals are `torrent::preview` and `torrent::input` tests, among them
+`a_tracker_on_this_mac_or_its_own_network_is_not_one`). A librqbit upgrade
+keeps the six checks of `patches/librqbit-core`,
+`patches/librqbit-tracker-comms` and `patches/librqbit` (their
+`PATCHED.md`), from upstream or from the patches: run `cargo test --lib --
+a_torrent_whose_piece_length links_that_are_not_usable
+a_tracker_that_never_stops a_tracker_cannot_send
+metadata_a_peer_sends_out_of_turn a_peers_lists_of_other_peers`.
+`SessionOptions` sets no proxy and no bind device (the patched tracker
+client would not use them).
+
+### I-17 — A stopped torrent is out of the session, and the engine's pause is never used
+**Touches:** `src/torrent/engine.rs` (`download`, the add and stop paths).
+**Check:** `grep -rnE "\.pause\(|unpause" src/torrent/` returns nothing; run
+`cargo test --lib a_stop_at_any_moment_of_a_start_holds`.
+
+### I-18 — A torrent download is a queue task like any other
+**Touches:** `DownloadTask::for_torrent`, the queue's torrent branch,
+`torrent/library.rs`, Cancel/Remove of a torrent task.
+**Check:** run `cargo test --lib
+a_torrents_selected_files_land_in_the_library_and_nothing_else_does` and
+`cargo test --lib
+a_paused_torrent_survives_a_restart_and_a_cancelled_one_leaves_nothing` and
+`cargo test --lib
+a_second_task_of_a_finished_torrent_takes_nothing_from_the_first_when_it_goes`.
+No second task state may appear outside `queue/` (the I-4 grep).
+
+### I-19 — The watch server gives one file's verified bytes to this Mac, and nothing else to anyone
+**Touches:** `src/stream/`, `TorrentEngine::stream`, the `WatchTorrentFile`
+command, and anything else that would serve file contents over a socket.
+**Check:** run `cargo test --lib stream::`. `grep -n "bind(" src/stream/mod.rs`
+shows `Ipv4Addr::LOCALHOST` and nothing else; `grep -rni "access-control"
+src/stream/` shows only the two test assertions that no reply carries one. A
+second route, a path read from the request, or a reader that is not
+`TorrentEngine::stream` or the library's own file is a violation.
+
+### I-20 — Search asks only its sources' own hosts, shows their words as plain text, and starts nothing
+**Touches:** `src/search/`, the `Search` command and `SearchAnswered` event,
+the Search page (`gui/views/search_view.rs`, `SearchPage` in `gui/app.rs`),
+and any new source.
+**Check:** run `cargo test --lib search`. `grep -rn "reqwest::\|public_fetch"
+src/search/` shows one fetch, in `coordinator.rs`, through
+`utils::public_fetch`, with `1` as its last argument (no redirect is
+followed). `grep -n "StartTorrent\|StartDownload"
+src/search/ src/gui/views/search_view.rs` shows nothing. A new source has
+its hosts in its `METADATA`, a test that its addresses are on them, and its
+terms recorded in `docs/engineering/m2/SEARCH.md`; one that needs a key, a
+login or a scrape of pages meant for people is a violation.
+
+### I-21 — A finished torrent's files are only read; they are shared when asked, and deleted by one confirmed choice
+**Touches:** `src/torrent/placed.rs`, `TorrentEngine::check`/`seed`/
+`start_placed`, `src/backend/seeding.rs`, `library::delete_placed`, the
+`SeedTorrent`/`StopSeeding`/`RecheckTorrent`/`RemoveTorrentAndData` commands,
+the finished torrent's row and the "Sharing finished torrents" settings.
+**Check:** run `cargo test --lib -- torrent::placed torrent::library
+backend::seeding a_finished_torrent a_shared_torrent`. `grep -n
+"pwrite_all" -A4 src/torrent/placed.rs` still refuses. `grep -rn
+"delete_placed\|remove_file\|remove_dir" src/backend/seeding.rs
+src/torrent/library.rs`: a finished download is deleted only in
+`delete_placed`, reached only from `RemoveTorrentAndData`, which the window
+sends only from the second press (`DeleteTorrentFiles`). `SeedingRules`
+defaults to nothing shared. A new action on a finished torrent keeps the
+task `Completed`.
+
+### I-22 — A torrent that comes from outside the window is shown, never started
+**Touches:** `src/utils/opened.rs`, `Message::OpenedBySystem`, the bridge's
+`/api/v1/download` and `BridgeEvent::Request` handling, the extension's
+`target.js`/`background.js`, the bundle's `CFBundleURLTypes` and
+`CFBundleDocumentTypes` (`scripts/build-macos-app.sh`), and a `winit` upgrade.
+**Check:** `grep -rn "StartTorrent" src/` shows it sent from the Download
+button's path only. `grep -n "OpenedBySystem(address)" -A16 src/gui/app.rs`:
+the magnet branch calls `put_in_field`, never `check_in_field` (a magnet
+link from macOS is not looked up until the user presses Download). Run
+`cargo test --lib -- bridge:: utils::opened`,
+`node --test extension/chrome/target.test.js`, and
+`tools/local-ci/check-open-handler.sh target/debug/rustloader` (needs a
+desktop). `grep -rn "LSSetDefault" src/ scripts/` returns nothing: the app
+never makes itself the default for magnet links or `.torrent` files.
 
 ## Notes on scope
 

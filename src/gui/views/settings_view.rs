@@ -27,6 +27,7 @@ pub struct SettingsProps<'a> {
     pub cookies_from_browser: &'a str,
     pub detected_browsers: &'a [String],
     pub clipboard_monitoring: bool,
+    pub seeding: crate::torrent::SeedingRules,
     pub check_updates_on_launch: bool,
     pub browser_bridge: bool,
     pub bridge_token: Option<&'a str>,
@@ -121,6 +122,26 @@ pub fn settings_view(p: SettingsProps<'_>) -> Element<'static, Message> {
         .center_x()
         .into()
 }
+
+/// "Stop sharing a torrent": how many times its size it uploads first.
+pub const RATIOS: [(&str, Option<f32>); 5] = [
+    ("When I stop it", None),
+    ("After uploading half its size", Some(0.5)),
+    ("After uploading its size once", Some(1.0)),
+    ("After uploading its size twice", Some(2.0)),
+    ("After uploading its size three times", Some(3.0)),
+];
+
+/// "Upload speed": bytes per second for all torrents together.
+pub const UPLOAD_LIMITS: [(&str, Option<u32>); 7] = [
+    ("No limit", None),
+    ("50 KB/s", Some(50 * 1024)),
+    ("100 KB/s", Some(100 * 1024)),
+    ("250 KB/s", Some(250 * 1024)),
+    ("500 KB/s", Some(500 * 1024)),
+    ("1 MB/s", Some(1024 * 1024)),
+    ("5 MB/s", Some(5 * 1024 * 1024)),
+];
 
 /// One group of settings on its own card.
 fn group(content: Column<'static, Message>) -> Element<'static, Message> {
@@ -247,7 +268,68 @@ fn downloads(p: &SettingsProps<'_>) -> Column<'static, Message> {
         note("Applies to the queue when you let go; Save Settings keeps it for next launch."),
     ];
 
-    column![group(location), group(column![limit.spacing(8)])]
+    // Off unless asked for: sharing uploads, and shows this Mac's address
+    // to the peers it uploads to.
+    fn labels<T>(options: &[(&str, T)]) -> Vec<String> {
+        options.iter().map(|(label, _)| label.to_string()).collect()
+    }
+    let ratio = RATIOS.iter().find(|(_, ratio)| *ratio == p.seeding.ratio);
+    let upload = UPLOAD_LIMITS
+        .iter()
+        .find(|(_, limit)| *limit == p.seeding.upload_limit);
+    let choice = |label: &str, list: iced::widget::PickList<'static, _, _, _, _, _>| {
+        row![
+            text(label.to_string())
+                .size(14)
+                .style(iced::theme::Text::Color(theme::fg_2()))
+                .width(Length::Fill),
+            list.text_size(14)
+                .padding([9, 12])
+                .style(theme::pick_list_style()),
+        ]
+        .spacing(12)
+        .align_items(Alignment::Center)
+    };
+    let sharing = column![
+        heading(Icon::Torrent, "Sharing finished torrents"),
+        text(
+            "A torrent's files come from other people's computers. Sharing gives the \
+             files you downloaded to others who ask for them, from where they are in \
+             your library. The peers a shared torrent uploads to can see this Mac's \
+             network address. A finished torrent's row in the Queue starts or stops \
+             its sharing at any time."
+        )
+        .size(13)
+        .style(iced::theme::Text::Color(theme::fg_2())),
+        switch(
+            "Share a torrent when its download finishes",
+            p.seeding.after_download,
+            Message::SeedAfterDownloadToggled,
+        ),
+        choice(
+            "Stop sharing a torrent",
+            pick_list(
+                labels(&RATIOS),
+                ratio.map(|(label, _)| label.to_string()),
+                Message::SeedRatioChanged
+            )
+        ),
+        choice(
+            "Upload speed, all torrents together",
+            pick_list(
+                labels(&UPLOAD_LIMITS),
+                upload.map(|(label, _)| label.to_string()),
+                Message::UploadLimitChanged
+            )
+        ),
+        note("Takes effect immediately; Save Settings keeps it for next launch."),
+    ];
+
+    column![
+        group(location),
+        group(column![limit.spacing(8)]),
+        group(sharing)
+    ]
 }
 
 fn appearance(p: &SettingsProps<'_>) -> Column<'static, Message> {
@@ -421,9 +503,9 @@ fn privacy(p: &SettingsProps<'_>) -> Column<'static, Message> {
     let clipboard = column![
         heading(Icon::Paste, "Copied links"),
         text(
-            "While Rustloader is running, offer to download a web link (http/https) when \
-             you copy one. Nothing downloads automatically, and clipboard contents are never \
-             stored or sent anywhere."
+            "While Rustloader is running, offer to download a web link (http/https) or a \
+             magnet link when you copy one. Nothing downloads automatically, and clipboard \
+             contents are never stored or sent anywhere."
         )
         .size(13)
         .style(iced::theme::Text::Color(theme::fg_2())),

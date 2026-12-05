@@ -19,6 +19,7 @@ use iced::mouse::{self, Cursor};
 use iced::{Application, Event, Pixels, Point, Rectangle, Size, Transformation};
 use iced_runtime::command::Action;
 use iced_runtime::user_interface::{Cache, UserInterface};
+use rustloader::bridge::{BridgeEvent, BridgeRequest};
 use rustloader::gui::{Message, RustloaderApp};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -398,6 +399,24 @@ impl Harness {
     fn click(&mut self, label: &str) {
         let bounds = self.find(label);
         self.click_at(bounds.center());
+    }
+
+    /// Click the `label` nearest in height to the text `title`: a button
+    /// beside a card's title, wherever the card centres it.
+    fn click_beside(&mut self, title: &str, label: &str) {
+        let at = self.find(title).center().y;
+        let target = self
+            .texts()
+            .into_iter()
+            .filter(|(text, _)| text == label)
+            .min_by(|a, b| {
+                (a.1.center().y - at)
+                    .abs()
+                    .total_cmp(&(b.1.center().y - at).abs())
+            })
+            .unwrap_or_else(|| panic!("no {label:?} beside {title:?}"))
+            .1;
+        self.click_at(target.center());
     }
 
     /// Press at `from`, move to `to` in steps, release there.
@@ -803,11 +822,173 @@ fn download_link(h: &mut Harness, url: &str) {
     h.key(Key::Named(Named::Enter), Some("\r"));
 }
 
+/// Every file under `dir` with its length and the time it was last written.
+fn listing(dir: &std::path::Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("a folder").flatten() {
+            let meta = entry.metadata().expect("metadata");
+            if meta.is_dir() {
+                folders.push(entry.path());
+            } else {
+                let written = meta.modified().expect("a time");
+                found.push((entry.path(), meta.len(), written));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The files of the torrent the scenarios download, and their sizes.
+const SWARM_FILES: [(&str, usize); 4] = [
+    ("film/part one.bin", 300_000),
+    ("film/part two.bin", 200_000),
+    ("notes.txt", 20_000),
+    ("extras/big.mp4", 4_000_000),
+];
+
+/// A torrent seeded from this Mac, at `port`: the only peer the app's
+/// torrents get (`RUSTLOADER_TORRENT_PEERS`). It uploads slowly enough for
+/// the big file to be caught mid-download. At 150 kB/s the scenario reached
+/// the swap of its files with 20 seconds of the file left; at 400 kB/s it
+/// had 3 left in a run that passed, and in another the file finished first
+/// and the swap was refused.
+struct Swarm {
+    _session: Arc<librqbit::Session>,
+    files: PathBuf,
+    torrent_file: PathBuf,
+    magnet: String,
+    /// The place of `extras/big.mp4` in the torrent.
+    big: usize,
+}
+
+impl Swarm {
+    async fn new(root: &Path, port: u16) -> Self {
+        use librqbit::{
+            create_torrent, limits::LimitsConfig, spawn_utils::BlockingSpawner, AddTorrent,
+            AddTorrentOptions, CreateTorrentOptions, ListenerMode, ListenerOptions, Session,
+            SessionOptions,
+        };
+        let files = root.join("seed");
+        for (salt, (name, len)) in SWARM_FILES.iter().enumerate() {
+            let path = files.join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            let bytes: Vec<u8> = (0..*len)
+                .map(|i| (i * 31 + i / 251 + salt * 7) as u8)
+                .collect();
+            std::fs::write(path, bytes).expect("write");
+        }
+        let created = create_torrent(
+            &files,
+            CreateTorrentOptions {
+                name: Some("Open Movie"),
+                piece_length: Some(16384),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(1),
+        )
+        .await
+        .expect("create torrent");
+        let torrent = created.as_bytes().expect("bytes").to_vec();
+        let big = rustloader::torrent::TorrentEngine::inspect(&torrent)
+            .expect("the torrent reads")
+            .files
+            .iter()
+            .find(|file| file.path == "extras/big.mp4")
+            .expect("the big file")
+            .index;
+        let torrent_file = root.join("open-movie.torrent");
+        std::fs::write(&torrent_file, &torrent).expect("write");
+        let session = Session::new_with_opts(
+            files.clone(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                persistence: None,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: (std::net::Ipv4Addr::LOCALHOST, port).into(),
+                    ..Default::default()
+                }),
+                ratelimits: LimitsConfig {
+                    upload_bps: std::num::NonZeroU32::new(150_000),
+                    download_bps: None,
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed session");
+        let seeding = session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    output_folder: Some(files.to_str().expect("utf-8").to_string()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("seed add")
+            .into_handle()
+            .expect("seed handle");
+        seeding.wait_until_initialized().await.expect("seed check");
+        assert!(seeding.stats().finished, "the seed has every piece");
+        Self {
+            _session: session,
+            files,
+            torrent_file,
+            magnet: created.as_magnet().to_string(),
+            big,
+        }
+    }
+
+    /// `name` under `folder` is the seed's file, whole.
+    fn same(&self, folder: &Path, name: &str) -> bool {
+        std::fs::read(folder.join(name)).ok() == std::fs::read(self.files.join(name)).ok()
+    }
+}
+
 #[test]
 fn gui_scenarios() {
     // Before any thread exists: the app's data folder and Downloads follow $HOME.
     let home = tempfile::tempdir().expect("temp home");
     std::env::set_var("HOME", home.path());
+    // The app's torrents get one peer, on this Mac, and no public network.
+    let swarm_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|free| free.local_addr())
+        .expect("a free port")
+        .port();
+    std::env::set_var(
+        "RUSTLOADER_TORRENT_PEERS",
+        format!("127.0.0.1:{swarm_port}"),
+    );
+    // Watch hands its address to this in place of a media player: it reads
+    // the start of the film, as a player would.
+    let player = home.path().join("player.sh");
+    let watched = home.path().join("watched.bin");
+    std::fs::write(
+        &player,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/curl -s -r 0-65535 -o '{}' \"$1\"\n",
+            watched.display()
+        ),
+    )
+    .expect("write the player");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755))
+            .expect("make it runnable");
+    }
+    std::env::set_var("RUSTLOADER_WATCH_WITH", &player);
+    // Search reads its sources' answers from this folder, one file per
+    // host, and nothing from the network.
+    let answers = home.path().join("answers");
+    std::fs::create_dir_all(&answers).expect("answers folder");
+    std::env::set_var("RUSTLOADER_SEARCH_ANSWERS", &answers);
     for var in ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_DOWNLOAD_DIR"] {
         std::env::remove_var(var);
     }
@@ -850,6 +1031,9 @@ fn gui_scenarios() {
     let shots = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gui-headless");
     let _ = std::fs::remove_dir_all(&shots);
     std::fs::create_dir_all(&shots).expect("screenshot folder");
+
+    let swarm_rt = tokio::runtime::Runtime::new().expect("swarm runtime");
+    let swarm = swarm_rt.block_on(Swarm::new(home.path(), swarm_port));
 
     let mut h = Harness::new(shots.clone());
     h.settle(Duration::from_millis(300), Duration::from_secs(5));
@@ -983,29 +1167,327 @@ fn gui_scenarios() {
     h.size = WINDOW;
     h.click("Clear");
 
-    // A torrent link gets an honest summary and nothing to start.
+    // A link that only looks like a torrent says why it isn't one.
     h.click(URL_FIELD);
-    h.type_text(
-        "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=Example+Image&tr=udp%3A%2F%2Ft.example%3A80",
-    );
+    h.type_text("magnet:?xt=urn:btih:nothex&dn=Example");
     h.key(Key::Named(Named::Enter), Some("\r"));
-    h.wait_until("the torrent card", Duration::from_secs(5), |h| {
-        h.shows("can't download torrents")
+    h.wait_until("the refusal", Duration::from_secs(5), |h| {
+        h.shows("Couldn't add this torrent")
+    });
+    assert!(h.shows("isn't a magnet link Rustloader can read"));
+    h.shot("01g-torrent-refused");
+    h.click("Clear");
+
+    // A .torrent file: what it holds is shown before anything is fetched,
+    // and only the ticked files are.
+    let library = home.path().join("Downloads/Rustloader/Torrents");
+    check_link(&mut h, &swarm.torrent_file.to_string_lossy());
+    assert!(
+        h.shows("Open Movie") && h.shows_exact("Public") && h.shows_exact("4 files"),
+        "the torrent's name, kind and file count are shown"
+    );
+    assert!(h.shows("4 of 4 files · 4.3 MB of 4.3 MB"));
+    assert!(h.shows("Info-hash ") && h.shows_exact("0 trackers"));
+    h.click("extras");
+    assert!(h.shows("3 of 4 files · 508 KB of 4.3 MB"), "a folder's box");
+    h.click("notes.txt");
+    assert!(h.shows("2 of 4 files · 488 KB of 4.3 MB"), "a file's box");
+    h.shot("01h-torrent-card");
+    let over = h.overlapping();
+    assert!(over.is_empty(), "text drawn over text: {over:?}");
+    h.click("Select none");
+    h.click("Download");
+    assert!(
+        h.shows("Pick at least one file of this torrent"),
+        "nothing ticked starts nothing"
+    );
+    h.click("film");
+    assert!(h.shows("2 of 4 files · 488 KB of 4.3 MB"));
+    assert!(!library.exists(), "nothing was fetched for the preview");
+    h.click("Download");
+    let film = library.join("Open Movie");
+    h.wait_until("the ticked files", Duration::from_secs(60), |_| {
+        swarm.same(&film, "film/part one.bin") && swarm.same(&film, "film/part two.bin")
     });
     assert!(
-        h.shows("Example Image") && h.shows("0123456789ab") && h.shows("1 tracker"),
-        "the torrent's name, hash and trackers are shown"
+        !film.join("notes.txt").exists() && !film.join("extras").exists(),
+        "files that were left out"
     );
-    let pressed = |h: &Harness| {
-        h.seen
-            .iter()
-            .filter(|m| *m == "DownloadButtonPressed")
-            .count()
-    };
-    let before = pressed(&h);
+    let before = listing(&film);
+    h.click("Queue");
+    h.wait_until("the finished row", Duration::from_secs(10), |h| {
+        h.shows_exact("Completed")
+    });
+    // The size follows the status by one event.
+    h.wait_until(
+        "the size of what was fetched",
+        Duration::from_secs(10),
+        |h| h.shows_exact("0.5 MB"),
+    );
+    h.shot("01i-torrent-done");
+
+    // Finished, nothing of it is shared until asked. A check reads its two
+    // files where they are; sharing shows on the row, outlasts Clear
+    // Completed, and stops when told.
+    assert!(h.shows("Not shared with other peers"));
+    h.click_in_row("Open Movie", "Recheck");
+    h.wait_until("the check", Duration::from_secs(30), |h| {
+        h.shows("Checked: all 2 files are as downloaded")
+    });
+    h.click_in_row("Open Movie", "Seed");
+    h.wait_until("sharing", Duration::from_secs(30), |h| {
+        h.shows_exact("Seeding") && h.shows(" uploaded · ratio 0.00")
+    });
+    h.shot("01i-torrent-seeding");
+    let over = h.overlapping();
+    assert!(over.is_empty(), "text drawn over text: {over:?}");
+    h.click("Clear Completed");
+    assert!(
+        h.shows_exact("Seeding"),
+        "a shared torrent is not done with"
+    );
+    h.click_in_row("Open Movie", "Stop seeding");
+    h.wait_until("the stop", Duration::from_secs(10), |h| {
+        h.shows_exact("Completed") && h.shows("Not shared with other peers")
+    });
+    // Deleting its files asks first, and "Keep them" deletes nothing.
+    h.click_in_row("Open Movie", "Delete files…");
+    assert!(h.shows("Delete the 2 files this torrent downloaded from this Mac?"));
+    h.shot("01i-torrent-delete-question");
+    let over = h.overlapping();
+    assert!(over.is_empty(), "text drawn over text: {over:?}");
+    h.click_in_row("Open Movie", "Keep them");
+    assert!(!h.shows("Delete the 2 files") && swarm.same(&film, "film/part one.bin"));
+    assert_eq!(listing(&film), before, "a check and sharing wrote nothing");
+    h.click_in_row("Open Movie", "Remove");
+    assert!(
+        swarm.same(&film, "film/part one.bin"),
+        "removing the row keeps the files"
+    );
+
+    // What macOS and the browser hand over is shown and never started: a
+    // .torrent file opened from Finder (AppKit gives its `file:` address),
+    // a magnet link from the browser extension. Each brings New Download
+    // forward with the torrent's card.
+    let from_finder = reqwest::Url::from_file_path(&swarm.torrent_file).expect("an address");
+    h.handle(Message::OpenedBySystem(from_finder.to_string()));
+    h.wait_until("the opened file's card", Duration::from_secs(20), |h| {
+        h.shows("4 of 4 files · 4.3 MB of 4.3 MB")
+    });
+    h.click("Clear");
+    let cookies = home.path().join("sent-with-a-magnet.txt");
+    std::fs::write(&cookies, "cookies").expect("write");
+    h.handle(Message::BridgeEventReceived(BridgeEvent::Request(
+        BridgeRequest {
+            url: swarm.magnet.clone(),
+            cookies_file: Some(cookies.clone()),
+            quality: None,
+            output_format: None,
+        },
+    )));
+    assert!(!cookies.exists(), "cookies sent with a magnet link go");
+    h.wait_until("the browser's link's card", Duration::from_secs(30), |h| {
+        h.shows("4 of 4 files · 4.3 MB of 4.3 MB")
+    });
+    // A magnet link macOS hands over (a click in any browser or app) waits
+    // in the field: a check joins its swarm, so it runs when the user asks.
+    h.click("Clear");
+    h.handle(Message::OpenedBySystem(swarm.magnet.clone()));
+    assert!(h.shows("A magnet link was opened with Rustloader. Press Download to check it"));
+    assert!(
+        !h.shows("Checking…") && !h.shows("4 of 4 files · 4.3 MB of 4.3 MB"),
+        "a handed-over link was looked up unasked"
+    );
     h.click("Download");
-    assert_eq!(pressed(&h), before, "Download is live for a torrent");
-    h.shot("01g-torrent");
+    h.wait_until(
+        "the handed-over link's card",
+        Duration::from_secs(30),
+        |h| h.shows("4 of 4 files · 4.3 MB of 4.3 MB"),
+    );
+    h.handle(Message::OpenedBySystem("file:///etc/hosts".to_string()));
+    assert!(h.shows("Rustloader opens magnet links and .torrent files"));
+    h.click("Clear");
+    h.click("Queue");
+    assert!(!h.shows("Open Movie"), "nothing was started");
+
+    // A magnet link: its file list comes from a peer, and the file it
+    // names (BEP 53) is the one ticked. The big file is paused and resumed,
+    // then swapped for a small one while it runs.
+    // (The empty Queue page offers New Download too: this is the sidebar's.)
+    h.click_in_row("Rustloader", "New Download");
+    check_link(&mut h, &format!("{}&so={}", swarm.magnet, swarm.big));
+    assert!(
+        h.shows("1 of 4 files · 3.8 MB of 4.3 MB"),
+        "the link's own choice of files"
+    );
+    h.click("Download");
+    h.wait_until("the start", Duration::from_secs(10), |h| {
+        h.shows("Added to queue")
+    });
+    h.click("Queue");
+    h.wait_until("a connected peer", Duration::from_secs(30), |h| {
+        h.shows("1 of 1 peer connected")
+    });
+    // Watched while it downloads: the player is handed an address on this
+    // Mac and reads the film's own bytes from it, long before the file is whole.
+    h.click_in_row("Open Movie", "Watch");
+    let start = std::fs::read(swarm.files.join("extras/big.mp4")).expect("the seed's file");
+    h.wait_until("the player's read", Duration::from_secs(30), |_| {
+        std::fs::read(&watched).is_ok_and(|read| read == start[..65536])
+    });
+    assert!(
+        h.shows("1 of 1 peer connected") && !h.shows_exact("Completed"),
+        "played before the download ended"
+    );
+    h.shot("01i-torrent-watch");
+    h.click_in_row("Open Movie", "Pause");
+    h.wait_until("the pause", Duration::from_secs(10), |h| {
+        h.shows_exact("Paused")
+    });
+    assert!(!h.shows_exact("Watch"), "nothing to watch while paused");
+    h.click_in_row("Open Movie", "Resume");
+    h.wait_until("the resumed download", Duration::from_secs(30), |h| {
+        h.shows("1 of 1 peer connected")
+    });
+    h.click_in_row("Open Movie", "Files");
+    h.wait_until("the row's files", Duration::from_secs(10), |h| {
+        h.shows("1 of 4 files · 3.8 MB of 4.3 MB")
+    });
+    h.click("big.mp4");
+    h.click("notes.txt");
+    assert!(h.shows("1 of 4 files · 19.5 KB of 4.3 MB"));
+    h.shot("01j-torrent-row-files");
+    let over = h.overlapping();
+    assert!(over.is_empty(), "text drawn over text: {over:?}");
+    h.click("Apply");
+    let second = library.join("Open Movie (2)");
+    h.wait_until("the file chosen instead", Duration::from_secs(60), |_| {
+        swarm.same(&second, "notes.txt")
+    });
+    assert!(!second.join("extras").exists(), "the file that was dropped");
+    assert!(
+        swarm.same(&film, "film/part two.bin"),
+        "the first torrent's files, untouched"
+    );
+    h.wait_until("the finished row", Duration::from_secs(10), |h| {
+        h.shows_exact("Completed")
+    });
+    // Removed with its data, after the question: its one file and the
+    // folder made for it go, and the other torrent's files are not touched.
+    h.click_in_row("Open Movie", "Delete files…");
+    assert!(h.shows("Delete the file this torrent downloaded from this Mac? It can't"));
+    h.click_in_row("Open Movie", "Delete files");
+    h.wait_until("the deletion", Duration::from_secs(10), |h| {
+        h.shows("Removed the torrent and deleted 1 file") && !h.shows_exact("Completed")
+    });
+    assert!(!second.exists(), "the folder it left empty");
+    assert!(
+        swarm.same(&film, "film/part two.bin"),
+        "the first torrent's files, untouched"
+    );
+    h.click_in_row("Rustloader", "New Download");
+
+    // Search: each source's results under its own name, a source that can't
+    // be read saying so, and "Add" taking a result to New Download, where
+    // its files are shown and nothing is fetched until Download.
+    // Two items of the Internet Archive's answer on 2026-12-04, shortened.
+    std::fs::write(
+        answers.join("archive.org"),
+        serde_json::json!({"response": {"numFound": 2, "start": 0, "docs": [
+            {"creator": "Handy (Jam) Organization", "date": "1950-01-01T00:00:00Z",
+             "description": "Travelogue, made for theatrical showing, promoting tourism in Arizona.",
+             "identifier": "RoadstoR1950_2", "item_size": 227880647,
+             "licenseurl": "http://creativecommons.org/licenses/publicdomain/",
+             "mediatype": "movies",
+             "title": "Roads to Romance: The Santa Cruz Trail and Land of the Giant Cactus"},
+            {"creator": "Carlton Mackey",
+             "description": "A philm that combines <b>spoken word</b> poetry and vintage film.",
+             "identifier": "Revolution-weAreAllWheels", "item_size": 209188937,
+             "licenseurl": "http://creativecommons.org/licenses/by-nc-nd/3.0/us/",
+             "mediatype": "movies", "title": "Revolution-We Are All Wheels"},
+        ]}})
+        .to_string(),
+    )
+    .expect("the Archive's answer");
+    // Arch Linux's list, in its own shape: the release on the mirrors is the
+    // torrent seeded above; the older one is listed but no longer kept.
+    std::fs::write(
+        answers.join("archlinux.org"),
+        serde_json::json!({"version": 1, "latest_version": "2026.12.01", "releases": [
+            {"release_date": "2026-12-01", "version": "2026.12.01", "available": true,
+             "magnet_uri": swarm.magnet,
+             "torrent": {"file_name": "archlinux-2026.12.01-x86_64.iso", "file_length": 4520000}},
+            {"release_date": "2024-01-01", "version": "2024.01.01", "available": false,
+             "magnet_uri": "magnet:?xt=urn:btih:0000000000000000000000000000000000000001",
+             "torrent": {"file_name": "archlinux-2024.01.01-x86_64.iso", "file_length": 1}},
+        ]})
+        .to_string(),
+    )
+    .expect("Arch's list");
+    h.click("Search");
+    assert!(
+        h.shows("A search sends your words to it.")
+            && h.shows("Its list is fetched and searched on this Mac; your words are not sent."),
+        "each source says what a search tells it"
+    );
+    h.shot("01k-search");
+    const SEARCH_FIELD: &str = "A film, a dataset, a Linux release…";
+    h.click(SEARCH_FIELD);
+    h.key(Key::Named(Named::Enter), Some("\r"));
+    assert!(
+        h.shows("Type a word to look for"),
+        "no search without a word"
+    );
+    h.type_text("archlinux");
+    h.key(Key::Named(Named::Enter), Some("\r"));
+    h.wait_until("the three answers", Duration::from_secs(10), |h| {
+        !h.shows_exact("Searching…")
+    });
+    assert!(
+        h.shows_exact("Roads to Romance: The Santa Cruz Trail and Land of the Giant Cactus")
+            && h.shows("1950 · Handy (Jam) Organization · Public domain")
+            && h.shows("Carlton Mackey · CC BY-NC-ND 3.0"),
+        "the Archive's items, each with the licence it declares"
+    );
+    assert!(
+        h.shows("A philm that combines spoken word poetry"),
+        "a description is shown as plain text"
+    );
+    assert!(
+        h.shows("Couldn't search Academic Torrents: it could not be reached"),
+        "a source that gave no answer says so"
+    );
+    h.shot("01k-search-results");
+    for size in [Size::new(1440.0, 900.0), Size::new(1280.0, 800.0), WINDOW] {
+        h.size = size;
+        let out = h.overflowing(&[]);
+        assert!(out.is_empty(), "text past the window at {size:?}: {out:?}");
+        let over = h.overlapping();
+        assert!(over.is_empty(), "text over text at {size:?}: {over:?}");
+    }
+    // The last source is below the fold of the smallest window. Arch's list
+    // was read although the other projects' lists were away.
+    h.scroll_down(Point::new(560.0, 400.0));
+    assert!(
+        h.shows_exact("archlinux-2026.12.01-x86_64.iso")
+            && h.shows("2026-12-01 · Arch Linux")
+            && !h.shows("archlinux-2024.01.01"),
+        "the release still on the mirrors, and only it"
+    );
+    h.shot("01k-search-results-end");
+    h.click_beside("archlinux-2026.12.01-x86_64.iso", "Add");
+    h.wait_until("the result's files", Duration::from_secs(20), |h| {
+        h.shows("Save to")
+    });
+    assert!(
+        h.shows("Open Movie") && h.shows("4 of 4 files · 4.3 MB of 4.3 MB"),
+        "the result is checked on New Download like a pasted link"
+    );
+    assert!(
+        !library.join("Open Movie (3)").exists(),
+        "adding a result fetched nothing"
+    );
+    h.shot("01l-search-added");
     h.click("Clear");
 
     // UI-05: Enter in the URL field starts the download.
@@ -1201,6 +1683,28 @@ fn gui_scenarios() {
         String::from_utf8_lossy(&log.lock().unwrap()).contains("max_concurrent=1")
     });
     h.shot("06-slider-1");
+
+    // Sharing finished torrents: off until asked for, and a switch applies
+    // at once.
+    let pane = Point::new(560.0, 400.0);
+    h.scroll_down(pane);
+    h.scroll_down(pane);
+    assert!(h.shows_exact("Sharing finished torrents"));
+    assert!(h.shows_exact("When I stop it") && h.shows_exact("No limit"));
+    h.shot("06b-settings-sharing");
+    let over = h.overlapping();
+    assert!(over.is_empty(), "text drawn over text: {over:?}");
+    const SHARE: &str = "Share a torrent when its download finishes";
+    h.click(SHARE);
+    assert!(h.seen.iter().any(|m| m == "SeedAfterDownloadToggled(true)"));
+    h.click(SHARE);
+    assert!(h
+        .seen
+        .iter()
+        .any(|m| m == "SeedAfterDownloadToggled(false)"));
+    h.scroll_up(pane);
+    h.scroll_up(pane);
+    h.scroll_up(pane);
 
     // Two slow downloads: with limit 1 the second waits; raising the limit
     // starts it while the first is still running, without a restart.

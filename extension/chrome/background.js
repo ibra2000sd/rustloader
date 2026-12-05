@@ -3,11 +3,15 @@
 //
 // One context-menu item on pages, links, and media elements: gather the
 // target URL plus the page's cookies and hand them to the running Rustloader
-// app via the loopback bridge. Importing sniffer.js registers the
+// app via the loopback bridge. A magnet link goes alone, with no cookies and
+// no page address; the app looks the link up at once, shows the torrent and
+// downloads nothing until the user presses Download there. Importing
+// sniffer.js registers the
 // observe-only webRequest media sniffer (per-tab detected list + badge).
 
 import { sendDownload } from "./bridge-client.js";
 import { collectCookies } from "./cookies.js";
+import { target } from "./target.js";
 import "./sniffer.js";
 // Gated overlay prototype (OFF by default) — registers/serves the in-page
 // overlay only while the options-page toggle is on. Removing this import
@@ -31,20 +35,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   // A right-clicked media element downloads its source; a link, its target;
   // anywhere else, the page.
-  const url = info.srcUrl || info.linkUrl || info.pageUrl || tab?.url;
-  if (!url || !/^https?:\/\//i.test(url)) {
+  const picked = target(info, tab);
+  if (!picked) {
     await flashBadge("!", "#c0392b", tab?.id);
     return;
   }
 
-  const pageUrl = info.pageUrl || tab?.url || url;
-  const cookies = await collectCookies(pageUrl);
+  const { url } = picked;
+  let payload = { url };
+  if (!picked.magnet) {
+    const pageUrl = info.pageUrl || tab?.url || url;
+    payload = { url, page_url: pageUrl, cookies: await collectCookies(pageUrl) };
+  }
 
-  const result = await sendDownload({
-    url,
-    page_url: pageUrl,
-    cookies,
-  });
+  const result = await sendDownload(payload);
 
   if (result.ok) {
     await flashBadge("✓", "#2e7d32", tab?.id);

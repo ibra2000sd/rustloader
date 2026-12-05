@@ -52,6 +52,7 @@ pub enum Icon {
     Sun,
     Moon,
     Sparkles,
+    Search,
 }
 
 impl Icon {
@@ -108,6 +109,7 @@ impl Icon {
             Icon::Sun => ui!("sun"),
             Icon::Moon => ui!("moon"),
             Icon::Sparkles => ui!("sparkles"),
+            Icon::Search => ui!("search"),
         }
     }
 }

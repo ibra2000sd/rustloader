@@ -12,12 +12,13 @@ use crate::downloader::merger::merging_temp_path;
 use crate::downloader::resume_guard::{remove_sidecar, sidecar_path};
 use crate::downloader::{DownloadEngine, DownloadProgress, PageFallback};
 use crate::extractor::{Format, VideoInfo};
+use crate::torrent::{TorrentEngine, TorrentPreview, TorrentSpec};
 use crate::utils::error::RustloaderError;
 use crate::utils::OutputFormat;
 use crate::utils::{ContentType, FileOrganizer, MetadataManager, VideoMetadata};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -38,6 +39,9 @@ pub struct QueueManager {
     file_organizer: Arc<FileOrganizer>,
     metadata_manager: Arc<MetadataManager>,
     event_log: Arc<EventLog>,
+    /// The torrent session, where there is one: a torrent task fails
+    /// without it.
+    torrents: Option<Arc<TorrentEngine>>,
 }
 
 /// The most segments a download is split into: the GUI sliders' upper bound.
@@ -59,6 +63,10 @@ pub struct DownloadTask {
     /// (and any retry/resume of it) runs on an insecure-TLS engine copy.
     /// Never a global default; bridge requests never set it.
     pub insecure_tls: bool,
+    /// The torrent this task downloads; `None` for every other download.
+    /// `output_path` is then the torrent's own folder while it downloads,
+    /// and where its files were put once it has finished.
+    pub torrent: Option<TorrentSpec>,
 }
 
 /// Task status
@@ -102,7 +110,14 @@ impl QueueManager {
             file_organizer: Arc::new(file_organizer),
             metadata_manager: Arc::new(metadata_manager),
             event_log,
+            torrents: None,
         }
+    }
+
+    /// The same manager, with the session its torrent tasks download in.
+    pub fn with_torrents(mut self, torrents: Arc<TorrentEngine>) -> Self {
+        self.torrents = Some(torrents);
+        self
     }
 
     /// New limits from the GUI (UI-02). They govern downloads that start from
@@ -170,7 +185,11 @@ impl QueueManager {
             queue
                 .iter()
                 .filter(|task| {
+                    // shortcut: a finished torrent that could not be moved
+                    // stays in its temporary folder; moving it later needs
+                    // its list of selected files, which no log line holds.
                     task.status == TaskStatus::Completed
+                        && task.torrent.is_none()
                         && crate::utils::staged_library_root(&task.output_path, &task.id).is_some()
                 })
                 .cloned()
@@ -237,6 +256,7 @@ impl QueueManager {
                     timestamp,
                     output_format,
                     insecure_tls,
+                    torrent,
                 } => {
                     // Create task with fully restored format
                     tasks.insert(
@@ -251,6 +271,7 @@ impl QueueManager {
                             added_at: timestamp,
                             output_format,
                             insecure_tls,
+                            torrent,
                         },
                     );
                 }
@@ -290,6 +311,24 @@ impl QueueManager {
                 QueueEvent::TaskRemoved { task_id, .. } => {
                     tasks.remove(&task_id);
                 }
+                QueueEvent::TorrentSelection {
+                    task_id, selected, ..
+                } => {
+                    if let Some(spec) = tasks.get_mut(&task_id).and_then(|t| t.torrent.as_mut()) {
+                        spec.selected = Some(selected);
+                    }
+                }
+                QueueEvent::TorrentSharing {
+                    task_id,
+                    seeding,
+                    uploaded,
+                    ..
+                } => {
+                    if let Some(spec) = tasks.get_mut(&task_id).and_then(|t| t.torrent.as_mut()) {
+                        spec.seeding = seeding;
+                        spec.uploaded = uploaded;
+                    }
+                }
             }
         }
 
@@ -312,6 +351,18 @@ impl QueueManager {
         }
 
         info!("Rehydration complete. Loaded {} tasks.", queue.len());
+        let in_use: HashSet<String> = queue
+            .iter()
+            .filter_map(|task| task.kept_torrent())
+            .map(str::to_string)
+            .collect();
+        drop(queue);
+        // What a preview that was never started left behind, and the file
+        // lists of finished torrents that are not shared: their rows are
+        // not shown again.
+        if let Some(torrents) = &self.torrents {
+            torrents.sweep(&in_use).await;
+        }
         Ok(())
     }
 
@@ -320,6 +371,21 @@ impl QueueManager {
         let task_id = task.id.clone();
 
         debug!("📥 [QUEUE] add_task called for: {}", task_id);
+
+        // One unfinished task a torrent: two would write the same pieces
+        // into two folders, and the session holds a torrent once.
+        if let Some(spec) = &task.torrent {
+            let queue = self.queue.lock().await;
+            let queued = queue
+                .iter()
+                .any(|other| other.unfinished_torrent() == Some(spec.info_hash.as_str()));
+            if queued {
+                return Err(RustloaderError::OperationFailed(
+                    "This torrent is already in the queue".to_string(),
+                )
+                .into());
+            }
+        }
 
         // Capture fields for logging
         let log_video_info = task.video_info.clone();
@@ -347,6 +413,7 @@ impl QueueManager {
                 timestamp: Utc::now(),
                 output_format: task_output_format,
                 insecure_tls: task_insecure_tls,
+                torrent: task.torrent.clone(),
             })
             .await
         {
@@ -516,6 +583,10 @@ impl QueueManager {
 
         if let Some(task) = task_opt {
             let was_downloading = task.status == TaskStatus::Downloading;
+            // Asked before the status changes: a finished torrent's files
+            // are the user's, and are not touched below.
+            let torrent = task.unfinished_torrent().map(str::to_string);
+            let is_torrent = task.torrent.is_some();
             task.status = TaskStatus::Cancelled;
             let output_path = task.output_path.clone();
 
@@ -543,8 +614,11 @@ impl QueueManager {
             // cross-session resume keeps working.
             drop(queue);
             Self::wait_stopped(stopping).await;
-            Self::cleanup_task_artifacts(&output_path).await;
-            Self::clear_task_temp_dir(&output_path, task_id).await;
+            self.drop_torrent(torrent, &output_path, task_id).await;
+            if !is_torrent {
+                Self::cleanup_task_artifacts(&output_path).await;
+                Self::clear_task_temp_dir(&output_path, task_id).await;
+            }
 
             info!("Cancelled task {}", task_id);
             return Ok(());
@@ -572,13 +646,34 @@ impl QueueManager {
 
     /// Clear completed tasks
     pub async fn clear_completed(&self) -> Result<()> {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|task| task.status != TaskStatus::Completed);
+        let mut torrents = Vec::new();
+        {
+            let mut queue = self.queue.lock().await;
+            queue.retain(|task| {
+                // A finished torrent that is shared is not done with.
+                let shared = task.torrent.as_ref().is_some_and(|spec| spec.seeding);
+                let clear = task.status == TaskStatus::Completed && !shared;
+                if let (true, Some(spec)) = (clear, &task.torrent) {
+                    torrents.push((task.id.clone(), spec.info_hash.clone()));
+                }
+                !clear
+            });
 
-        let mut active = self.active_downloads.lock().await;
-        active.retain(|_, handle| handle.task.status != TaskStatus::Completed);
+            let mut active = self.active_downloads.lock().await;
+            active.retain(|_, handle| handle.task.status != TaskStatus::Completed);
+        }
 
         info!("Cleared completed tasks from queue and active downloads");
+        for (task_id, info_hash) in torrents {
+            let _ = self
+                .event_log
+                .log(QueueEvent::TaskRemoved {
+                    task_id,
+                    timestamp: Utc::now(),
+                })
+                .await;
+            self.forget_finished(&info_hash).await;
+        }
         Ok(())
     }
 
@@ -615,14 +710,11 @@ impl QueueManager {
     /// Remove a specific task (for Remove button on individual tasks)
     pub async fn remove_task(&self, task_id: &str) -> Result<()> {
         // Remove from queue, capturing the output path for artifact cleanup
-        let output_path = {
+        let removed = {
             let mut queue = self.queue.lock().await;
-            let output_path = queue
-                .iter()
-                .find(|task| task.id == task_id)
-                .map(|task| task.output_path.clone());
+            let removed = queue.iter().find(|task| task.id == task_id).cloned();
             queue.retain(|task| task.id != task_id);
-            output_path
+            removed
         };
 
         // Remove from active downloads, stopping the download the way
@@ -661,12 +753,140 @@ impl QueueManager {
         // Orphan hygiene: drop the removed task's `.partN` files and resume
         // sidecar. A no-op for completed tasks (the engine already cleaned
         // both at merge time) and for tasks not found in the queue.
-        if let Some(output_path) = output_path {
-            Self::cleanup_task_artifacts(&output_path).await;
-            Self::clear_task_temp_dir(&output_path, task_id).await;
+        match removed {
+            Some(task) if task.torrent.is_some() => {
+                let torrent = task.unfinished_torrent().map(str::to_string);
+                self.drop_torrent(torrent, &task.output_path, task_id).await;
+                if let (TaskStatus::Completed, Some(spec)) = (&task.status, &task.torrent) {
+                    self.forget_finished(&spec.info_hash).await;
+                }
+            }
+            Some(task) => {
+                Self::cleanup_task_artifacts(&task.output_path).await;
+                Self::clear_task_temp_dir(&task.output_path, task_id).await;
+            }
+            None => {}
         }
 
         Ok(())
+    }
+
+    /// For Cancel and Remove of an unfinished torrent task, `info_hash`
+    /// being its torrent: out of the session, and its kept file list and
+    /// the data it had downloaded deleted. `None` (a finished torrent, or
+    /// one already cancelled) does nothing: finished files are the user's.
+    async fn drop_torrent(&self, info_hash: Option<String>, output_path: &Path, task_id: &str) {
+        let Some(info_hash) = info_hash else {
+            return;
+        };
+        // First, and waited for: it closes the files deleted next.
+        if let Some(torrents) = &self.torrents {
+            if self.torrent_listed(&info_hash, task_id).await {
+                // Another task holds the same torrent (a finished copy):
+                // the file list and a share of it are that task's.
+                torrents.stop_download(&info_hash, output_path).await;
+            } else {
+                torrents.forget(&info_hash).await;
+            }
+        }
+        crate::torrent::library::discard_staged(output_path, task_id).await;
+    }
+
+    /// A listed task other than `but` is of this torrent.
+    async fn torrent_listed(&self, info_hash: &str, but: &str) -> bool {
+        self.queue.lock().await.iter().any(|task| {
+            task.id != but
+                && task.status != TaskStatus::Cancelled
+                && task
+                    .torrent
+                    .as_ref()
+                    .is_some_and(|spec| spec.info_hash == info_hash)
+        })
+    }
+
+    /// A finished torrent's task has left the list: it stops being shared and
+    /// its kept file list is deleted, unless another listed task is of the
+    /// same torrent. Its files stay.
+    async fn forget_finished(&self, info_hash: &str) {
+        let Some(torrents) = &self.torrents else {
+            return;
+        };
+        // The task that left is off the list already.
+        if !self.torrent_listed(info_hash, "").await {
+            torrents.forget_finished(info_hash).await;
+        }
+    }
+
+    /// Write down that a finished torrent's files are shared, or no longer,
+    /// and how much has been uploaded for it. Kept for a restart.
+    pub async fn set_seeding(&self, task_id: &str, seeding: bool, uploaded: u64) -> Result<()> {
+        let mut queue = self.queue.lock().await;
+        let spec = queue
+            .iter_mut()
+            .find(|task| task.id == task_id && task.status == TaskStatus::Completed)
+            .and_then(|task| task.torrent.as_mut())
+            .ok_or_else(|| RustloaderError::TaskNotFound(task_id.to_string()))?;
+        spec.seeding = seeding;
+        spec.uploaded = uploaded;
+        let _ = self
+            .event_log
+            .log(QueueEvent::TorrentSharing {
+                task_id: task_id.to_string(),
+                seeding,
+                uploaded,
+                timestamp: Utc::now(),
+            })
+            .await;
+        Ok(())
+    }
+
+    /// Choose again which files an unfinished torrent task downloads. The
+    /// choice is kept for a restart. A running download is stopped and
+    /// queued again to take it up.
+    pub async fn select_torrent_files(&self, task_id: &str, selected: Vec<usize>) -> Result<()> {
+        if selected.is_empty() {
+            return Err(crate::torrent::TorrentError::NothingSelected.into());
+        }
+        let mut queue = self.queue.lock().await;
+        let Some(task) = queue.iter_mut().find(|t| t.id == task_id) else {
+            return Err(RustloaderError::TaskNotFound(task_id.to_string()).into());
+        };
+        if task.unfinished_torrent().is_none() {
+            return Err(RustloaderError::OperationFailed(
+                "Only a torrent that has not finished can have its files chosen again".to_string(),
+            )
+            .into());
+        }
+        if let Some(spec) = task.torrent.as_mut() {
+            spec.selected = Some(selected.clone());
+        }
+        let _ = self
+            .event_log
+            .log(QueueEvent::TorrentSelection {
+                task_id: task_id.to_string(),
+                selected,
+                timestamp: Utc::now(),
+            })
+            .await;
+        if task.status != TaskStatus::Downloading {
+            return Ok(());
+        }
+        // shortcut: the torrent starts again and hashes its data once more.
+        // The engine can change a selection in place, but refuses while it
+        // checks the data and needs a pause once the torrent has finished.
+        task.status = TaskStatus::Paused;
+        let stopping = {
+            let mut active = self.active_downloads.lock().await;
+            active.remove(task_id).map(|handle| {
+                let _ = handle.cancel_tx.try_send(());
+                handle.join_handle.abort();
+                handle.progress_handle.abort();
+                handle.join_handle
+            })
+        };
+        drop(queue);
+        Self::wait_stopped(stopping).await;
+        self.resume_task(task_id).await
     }
 
     /// Wait, briefly, until an aborted download has been dropped, so its
@@ -1018,7 +1238,9 @@ impl QueueManager {
 
         // A Pause or Quit during yt-dlp's conversion leaves a cut file under
         // the final name, which yt-dlp would take as finished on this run.
-        if crate::utils::staged_library_root(&output_path, &task_id).is_some() {
+        if task.torrent.is_none()
+            && crate::utils::staged_library_root(&output_path, &task_id).is_some()
+        {
             crate::downloader::engine::remove_cut_conversion(&output_path, &output_format).await;
         }
 
@@ -1038,6 +1260,8 @@ impl QueueManager {
         // + yt-dlp args) — the shared engine is never mutated, so unflagged
         // tasks keep full certificate validation.
         let engine = self.engine_for(&task).await;
+        let torrents = self.torrents.clone();
+        let torrent = task.torrent.clone();
         let active_downloads = Arc::clone(&self.active_downloads);
         let queue = Arc::clone(&self.queue);
         // Clone for progress handler to update active_downloads snapshot
@@ -1090,14 +1314,31 @@ impl QueueManager {
 
             let mut cancelled = false;
 
-            // Create a future that completes when either the download finishes or is cancelled
-            let download_task = engine.download_with_fallback(
-                &url,
-                page_fallback,
-                output_format,
-                &output_path,
-                progress_tx.clone(),
-            );
+            // Create a future that completes when either the download finishes or is cancelled.
+            // A torrent task runs in the torrent session and names the files
+            // it finished; any other task runs in the download engine.
+            let download_task = async {
+                match (&torrent, &torrents) {
+                    (Some(spec), Some(torrents)) => torrents
+                        .download(spec, &output_path, progress_tx.clone())
+                        .await
+                        .map(|done| (output_path.clone(), Some(done)))
+                        .map_err(anyhow::Error::from),
+                    (Some(_), None) => Err(anyhow::anyhow!(
+                        "Torrents can't be downloaded in this session"
+                    )),
+                    (None, _) => engine
+                        .download_with_fallback(
+                            &url,
+                            page_fallback,
+                            output_format,
+                            &output_path,
+                            progress_tx.clone(),
+                        )
+                        .await
+                        .map(|saved_path| (saved_path, None)),
+                }
+            };
             let cancel_task = cancel_rx.recv();
 
             tokio::select! {
@@ -1107,7 +1348,7 @@ impl QueueManager {
                         // saved under: its extension is derived from the
                         // actual content, so it can differ from the
                         // provisional `output_path` the task was created with.
-                        Ok(saved_path) => {
+                        Ok((saved_path, torrent_done)) => {
                             info!("✅ [ENGINE] Task {} download completed successfully", task_id_for_closure);
 
                             // Organize the downloaded file
@@ -1122,12 +1363,24 @@ impl QueueManager {
                             debug!("   - Video title: {}", task.video_info.title);
                             debug!("   - Base dir: {:?}", file_organizer.base_dir);
 
-                            match Self::organize_completed_file_static(
-                                file_organizer.clone(),
-                                metadata_manager.clone(),
-                                &task,
-                                &saved_path,
-                            ).await {
+                            let organized = match &torrent_done {
+                                Some(done) => crate::torrent::library::into_library(
+                                    &saved_path,
+                                    &task_id_for_closure,
+                                    &task.video_info.title,
+                                    done,
+                                )
+                                .await
+                                .map_err(anyhow::Error::from),
+                                None => Self::organize_completed_file_static(
+                                    file_organizer.clone(),
+                                    metadata_manager.clone(),
+                                    &task,
+                                    &saved_path,
+                                )
+                                .await,
+                            };
+                            match organized {
                                 Ok(final_path) => {
                                     info!("✅ [ORGANIZE] File organized at: {:?}", final_path);
                                     Self::clear_task_temp_dir(&output_path, &task_id_for_closure).await;
@@ -1167,8 +1420,11 @@ impl QueueManager {
                                 }
                             }
                             // Where it ends up, not before: a move to another
-                            // volume would drop the mark.
-                            crate::utils::platform::mark_downloaded(&task.output_path);
+                            // volume would drop the mark. A torrent's files
+                            // were each marked as they were moved.
+                            if torrent_done.is_none() {
+                                crate::utils::platform::mark_downloaded(&task.output_path);
+                            }
                         }
                         Err(e) => {
                             // Update task status to failed
@@ -1494,7 +1750,70 @@ impl DownloadTask {
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         }
+    }
+
+    /// A task that downloads the files `spec` selects of the torrent
+    /// `preview` describes, for the folder `save_to`. Like every download it
+    /// is written in its own `<library>/Temp/<task id>/` (I-13); its files
+    /// are moved to `<library>/Torrents` when they are complete.
+    pub fn for_torrent(preview: &TorrentPreview, spec: TorrentSpec, save_to: &Path) -> Self {
+        let link = spec
+            .magnet
+            .clone()
+            .unwrap_or_else(|| format!("magnet:?xt=urn:btih:{}", preview.info_hash));
+        let bytes = match &spec.selected {
+            Some(selected) => preview.selected_bytes(&selected.iter().copied().collect()),
+            None => preview.total_bytes,
+        };
+        let mut task = Self::new(
+            VideoInfo {
+                id: preview.info_hash.clone(),
+                title: preview.name.clone(),
+                url: link.clone(),
+                filesize: Some(bytes),
+                extractor: Some("torrent".to_string()),
+                ..Default::default()
+            },
+            Format {
+                format_id: "torrent".to_string(),
+                url: link,
+                filesize: Some(bytes),
+                ..Default::default()
+            },
+            PathBuf::new(),
+        );
+        let chosen = save_to.join(FileOrganizer::sanitize_filename(&preview.name));
+        task.output_path = crate::utils::staged_output_path(&chosen, &task.id).unwrap_or(chosen);
+        task.torrent = Some(spec);
+        task
+    }
+
+    /// The info-hash of the torrent whose kept file list this task needs
+    /// after a restart: one still to finish, or a finished one that is
+    /// shared.
+    pub fn kept_torrent(&self) -> Option<&str> {
+        let spec = self.torrent.as_ref()?;
+        let shared = self.status == TaskStatus::Completed && spec.seeding;
+        (shared || self.unfinished_torrent().is_some()).then_some(spec.info_hash.as_str())
+    }
+
+    /// The info-hash of the torrent this task still has to finish: its data
+    /// in the task's temporary folder is the task's. `None` once it has
+    /// finished or was cancelled, and for every other download.
+    pub fn unfinished_torrent(&self) -> Option<&str> {
+        let unfinished = matches!(
+            self.status,
+            TaskStatus::Queued
+                | TaskStatus::Downloading
+                | TaskStatus::Paused
+                | TaskStatus::Failed(_)
+        );
+        self.torrent
+            .as_ref()
+            .filter(|_| unfinished)
+            .map(|spec| spec.info_hash.as_str())
     }
 }
 
@@ -1566,6 +1885,7 @@ mod event_log_tests {
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         }
     }
 
@@ -1584,6 +1904,7 @@ mod event_log_tests {
         assert_eq!(manager.engine_for(&task).await.segments(), 12);
         let insecure = DownloadTask {
             insecure_tls: true,
+            torrent: None,
             ..task.clone()
         };
         assert_eq!(manager.engine_for(&insecure).await.segments(), 12);
@@ -1727,6 +2048,7 @@ mod tests {
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         }
     }
 
@@ -1832,6 +2154,7 @@ mod phantom_entry_tests {
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         }
     }
 
@@ -1915,6 +2238,7 @@ mod remove_task_tests {
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         }
     }
 
@@ -2021,6 +2345,7 @@ mod organize_tests {
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         };
 
         let organized = QueueManager::organize_completed_file_static(
@@ -2208,6 +2533,7 @@ rm -f "$base.f1.mp4" "$base.f2.m4a" "$base.mp4.part" "$base.mp4.ytdl"
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         }
     }
 
@@ -3529,5 +3855,554 @@ rm -f "$base.webm"
         );
         assert!((seconds - SECONDS).abs() < 2.0, "{seconds} s");
         assert!(!dir.exists(), "{:?}", names(&dir));
+    }
+}
+
+/// Torrent tasks through the queue, against a seed on 127.0.0.1: no tracker,
+/// no DHT, no public peer.
+#[cfg(test)]
+mod torrent_tests {
+    use super::*;
+    use crate::downloader::DownloadConfig;
+    use crate::torrent::engine::tests::{in_session, spec, Seed, FILES};
+    use crate::torrent::{EngineConfig, TorrentPhase};
+    use crate::utils::OrganizationSettings;
+
+    /// What one launch of the app has: a queue rebuilt from the log in
+    /// `root`, its scheduler running, and a torrent session fed by a seed.
+    struct Launch {
+        manager: Arc<QueueManager>,
+        engine: Arc<TorrentEngine>,
+        log: Arc<EventLog>,
+        scheduler: JoinHandle<()>,
+    }
+
+    impl Launch {
+        async fn new(seed: &Seed, root: &Path) -> Self {
+            Self::with(seed.engine(root), root).await
+        }
+
+        async fn with(engine: Arc<TorrentEngine>, root: &Path) -> Self {
+            let log = Arc::new(EventLog::new(root).await.expect("event log"));
+            let manager = QueueManager::new(
+                2,
+                DownloadEngine::new(DownloadConfig::default()),
+                FileOrganizer {
+                    base_dir: root.join("not-used"),
+                    settings: OrganizationSettings::default(),
+                },
+                MetadataManager::new(root),
+                Arc::clone(&log),
+            )
+            .with_torrents(Arc::clone(&engine));
+            let manager = Arc::new(manager);
+            manager.rehydrate().await.expect("rehydrate");
+            let scheduler = tokio::spawn({
+                let manager = Arc::clone(&manager);
+                async move { manager.start().await }
+            });
+            Self {
+                manager,
+                engine,
+                log,
+                scheduler,
+            }
+        }
+
+        async fn task(&self, id: &str) -> DownloadTask {
+            let tasks = self.manager.get_all_tasks().await;
+            let found = tasks.into_iter().find(|task| task.id == id);
+            found.unwrap_or_else(|| panic!("no task {id}"))
+        }
+
+        /// The task, once `done` holds for it. A failure it wasn't waiting
+        /// for ends the wait at once.
+        async fn until(
+            &self,
+            what: &str,
+            id: &str,
+            done: impl Fn(&DownloadTask) -> bool,
+        ) -> DownloadTask {
+            for _ in 0..1200 {
+                let task = self.task(id).await;
+                if done(&task) {
+                    return task;
+                }
+                if let TaskStatus::Failed(why) = &task.status {
+                    panic!("{what}: the task failed: {why}");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{what}: not in 60 s");
+        }
+
+        async fn quit(self) {
+            self.scheduler.abort();
+            self.engine.shutdown().await;
+        }
+    }
+
+    /// Past the check of what is on disk, with pieces arriving.
+    fn receiving(task: &DownloadTask) -> bool {
+        task.progress.as_ref().is_some_and(|progress| {
+            progress.downloaded_bytes > 256 * 1024
+                && progress
+                    .torrent
+                    .as_ref()
+                    .is_some_and(|torrent| torrent.phase == TorrentPhase::Downloading)
+        })
+    }
+
+    fn completed(task: &DownloadTask) -> bool {
+        task.status == TaskStatus::Completed
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrents_selected_files_land_in_the_library_and_nothing_else_does() {
+        let seed = Seed::new(None).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let app = Launch::new(&seed, root.path()).await;
+        let preview = app.engine.open_file(&seed.torrent).await.expect("open");
+        let chosen = root.path().join("Downloads");
+        let wanted = spec(&preview, Some(&["notes.txt", "sub/extra.bin"]));
+        let task = DownloadTask::for_torrent(&preview, wanted, &chosen);
+        let id = task.id.clone();
+        let staged = chosen.join("Rustloader/Temp").join(&id).join("swarm");
+        assert_eq!(task.output_path, staged);
+        assert_eq!(task.video_info.filesize, Some(70_000 + 300_123));
+        assert_eq!(
+            task.video_info.url,
+            format!("magnet:?xt=urn:btih:{}", preview.info_hash)
+        );
+        app.manager.add_task(task).await.expect("add");
+
+        let done = app.until("completion", &id, completed).await;
+        let library = chosen.join("Rustloader/Torrents/swarm");
+        assert_eq!(done.output_path, library);
+        assert!(seed.same(&library, "notes.txt") && seed.same(&library, "sub/extra.bin"));
+        assert!(
+            !library.join("video.bin").exists(),
+            "a file that was left out"
+        );
+        assert!(!chosen.join("Rustloader/Temp").join(&id).exists());
+        assert_eq!(in_session(&app.engine), 0);
+        let progress = done.progress.as_ref().expect("progress");
+        assert!(progress.torrent.is_some());
+        #[cfg(target_os = "macos")]
+        {
+            let mark = std::process::Command::new("/usr/bin/xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(library.join("sub/extra.bin"))
+                .output()
+                .expect("xattr");
+            let mark = String::from_utf8_lossy(&mark.stdout);
+            assert!(mark.starts_with("0081;"), "{mark:?}");
+        }
+
+        // What a restart reads: the torrent, then where its files are.
+        let events = app.log.read_events().await.expect("events");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueueEvent::TaskAdded { torrent: Some(torrent), output_path, .. }
+                if torrent.info_hash == preview.info_hash && *output_path == staged
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            QueueEvent::TaskCompleted { output_path, .. } if *output_path == library
+        )));
+
+        // Its task removed, a finished torrent's files stay.
+        app.manager.remove_task(&id).await.expect("remove");
+        assert!(seed.same(&library, "notes.txt") && seed.same(&library, "sub/extra.bin"));
+        app.quit().await;
+        seed.session.stop().await;
+    }
+
+    /// Two torrents and a file from the web in a queue of two places: the
+    /// third waits its turn whatever it is, two torrents run side by side,
+    /// and all three arrive whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn torrents_and_a_file_from_the_web_share_the_queues_places() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A web server that sends half its file and waits for the test.
+        let body: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/clip.mp4", listener.local_addr().expect("addr"));
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let served = body.clone();
+        tokio::spawn(async move {
+            let mut go = Some(go_rx);
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let probe = String::from_utf8_lossy(&request[..n]).contains("bytes=0-0");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    served.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let half = served.len() / 2;
+                let _ = socket.write_all(&served[..half]).await;
+                if !probe {
+                    if let Some(go) = go.take() {
+                        let _ = go.await;
+                    }
+                }
+                let _ = socket.write_all(&served[half..]).await;
+            }
+        });
+
+        // Two torrents, each from its own seed, slow enough to overlap: the
+        // first takes 12 seconds, the second 3. (The second is not a whole
+        // number of pieces: the engine's torrent maker adds a hash too many
+        // to one that is, and such a torrent is refused.)
+        let first = Seed::new(Some(512 * 1024)).await;
+        let second = Seed::of(
+            &[("film.bin", 3_000_001)],
+            Some("film.bin"),
+            Some(1024 * 1024),
+        )
+        .await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let chosen = root.path().join("Downloads");
+        let engine = TorrentEngine::new(EngineConfig {
+            state_dir: root.path().join("state"),
+            discovery: false,
+            listen: None,
+            initial_peers: [&first, &second]
+                .map(|seed| seed.session.listen_addr().expect("the seed listens"))
+                .to_vec(),
+        });
+        let app = Launch::with(engine, root.path()).await;
+
+        let web = DownloadTask {
+            id: "web".to_string(),
+            video_info: VideoInfo {
+                title: "clip".to_string(),
+                url: url.clone(),
+                ..Default::default()
+            },
+            format: Format {
+                url,
+                ..Default::default()
+            },
+            output_path: crate::utils::staged_output_path(&chosen.join("clip.mp4"), "web")
+                .expect("staged"),
+            status: TaskStatus::Queued,
+            progress: None,
+            added_at: Utc::now(),
+            output_format: OutputFormat::Best,
+            insecure_tls: false,
+            torrent: None,
+        };
+        let in_flight = web.output_path.with_file_name("clip.mp4.part0");
+        app.manager.add_task(web).await.expect("add");
+        for _ in 0..400 {
+            if in_flight.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(in_flight.exists(), "the file from the web did not start");
+
+        let mut ids = Vec::new();
+        for seed in [&first, &second] {
+            let preview = app.engine.open_file(&seed.torrent).await.expect("open");
+            let task = DownloadTask::for_torrent(&preview, spec(&preview, None), &chosen);
+            ids.push(task.id.clone());
+            app.manager.add_task(task).await.expect("add");
+        }
+        app.until("the first torrent", &ids[0], receiving).await;
+        // Both places are taken, by a file from the web and a torrent.
+        assert_eq!(app.task("web").await.status, TaskStatus::Downloading);
+        assert_eq!(app.task(&ids[1]).await.status, TaskStatus::Queued);
+
+        let _ = go_tx.send(());
+        let web = app.until("the file from the web", "web", completed).await;
+        assert_eq!(std::fs::read(&web.output_path).expect("the file"), body);
+        // Its place goes to the second torrent, beside the first.
+        app.until("the second torrent", &ids[1], receiving).await;
+        assert_eq!(app.task(&ids[0]).await.status, TaskStatus::Downloading);
+
+        let one = app
+            .until("the first torrent's end", &ids[0], completed)
+            .await;
+        let two = app
+            .until("the second torrent's end", &ids[1], completed)
+            .await;
+        for (name, _) in FILES {
+            assert!(first.same(&one.output_path, name), "{name}");
+        }
+        assert_eq!(
+            std::fs::read(&two.output_path).ok(),
+            std::fs::read(second.path("film.bin")).ok()
+        );
+        assert_eq!(in_session(&app.engine), 0);
+        app.quit().await;
+        first.session.stop().await;
+        second.session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
+    async fn a_second_task_of_a_finished_torrent_takes_nothing_from_the_first_when_it_goes() {
+        // Slow enough for the second task to be caught unfinished.
+        let seed = Seed::new(Some(256 * 1024)).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let chosen = root.path().join("Downloads");
+        let app = Launch::new(&seed, root.path()).await;
+        let preview = app.engine.open_file(&seed.torrent).await.expect("open");
+        let small = spec(&preview, Some(&["notes.txt"]));
+        let first = DownloadTask::for_torrent(&preview, small.clone(), &chosen);
+        let first_id = first.id.clone();
+        app.manager.add_task(first).await.expect("add");
+        let done = app.until("completion", &first_id, completed).await;
+
+        for remove in [false, true] {
+            let big = spec(&preview, Some(&["video.bin"]));
+            let second = DownloadTask::for_torrent(&preview, big, &chosen);
+            let (second_id, staged) = (second.id.clone(), second.output_path.clone());
+            app.manager
+                .add_task(second)
+                .await
+                .expect("the same torrent");
+            app.until("the second download", &second_id, receiving)
+                .await;
+            if remove {
+                app.manager.remove_task(&second_id).await.expect("remove");
+            } else {
+                app.manager.cancel_task(&second_id).await.expect("cancel");
+            }
+            assert!(!staged.exists(), "its own data is deleted");
+            assert_eq!(in_session(&app.engine), 0, "and it is out of the session");
+            // The finished copy still has its file list: it can be checked.
+            let (report, _reports) = mpsc::channel(8);
+            let found = app
+                .engine
+                .check(&small, &done.output_path, report)
+                .await
+                .expect("the first task's file list is still kept");
+            assert_eq!((found.intact, found.changed.len()), (1, 0));
+        }
+        assert!(seed.same(&done.output_path, "notes.txt"));
+
+        // With no other task of it listed, removing the finished one forgets it.
+        app.manager.remove_task(&first_id).await.expect("remove");
+        assert!(app.engine.kept_preview(&preview.info_hash).await.is_err());
+        app.quit().await;
+        seed.session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_torrent_keeps_its_row_and_file_list_over_a_restart_and_no_other_does() {
+        let seed = Seed::new(None).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let chosen = root.path().join("Downloads");
+        let app = Launch::new(&seed, root.path()).await;
+        let finish = |app: &Launch| {
+            let (manager, engine, torrent) = (
+                Arc::clone(&app.manager),
+                Arc::clone(&app.engine),
+                seed.torrent.clone(),
+            );
+            let chosen = chosen.clone();
+            async move {
+                let preview = engine.open_file(&torrent).await.expect("open");
+                let task = DownloadTask::for_torrent(&preview, spec(&preview, None), &chosen);
+                let id = task.id.clone();
+                manager.add_task(task).await.expect("add");
+                (id, preview.info_hash)
+            }
+        };
+
+        // Finished and not shared: Clear completed takes its row, and its
+        // file list with it. The files stay.
+        let (id, hash) = finish(&app).await;
+        let done = app.until("completion", &id, completed).await;
+        app.engine
+            .kept_preview(&hash)
+            .await
+            .expect("kept while listed");
+        assert!(app
+            .manager
+            .set_seeding("no-such-task", true, 0)
+            .await
+            .is_err());
+        app.manager.clear_completed().await.expect("clear");
+        assert!(app.manager.get_all_tasks().await.is_empty());
+        assert!(app.engine.kept_preview(&hash).await.is_err());
+        assert!(seed.same(&done.output_path, "video.bin"));
+
+        // Finished and shared: Clear completed leaves it.
+        let (id, _) = finish(&app).await;
+        app.until("completion", &id, completed).await;
+        app.manager
+            .set_seeding(&id, true, 1234)
+            .await
+            .expect("shared");
+        app.manager.clear_completed().await.expect("clear");
+        assert!(app.task(&id).await.torrent.is_some_and(|spec| spec.seeding));
+        app.quit().await;
+
+        // Reopened, it is still shared, with what it had uploaded.
+        let app = Launch::new(&seed, root.path()).await;
+        let spec = app.task(&id).await.torrent.expect("a torrent");
+        assert_eq!((spec.seeding, spec.uploaded), (true, 1234));
+        assert_eq!(app.task(&id).await.kept_torrent(), Some(hash.as_str()));
+        app.engine
+            .kept_preview(&hash)
+            .await
+            .expect("kept while shared");
+        app.manager
+            .set_seeding(&id, false, 5000)
+            .await
+            .expect("stopped");
+        app.quit().await;
+
+        // Reopened not shared, its row is not shown again and its file list
+        // is not kept; what it uploaded is still known.
+        let app = Launch::new(&seed, root.path()).await;
+        let task = app.task(&id).await;
+        let spec = task.torrent.clone().expect("a torrent");
+        assert_eq!((spec.seeding, spec.uploaded), (false, 5000));
+        assert_eq!(task.kept_torrent(), None);
+        assert!(app.engine.kept_preview(&hash).await.is_err());
+        assert!(seed.same(&task.output_path, "video.bin"));
+        app.quit().await;
+        seed.session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paused_torrent_survives_a_restart_and_a_cancelled_one_leaves_nothing() {
+        // About six seconds for the whole of it.
+        let seed = Seed::new(Some(1024 * 1024)).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let chosen = root.path().join("Downloads");
+        let app = Launch::new(&seed, root.path()).await;
+        let preview = app.engine.open_file(&seed.torrent).await.expect("open");
+        let task = DownloadTask::for_torrent(&preview, spec(&preview, None), &chosen);
+        let (id, staged) = (task.id.clone(), task.output_path.clone());
+        app.manager.add_task(task).await.expect("add");
+
+        // The same torrent twice is refused while the first is unfinished.
+        let twin = DownloadTask::for_torrent(&preview, spec(&preview, None), &chosen);
+        let refused = app.manager.add_task(twin).await.expect_err("a twin");
+        assert!(
+            refused.to_string().contains("already in the queue"),
+            "{refused}"
+        );
+
+        app.until("the first pieces", &id, receiving).await;
+        app.manager.pause_task(&id).await.expect("pause");
+        for _ in 0..100 {
+            if in_session(&app.engine) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(in_session(&app.engine), 0, "a paused torrent left running");
+        assert!(staged.join("video.bin").exists());
+        app.quit().await;
+
+        // The next launch: paused, with its torrent, and nothing started.
+        let app = Launch::new(&seed, root.path()).await;
+        let restored = app.task(&id).await;
+        assert_eq!(restored.status, TaskStatus::Paused);
+        assert_eq!(
+            restored.unfinished_torrent(),
+            Some(preview.info_hash.as_str())
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(in_session(&app.engine), 0, "a launch started a torrent");
+        app.manager.resume_task(&id).await.expect("resume");
+        let done = app.until("completion", &id, completed).await;
+        let library = chosen.join("Rustloader/Torrents/swarm");
+        assert_eq!(done.output_path, library);
+        for name in ["video.bin", "notes.txt", "sub/extra.bin"] {
+            assert!(seed.same(&library, name), "{name}");
+        }
+
+        // The same torrent once more, cancelled half-way: its partial data
+        // goes; the finished copy and the file list kept for it do not.
+        let preview = app.engine.open_file(&seed.torrent).await.expect("open");
+        let again = DownloadTask::for_torrent(&preview, spec(&preview, None), &chosen);
+        let (again_id, again_staged) = (again.id.clone(), again.output_path.clone());
+        app.manager.add_task(again).await.expect("a finished twin");
+        app.until("pieces again", &again_id, receiving).await;
+        app.manager.cancel_task(&again_id).await.expect("cancel");
+        assert!(!chosen.join("Rustloader/Temp").join(&again_id).exists());
+        assert!(!again_staged.exists());
+        assert_eq!(in_session(&app.engine), 0);
+        let kept = root
+            .path()
+            .join("state")
+            .join(format!("{}.torrent", preview.info_hash));
+        assert!(kept.exists(), "the finished copy's file list went");
+        // Removing either task afterwards deletes no file of the torrent;
+        // the file list goes with the last of them.
+        app.manager.remove_task(&again_id).await.expect("remove");
+        assert!(kept.exists(), "the finished copy's file list went");
+        app.manager.remove_task(&id).await.expect("remove");
+        assert!(!kept.exists(), "a file list nothing names was kept");
+        for name in ["video.bin", "notes.txt", "sub/extra.bin"] {
+            assert!(seed.same(&library, name), "{name}");
+        }
+        assert!(!chosen.join("Rustloader/Torrents/swarm (2)").exists());
+        app.quit().await;
+        seed.session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_chosen_again_while_a_torrent_runs_arrive_and_the_choice_is_kept() {
+        let seed = Seed::new(Some(2 * 1024 * 1024)).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let chosen = root.path().join("Downloads");
+        let app = Launch::new(&seed, root.path()).await;
+        let preview = app.engine.open_file(&seed.torrent).await.expect("open");
+        let only_video = spec(&preview, Some(&["video.bin"]));
+        let task = DownloadTask::for_torrent(&preview, only_video, &chosen);
+        let id = task.id.clone();
+        app.manager.add_task(task).await.expect("add");
+        app.until("the first pieces", &id, receiving).await;
+
+        let both = spec(&preview, Some(&["video.bin", "notes.txt"]))
+            .selected
+            .expect("two files");
+        assert!(app
+            .manager
+            .select_torrent_files(&id, Vec::new())
+            .await
+            .is_err());
+        app.manager
+            .select_torrent_files(&id, both.clone())
+            .await
+            .expect("select");
+        let done = app.until("completion", &id, completed).await;
+        assert!(seed.same(&done.output_path, "video.bin"));
+        assert!(seed.same(&done.output_path, "notes.txt"));
+        assert!(!done.output_path.join("sub/extra.bin").exists());
+        // Finished: there is nothing left to choose.
+        assert!(app
+            .manager
+            .select_torrent_files(&id, both.clone())
+            .await
+            .is_err());
+        app.quit().await;
+
+        let app = Launch::new(&seed, root.path()).await;
+        let restored = app.task(&id).await;
+        assert_eq!(restored.status, TaskStatus::Completed);
+        assert_eq!(
+            restored.torrent.and_then(|torrent| torrent.selected),
+            Some(both)
+        );
+        app.quit().await;
+        seed.session.stop().await;
     }
 }

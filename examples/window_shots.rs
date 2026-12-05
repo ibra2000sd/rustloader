@@ -16,6 +16,11 @@
 //! `tools/local-ci/http_fixture.py --cap`), that file is queued last and its
 //! row is captured while it downloads, in both themes.
 //!
+//! With a `.torrent` file in the video's place, it walks that torrent's
+//! preview, its Queue row and the Search page instead (Search asks its
+//! sources on the network). Set `RUSTLOADER_TORRENT_PEERS=127.0.0.1:9` so
+//! the torrent looks for no peer: the row is captured as it waits.
+//!
 //! Unix only: on Windows the data folder doesn't follow `HOME`.
 
 use iced::{window, Application, Command, Element, Size, Subscription, Theme};
@@ -114,8 +119,76 @@ enum Msg {
     Saved(&'static str, window::Screenshot),
 }
 
+/// A torrent's preview, its Queue row and the Search page.
+fn torrent_script(file: &str) -> VecDeque<Step> {
+    use Step::*;
+    let settle = || Wait(Duration::from_millis(1500));
+    let first_file = |on| {
+        Send(Message::TorrentFileToggled {
+            task: None,
+            index: 0,
+            on,
+        })
+    };
+    VecDeque::from([
+        Wait(Duration::from_secs(2)),
+        Send(Message::TorrentFileChosen(Some(file.into()))),
+        Until("TorrentInspected", Duration::from_secs(30)),
+        settle(),
+        Shot("t01-torrent-preview-dark"),
+        first_file(false),
+        settle(),
+        Shot("t02-torrent-one-file-left-out-dark"),
+        first_file(true),
+        Resize(1280.0, 800.0),
+        settle(),
+        Shot("t03-torrent-preview-dark-1280x800"),
+        Resize(800.0, 500.0),
+        Send(Message::AppearanceChanged(true)),
+        settle(),
+        Shot("t04-torrent-preview-light-800x500"),
+        Resize(900.0, 600.0),
+        Send(Message::DownloadButtonPressed),
+        Until("DownloadStarted", Duration::from_secs(20)),
+        Send(Message::SwitchToQueue),
+        Wait(Duration::from_secs(3)),
+        Shot("t05-queue-torrent-light"),
+        Send(Message::AppearanceChanged(false)),
+        settle(),
+        Shot("t06-queue-torrent-dark"),
+        Send(Message::SwitchToSearch),
+        settle(),
+        Shot("t07-search-dark"),
+        Send(Message::SearchWordsChanged("debian".to_string())),
+        Send(Message::SearchSubmitted),
+        Until("SearchAnswered", Duration::from_secs(60)),
+        // The other sources answer in their own time.
+        Wait(Duration::from_secs(8)),
+        Shot("t08-search-results-dark"),
+        Send(Message::AppearanceChanged(true)),
+        settle(),
+        Shot("t09-search-results-light"),
+        Resize(1440.0, 900.0),
+        settle(),
+        Shot("t10-search-results-light-1440x900"),
+        Resize(800.0, 500.0),
+        settle(),
+        Shot("t11-search-results-light-800x500"),
+        Resize(900.0, 600.0),
+        Send(Message::SwitchToSettings),
+        Send(Message::SettingsSectionSelected(SettingsSection::Downloads)),
+        settle(),
+        Shot("t12-settings-downloads-light"),
+        Wait(Duration::from_secs(1)),
+        Close,
+    ])
+}
+
 fn script(url: &str, slow: Option<&str>) -> VecDeque<Step> {
     use Step::*;
+    if url.ends_with(".torrent") {
+        return torrent_script(url);
+    }
     let check = |url: &str| {
         [
             Send(Message::UrlInputChanged(url.to_string())),

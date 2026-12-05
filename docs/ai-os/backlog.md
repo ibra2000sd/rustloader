@@ -7,6 +7,219 @@ Most of the open items below were surfaced by the **aria2 adoption spike (audit,
 2026-06-30)** — a read-only investigation whose findings are the source for the
 download-reliability work.
 
+## M2 — torrents (in progress, local branch `feature/m2-torrent-engine`)
+
+Not on `main`. The record is `docs/engineering/m2/`; what works and what is
+tested is in `PROTOCOL_MATRIX.md`.
+
+### F-TOR-001 — Magnet links and `.torrent` files as queue downloads · in-progress · LARGE
+Engine (librqbit behind `src/torrent/`), queue task, backend commands, the
+torrent card and the Queue row's files panel are built and tested on a
+loopback swarm. Open before it can ship: a public-swarm run, Apple Silicon,
+CI (the `aws-lc-sys` build on the runners has not been tried), licence
+notices for the crates librqbit brings.
+
+### F-TOR-002 — Seeding after completion, with limits · built, not released · MEDIUM
+Built (I-21): Seed and Stop seeding on a finished torrent's row, sharing
+from the library's files through read-only storage, only pieces that passed
+the check at the start; Settings for "share when a download finishes" (off
+by default), a ratio to stop at, and one upload limit for all torrents;
+sharing resumes at the next start. The task stays `Completed` and the row
+says "Seeding". Tested on loopback. Open: a public-swarm run; the upload
+limit's rate is not measured by a test; the items below.
+
+### F-TOR-003 — Recheck on request; remove a task with its data · built, not released · SMALL-MEDIUM
+Built (I-21): Recheck on a finished torrent's row (hashes the library's
+files, writes nothing, says which files are no longer as downloaded), and
+"Delete files…" behind a second confirming press, which deletes only the
+files the torrent downloaded.
+
+### F-TOR-010 — A finished torrent that is not shared loses Seed and Recheck at the next start · open · MEDIUM
+Like every finished download, its row is gone from the queue after a
+restart, and its kept file list with it; History offers neither action.
+Wanted: keep the file list for finished torrents in History and offer Seed,
+Recheck and "Delete files…" there.
+
+### F-TOR-011 — Small limits of sharing · open · SMALL
+- Recheck is refused while a torrent is shared (the share's own start check
+  shows what changed); a recheck during a share would need a second add.
+- The ratio rule stops a share when its total crosses the ratio; one started
+  with the total already past it runs until stopped.
+- The uploaded total is written when sharing ends and every 15 minutes; the
+  window sends no orderly shutdown, so a quit loses up to that much of the
+  count (never files).
+- "Delete files…" deletes for good. Moving to the Trash
+  (`NSFileManager trashItemAtURL`) would be kinder; nothing in the codebase
+  uses the Trash today.
+- There is no per-torrent limit or ratio, and no time limit.
+
+### B-TOR-004 — Clear Completed writes no removal line for ordinary downloads · open · SMALL
+Noticed while adding the torrent branch: `QueueManager::clear_completed`
+logs `TaskRemoved` for the torrent tasks it clears and nothing for the
+others (as before M2). Rehydration drops finished tasks anyway, so nothing
+visible follows from it; it is recorded for the maintainer and not changed
+here.
+
+### F-TOR-004 — Open magnet links and `.torrent` files from Finder and a browser · built, not released · MEDIUM
+Built (I-22): `Info.plist` entries for the `magnet` scheme and the
+`.torrent` type, `application:openURLs:` added to winit 0.29's delegate
+(`utils/opened.rs`), the Chrome extension's right-click on a magnet link,
+and the bridge taking one. Everything lands on New Download; nothing
+starts by itself, and a magnet link from macOS is not looked up until the
+user presses Download. Checked with real Apple Events
+(`tools/local-ci/check-open-handler.sh`) on one Intel Mac. The release dry
+run of 2026-12-05 failed this check on the Apple Silicon runner (macOS 26),
+and the fault was the check's: macOS had delivered every link and file, but
+the check ran the packaged program without the app's tools, so the download
+service did not start and the file was not read (B-APP-001); and it did not
+find the running app to quit it, so its last step was not the fresh start
+it claimed. The check now gives the program its app's tools, names the
+process in a way that holds there, shows that the last launch is a start,
+and runs in CI's macOS smoke jobs (a pull request to `main`, a push to
+`main`). The extension's part was
+tested by its unit tests and the bridge's, not in a running Chrome.
+
+### F-TOR-012 — Torrents from the command line · open · MEDIUM
+`rustloader magnet:…` says to use the window. A headless torrent download
+(a file list printed, `--files`, progress lines, the same checks as I-16)
+does not exist.
+
+### F-TOR-013 — "Make Rustloader the app for magnet links" in Settings · open · SMALL
+The bundle declares that it opens magnet links; which app does is the
+user's choice in the browser or Finder. A Settings button that asks macOS
+(`LSSetDefaultHandlerForURLScheme`, with macOS's own confirmation) would
+save a step. Not done: it changes a system setting.
+
+### F-TOR-005 — Watch a file while it downloads · built, not released · LARGE
+Built: a server on `127.0.0.1` that serves only verified bytes of one
+selected file behind a per-session token (I-19), the Queue row's Watch, a
+player window of Rustloader's own for what macOS reads, and IINA or VLC for
+the rest. Measured on a loopback swarm
+(`docs/engineering/m2/WATCH_WHILE_DOWNLOADING.md`). Open: a run against a
+public swarm, and the item below.
+
+### F-TOR-008 — The player inside the main window; a choice of player · open · LARGE
+Watch plays in a window of Rustloader's own (`src/gui/player.rs`: AVKit's
+player view in an AppKit window). It is not a pane of the main window: an
+AVPlayer view inside an Iced 0.12 window needs a native child view the
+framework does not offer, and that was not attempted. A setting for which
+player to use does not exist either: what macOS reads plays in Rustloader's
+window, everything else goes to IINA or VLC if one is installed. Also open:
+several films at once, and remembering where a film was stopped.
+
+### F-TOR-006 — Search of legal sources · built, not released · LARGE
+Built: `src/search/` (a provider interface, a coordinator that fetches only
+from each source's own hosts, I-20) with the Internet Archive, Academic
+Torrents and the Arch, Debian, Fedora and Ubuntu lists, and the Search page.
+The sources' terms as read on 2026-12-04 are in
+`docs/engineering/m2/SEARCH.md`. Open: a real result downloaded through Add
+from each source, and the two items below.
+
+### F-TOR-009 — Web seeds (BEP 19) · open · MEDIUM
+The engine has none. Internet Archive torrents name web seeds and their
+trackers were closed when checked, so an Archive result with no BitTorrent
+peers waits for peers.
+
+### B-TOR-003 — Academic Torrents has no documented API that could be read · open · SMALL
+Search reads the feed its front page links (`database.xml`). The site's API
+pages answered 404 on 2026-12-04. If an API with stated terms appears, move
+to it; if the feed's address changes, the source says it could not be read.
+
+### B-TOR-001 — The engine's pause has two faults; they are not reported upstream · open · SMALL
+Rustloader does not use the pause (I-17), so nothing here is affected. The
+faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4 and should be
+reported to librqbit.
+
+### B-TOR-005 — Six librqbit changes are patched here and not reported upstream · open · SMALL
+A piece length of 0 divides by zero in `Lengths::new`; a base32 id of the
+wrong decoded length panics in `Id::from_str`; an HTTP tracker's reply is
+read with no limit; an announce follows any redirect and any name into a
+private network; a piece of metadata a peer sends without being asked
+panics in the metadata reader; the peers named in peer exchange are kept
+without limit (`patches/librqbit-core/PATCHED.md`,
+`patches/librqbit-tracker-comms/PATCHED.md`, `patches/librqbit/PATCHED.md`;
+all six still in upstream's `main`, `f23bacd`, on 2026-12-05). Report them
+to librqbit. Three of them end a program that aborts on a panic, so the
+report goes through the repository's private vulnerability reporting
+(Security → Report a vulnerability on `ikatson/rqbit`, open on 2026-12-05),
+not a public issue; it is the maintainer's to send. Drop each patch when a
+release has its check.
+
+### B-TOR-006 — Limits the security review left · open · MEDIUM
+From `docs/engineering/m2/ARCHITECTURE.md` section 11. Each needs a change
+in librqbit or a larger design: peers at private addresses; the metadata
+buffers of a magnet check (128 peers × 32 MiB); the staging-folder link
+check after the open; the watch address in `ps` and its slots counted
+before the token; previews kept until the next launch; the `RUSTLOADER_*`
+test hooks in the release build; the file-count limit applied after the
+engine has parsed the whole `.torrent` file.
+
+### B-TOR-008 — Five small faults the second correctness review reported · open · SMALL
+Reported on 2026-12-05 by reading the code; none was reproduced or changed.
+(1) A move to the library that stops half-way leaves the files already
+moved in the library, untracked, beside the copy in staging
+(`torrent::library::into_library`, `QueueManager`'s completion path).
+(2) A single-file torrent whose move failed shows "changed" on Recheck and
+refuses Seed (with B-TOR-002). (3) Start Over on a torrent that came from a
+`.torrent` file checks a magnet link of the bare hash, without the file's
+trackers. (4) Several `.torrent` files opened at once from Finder keep only
+the last on New Download. (5) Clearing the link field does not stop a
+magnet link's search for peers, which runs on for up to two minutes.
+
+### B-APP-001 — Without yt-dlp the download service does not start · open · MEDIUM
+`BackendActor::new` fails when no yt-dlp is found
+(`YtDlpExtractor::new`), and then nothing downloads: torrents and direct
+files included, which need no yt-dlp. The window says the download service
+isn't running. The released app carries its own yt-dlp, so this is seen
+only in a build run outside the app bundle on a Mac without yt-dlp; it is
+how the release dry run of 2026-12-05 failed its open-handler check (the
+check ran the app's program without the app's tools). Start the service
+without yt-dlp and fail only the downloads that need it.
+
+### B-TOR-007 — Windows: Recheck and Seed are not there, and CI has not passed · open · SMALL
+CI's non-blocking Windows job (PR #116, 2026-12-05): on `71f0559`, 515
+library tests passed and 10 failed. Nine need `torrent::placed`, which
+reads a finished torrent's files with a positioned read written for Unix
+only (its `#[cfg(not(unix))]` branch answers "finished torrents can't be
+read on this system yet"), so Recheck and Seed do not work on Windows:
+those nine are now ignored off Unix. Eight were ignored first, and two
+tests that expected Unix paths were changed (`backend::actor` compared a
+path joined with `/`; `gui::app::torrent_tests` read `file:///Users/…`); on
+that head, `a470c23`, 518 passed and one failed: the `backend::actor` test
+got past its path and reached Recheck, which found nothing intact. It is
+the ninth. Not known until the job gets further: whether the integration
+tests and clippy pass on Windows; neither has run there since the engine
+was added, because the library's tests failed first. To do: the Windows
+read (`std::os::windows::fs::FileExt::seek_read`, and a way to tell that a
+file was replaced), then take the nine tests' mark away. Windows is not a
+released platform (ISSUE-010).
+
+### B-TOR-009 — The engine's `create_torrent` writes one hash too many · open · SMALL
+librqbit 9.1.0, `create_torrent_file.rs`: after the last whole piece the
+count of bytes left in the piece is set back to the piece length, so for
+content that is a whole number of pieces the closing test adds the hash of
+no bytes. Rustloader makes no torrent itself (its tests and examples do,
+with sizes that avoid this) and refuses such a torrent: "its list of pieces
+doesn't match its size". Found on 2026-12-05 by `examples/torrent_bench.rs`.
+Report it upstream with B-TOR-005 (it is not a security fault), and decide
+whether one surplus hash of no bytes should be accepted.
+
+### B-TOR-010 — No free-space check before a torrent starts · open · SMALL
+A direct download of a known size is compared with the free space first
+(`ensure_free_space`); a torrent is not. When the disk fills, the engine
+ends the download with "No space left on device" (tried once through the
+engine: `docs/engineering/m2/PERFORMANCE.md`, section 2). Not tried: Resume
+after space was made, and the same through the window.
+
+### B-TOR-002 — A finished torrent that could not be moved to the library is not moved later · open · SMALL
+If the move out of staging fails (disk full, permissions), the task fails
+with the files still in `<library>/Temp/<task id>/`; nothing retries the
+move.
+
+### F-TOR-007 — Draw file lists longer than 200 rows · open · SMALL (P3)
+Files past the first 200 rows follow their folders' boxes and Select all but
+are not listed one by one (`gui/components/torrent_files.rs`).
+
 ## P1 — do first
 
 ### B-DL-001 — Segment resume must require HTTP 206, else restart · closed · SMALL-MEDIUM

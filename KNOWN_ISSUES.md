@@ -1,7 +1,7 @@
 # Known Issues - Rustloader
 
-This document tracks known issues and limitations. Last reviewed 2026-12-04
-against v0.13.0. "After v0.12.0" in an entry means from v0.13.0 on.
+This document tracks known issues and limitations. Last reviewed 2026-12-05
+against v0.14.0. "After v0.12.0" in an entry means from v0.13.0 on.
 
 ---
 
@@ -73,15 +73,22 @@ longer hands a download to it (`src/cli.rs`).
 **Workaround**: None needed.
 **Target Fix**: Revisit when an aria2 release fixes the CVE.
 
-#### ISSUE-009: Release binaries are unsigned
+#### ISSUE-009: Release builds have no Developer ID signature
 **Status**: Known limitation
 **Impact**: First launch on macOS shows a security warning.
-**Description**: Release builds are not code-signed or notarized, v0.13.0
-included: the project has no Apple Developer ID. macOS
-Gatekeeper reports an app from an "unidentified developer". See the README's
-"First run on macOS" section for the steps (System Settings → Privacy &
-Security → Open Anyway; on macOS 12, System Preferences → Security & Privacy
-→ General; before macOS 15, Control-click → Open also works).
+**Description**: Release builds are not signed with an Apple Developer ID
+and not notarized, v0.14.0 included: the project has no Apple Developer ID.
+macOS Gatekeeper reports an app from an "unidentified developer". See the
+README's "First run on macOS" section for the steps (System Settings →
+Privacy & Security → Open Anyway; on macOS 12, System Preferences → Security
+& Privacy → General; before macOS 15, Control-click → Open also works).
+From 0.14.0 the app is signed ad hoc, a signature that names no developer,
+with macOS's hardened runtime: without it macOS asked for the microphone
+when the player window started a film (seen on an Intel Mac, macOS 13.7.8).
+That signature changes nothing about the first launch. To macOS an app
+signed this way is its exact build, so every update is a new app to it. Not
+checked: whether macOS then asks again for access it was given before, such
+as to the Downloads folder.
 **Workaround**: Follow the README first-run steps, and verify the download
 against the published `SHA256SUMS.txt` before running it.
 **Target Fix**: Not currently planned (signing requires paid developer
@@ -95,7 +102,11 @@ Rustloader is developed and released for. It is tested by hand on an Intel
 Mac; on Apple Silicon only CI's tests and CLI smoke run. v0.12.0's Windows and
 Linux files stay on its release page and are not updated. The shared Rust
 code is kept portable and CI still builds and tests it on Linux and Windows,
-as a check that does not block a change.
+as a check that does not block a change. A finished torrent's files are
+read with a Unix-only call, so Recheck and Seed do not work on Windows; the
+nine tests that need them are skipped there. Whether the rest of the
+Windows check passes was not known when this was written (backlog
+B-TOR-007). On Linux every test passes.
 **Workaround**: Use v0.12.0 on Windows or Linux, or build from source
 (unsupported).
 
@@ -226,6 +237,92 @@ needs the disk to be full at that moment too, or two such writes in one
 session.
 **Workaround**: Free disk space; add the download again if its row is gone.
 
+#### ISSUE-020: What torrent support does not do
+**Status**: Known limitations of 0.14.0, the first release with torrents
+**Impact**:
+- A BitTorrent v2-only torrent is refused, with a message that says so. A
+  hybrid torrent is downloaded by its v1 part: Rustloader joins its v1
+  swarm only and does not use its v2 hashes.
+- A private torrent is announced to its first tracker only.
+- No protocol encryption: peers that require it do not connect.
+  Connections are TCP only (no uTP).
+- No web seeds: a torrent that relies on them and has no peers does not
+  download.
+- A file is downloaded or left out; there are no priorities among files.
+  Pieces are fetched in file order, not rarest first.
+- No download speed limit for torrents. The upload limit is one for all
+  torrents together; there is no limit or ratio per torrent and no schedule.
+- After Resume, or after Rustloader is opened again, what is on disk is
+  hashed before the download goes on. For a large torrent that takes a
+  while.
+- A finished torrent that was not being shared can't be shared or rechecked
+  after Rustloader is opened again.
+- Torrents are not downloaded from the command line.
+- A torrent's size is not compared with the free space before it starts,
+  as a direct download's known size is. When the disk filled in a test of
+  the engine, the download ended at once with the system's "No space left
+  on device"; this was not tried through the window
+  (`docs/engineering/m2/PERFORMANCE.md`, section 2).
+- A torrent whose list of piece hashes is not exactly one hash for each
+  piece is refused ("its list of pieces doesn't match its size"). The
+  torrent engine's own `create_torrent` (librqbit 9.1.0) writes one hash
+  too many when the content is a whole number of pieces, so a torrent made
+  with it for such content is refused.
+- Watch plays what macOS reads itself in a player window of Rustloader's
+  own; other containers (mkv, webm, avi) open in IINA or VLC if one is
+  installed, and nothing is converted. The player is a separate window, not
+  part of the main one, and plays one film at a time. If the swarm is
+  slower than the film, playback waits. While a film is in the player, the
+  main window's status line is the player's. The player was checked in a
+  signed app bundle on one Intel Mac (macOS 13.7.8) and, by the release
+  workflow, on its Apple Silicon runner (macOS 26); nobody has used
+  it by hand on Apple Silicon. Not tried: a film of a finished download
+  left paused in the player for more than ten minutes
+  (`docs/engineering/m2/WATCH_WHILE_DOWNLOADING.md`, section 4).
+**Workaround**: None in Rustloader.
+**Details**: `docs/engineering/m2/PROTOCOL_MATRIX.md`, feature by feature.
+
+#### ISSUE-021: Torrents: what others can see, and what the security review left
+**Status**: Known limitation
+**Impact**: As with any BitTorrent client, the peers and trackers of a
+torrent see this Mac's public network address while the torrent is checked,
+downloaded or shared. Rustloader has no proxy or network-interface setting
+for torrents. From the first torrent it handles until it quits, Rustloader
+accepts connections from peers on a port the system picks, on every network
+interface (it asks the router to forward no port), and it announces an
+active torrent to the devices on the local network (local peer discovery).
+A magnet link is checked, which contacts its trackers and peers, when you
+press Download on New Download; one sent by the browser extension, and a
+search result you Add, are checked as they arrive. A peer address that a
+tracker, the DHT or another peer gives is
+connected to wherever it is, this Mac and its own network included (a
+BitTorrent handshake and nothing else). While a magnet link is checked,
+each of up to 128 peers may send up to 32 MiB of file-list data before it is
+checked against the link. The full list is in
+`docs/engineering/m2/ARCHITECTURE.md`, section 11.
+**Workaround**: Add torrents from sources you trust. If your address must
+not be seen, use the system's VPN; Rustloader does not check that one is on.
+
+#### ISSUE-022: Torrents: how far they were tested
+**Status**: Known limitation
+**Impact**: Torrents were tested on a swarm inside one Intel Mac
+(macOS 13); CI runs the same tests on GitHub's Apple Silicon and Intel
+runners. On the public network there was one run by hand: search results from all three
+sources opened, a 12 MB dataset downloaded and verified, and a magnet link's
+file list fetched from a peer. A hybrid torrent was downloaded on the local
+swarm, and one 6.5 MB file of libtorrent's public hybrid test torrent was
+downloaded and its v2 hash worked out and found equal to the one the
+torrent names. Not seen: an upload to a public peer, a large
+or interrupted download on a public swarm, a private tracker, and the
+window used by a person on Apple Silicon. The first
+run does not tell whether its peers came from a tracker or from the DHT.
+DHT and peer exchange are the engine's
+own code (librqbit 9.1.0), and tracker announces go through Rustloader's
+patched copy of its tracker client; they have no tests here beyond which
+addresses they may reach and how large and slow a tracker's reply may be.
+What was measured, and what was not: `docs/engineering/m2/PERFORMANCE.md`.
+**Workaround**: None; reports are welcome.
+
 #### ISSUE-006: Unmaintained/unsound transitive dependencies
 **Status**: Monitoring
 **Impact**: None currently — no known exploitable vulnerability, only
@@ -241,11 +338,18 @@ mysql feature is disabled and the crate isn't in the built dependency graph)
 and RUSTSEC-2026-0194 / RUSTSEC-2026-0195 (quick-xml DoS advisories — its
 only path into this project is `wayland-scanner`, a Linux-only build-time
 codegen crate parsing trusted vendored XML; quick-xml never runs in the
-shipped binary; see PR #40).
+shipped binary; see PR #40). Since 0.14.0 a fourth is ignored:
+RUSTSEC-2026-0293, a double free in `ringbuf` when an element's `Drop`
+panics. It reaches this project only through `librqbit-utp` (uTP, a part of
+the torrent engine that can't be left out), whose one ring buffer holds
+bytes, which have no `Drop`; Rustloader also keeps the engine to TCP, so no
+uTP stream is opened. The fix needs a `librqbit-utp` release on ringbuf
+0.5.2 or later; there was none on 2026-12-05 (`.cargo/audit.toml`).
 **Note**: These will be resolved when Iced (and its own dependencies) update;
-tracked via `cargo audit` in CI, which passes (exit 0) with the 7 allowed
-warnings and the documented ignores. Revisit the quick-xml ignores when
-iced/winit are upgraded.
+tracked via `cargo audit` in CI, which passes (exit 0) with allowed
+warnings and the documented ignores (19 warnings on 2026-12-05, as at
+v0.13.0; the count and list above are older). Revisit the quick-xml ignores
+when iced/winit are upgraded.
 
 ---
 

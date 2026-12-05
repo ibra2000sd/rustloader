@@ -1,9 +1,13 @@
-use super::messages::{BackendCommand, BackendEvent, RestoredTask};
+use super::messages::{BackendCommand, BackendEvent, RestoredTask, ShareState, TorrentSource};
+use super::seeding::Seeder;
 use crate::database::{DatabaseManager, DownloadRecord};
 use crate::downloader::{DownloadConfig, DownloadEngine};
 use crate::extractor::{Extractor, Format, HybridExtractor, VideoInfo, YtDlpExtractor};
 use crate::gui::DownloadProgressData;
 use crate::queue::{DownloadTask, EventLog, QueueManager, TaskStatus};
+use crate::search::{ProviderRegistry, SearchCoordinator, SearchError};
+use crate::stream::StreamServer;
+use crate::torrent::{EngineConfig, TorrentEngine, TorrentError, TorrentPreview, TorrentSpec};
 use crate::utils::config::{AppSettings, OutputFormat, VideoQuality};
 use crate::utils::{get_app_support_dir, FileOrganizer, MetadataManager, OrganizationSettings};
 use anyhow::Result;
@@ -61,9 +65,13 @@ fn restored_tasks(tasks: Vec<DownloadTask>) -> Vec<RestoredTask> {
             matches!(
                 task.status,
                 TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Downloading
-            )
+            ) || shared_torrent(task)
         })
         .map(|task| RestoredTask {
+            file_path: shared_torrent(&task).then(|| task.output_path.display().to_string()),
+            file_size: shared_torrent(&task)
+                .then(|| size_on_disk(&task.output_path))
+                .flatten(),
             task_id: task.id,
             // A row with a blank label is unusable; the URL is what the user
             // pasted, so it is the honest fallback.
@@ -76,6 +84,12 @@ fn restored_tasks(tasks: Vec<DownloadTask>) -> Vec<RestoredTask> {
             status: task_status_db_fields(&task.status).0,
         })
         .collect()
+}
+
+/// A finished torrent that is shared: the one finished task that is still
+/// at work, so it keeps its row over a restart.
+fn shared_torrent(task: &DownloadTask) -> bool {
+    task.status == TaskStatus::Completed && task.torrent.as_ref().is_some_and(|spec| spec.seeding)
 }
 
 pub struct BackendActor {
@@ -91,6 +105,66 @@ struct Handlers {
     extractor: Arc<HybridExtractor>,
     queue_manager: Arc<QueueManager>,
     db_manager: Arc<DatabaseManager>,
+    torrents: Arc<TorrentEngine>,
+    /// Watch while downloading: nothing listens until a file is watched.
+    stream: Arc<StreamServer>,
+    /// Finished torrents: sharing, checking again, deleting.
+    seeder: Arc<Seeder>,
+}
+
+/// For tests of the whole app: the peers every torrent starts with, as
+/// `address:port` separated by commas. With it set the session stays off the
+/// public network: no DHT, no trackers, no local discovery.
+const TEST_PEERS: &str = "RUSTLOADER_TORRENT_PEERS";
+
+/// For tests of the whole app: a folder with one file per host, named by the
+/// host. Search answers are read from it and nothing is fetched.
+const TEST_ANSWERS: &str = "RUSTLOADER_SEARCH_ANSWERS";
+
+/// The search of the built-in sources: over the network, or from the files
+/// in `answers` (`TEST_ANSWERS`).
+fn search_coordinator(answers: Option<std::ffi::OsString>) -> SearchCoordinator {
+    let Some(folder) = answers.map(PathBuf::from) else {
+        return SearchCoordinator::new(ProviderRegistry::built_in());
+    };
+    SearchCoordinator::with_fetch(
+        ProviderRegistry::built_in(),
+        Arc::new(move |request| {
+            let host = reqwest::Url::parse(&request.url)
+                .ok()
+                .and_then(|url| url.host_str().map(|host| folder.join(host)));
+            Box::pin(async move {
+                tokio::fs::read(host.ok_or(SearchError::Unreadable)?)
+                    .await
+                    .map_err(|e| SearchError::Unreachable(e.to_string()))
+            })
+        }),
+    )
+}
+
+fn torrent_engine_config(state_dir: PathBuf) -> EngineConfig {
+    let mut config = EngineConfig::new(state_dir);
+    if let Ok(peers) = std::env::var(TEST_PEERS) {
+        config.discovery = false;
+        config.initial_peers = peers
+            .split(',')
+            .filter_map(|peer| peer.trim().parse().ok())
+            .collect();
+    }
+    config
+}
+
+/// The size of a finished download: a file, or everything in a torrent's folder.
+fn size_on_disk(path: &std::path::Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() {
+        return Some(meta.len());
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        total += size_on_disk(&entry.path()).unwrap_or(0);
+    }
+    Some(total)
 }
 
 impl BackendActor {
@@ -157,21 +231,34 @@ impl BackendActor {
                 .map_err(|e| anyhow::anyhow!("Failed to initialize event log: {}", e))?,
         );
 
-        let queue_manager = Arc::new(QueueManager::new(
-            settings.max_concurrent,
-            engine,
-            (*file_organizer).clone(),
-            (*metadata_manager).clone(),
-            event_log,
-        ));
+        // The session itself starts with the first torrent, not here.
+        let torrents = TorrentEngine::new(torrent_engine_config(app_support_dir.join("torrents")));
+        let queue_manager = Arc::new(
+            QueueManager::new(
+                settings.max_concurrent,
+                engine,
+                (*file_organizer).clone(),
+                (*metadata_manager).clone(),
+                event_log,
+            )
+            .with_torrents(Arc::clone(&torrents)),
+        );
 
         Ok(Self {
             receiver,
             handlers: Handlers {
+                seeder: Seeder::new(
+                    Arc::clone(&queue_manager),
+                    Arc::clone(&torrents),
+                    sender.clone(),
+                    settings.seeding,
+                ),
                 sender,
                 extractor,
                 queue_manager,
                 db_manager,
+                stream: StreamServer::new(Arc::clone(&torrents)),
+                torrents,
             },
         })
     }
@@ -242,6 +329,8 @@ impl BackendActor {
                 .send(BackendEvent::TasksRestored { tasks: restored })
                 .await;
         }
+        // After their rows: what was shared when the app closed is again.
+        handlers.seeder.restore().await;
 
         // Spawn Queue Processor (independent loop)
         let qm_clone = handlers.queue_manager.clone();
@@ -255,8 +344,17 @@ impl BackendActor {
         let qm_monitor = handlers.queue_manager.clone();
         let sender_monitor = handlers.sender.clone();
         let db_monitor = Arc::clone(&handlers.db_manager);
+        let stream_monitor = Arc::clone(&handlers.stream);
+        let seeder_monitor = Arc::clone(&handlers.seeder);
         tokio::spawn(async move {
-            Self::monitor_loop(qm_monitor, sender_monitor, db_monitor).await;
+            Self::monitor_loop(
+                qm_monitor,
+                sender_monitor,
+                db_monitor,
+                stream_monitor,
+                seeder_monitor,
+            )
+            .await;
         });
 
         // Link checks and download starts wait on the network and on yt-dlp
@@ -264,6 +362,7 @@ impl BackendActor {
         // and Remove are never queued behind them.
         let mut check: Option<tokio::task::JoinHandle<()>> = None;
         let mut starting: Option<tokio::task::JoinHandle<()>> = None;
+        let search = Arc::new(search_coordinator(std::env::var_os(TEST_ANSWERS)));
 
         while let Some(cmd) = receiver.recv().await {
             match cmd {
@@ -309,6 +408,72 @@ impl BackendActor {
                             .await;
                     }));
                 }
+                BackendCommand::InspectTorrent { id, source } => {
+                    // Ending a magnet link's check stops its search for peers.
+                    if let Some(older) = check.take() {
+                        older.abort();
+                    }
+                    let handlers = handlers.clone();
+                    check = Some(tokio::spawn(async move {
+                        handlers.handle_inspect_torrent(id, source).await;
+                    }));
+                }
+                BackendCommand::StartTorrent {
+                    preview,
+                    magnet,
+                    selected,
+                    save_to,
+                } => {
+                    let previous = starting.take();
+                    let handlers = handlers.clone();
+                    starting = Some(tokio::spawn(async move {
+                        if let Some(previous) = previous {
+                            let _ = previous.await;
+                        }
+                        handlers
+                            .handle_start_torrent(*preview, magnet, selected, save_to)
+                            .await;
+                    }));
+                }
+                BackendCommand::TorrentFiles(task_id) => {
+                    let handlers = handlers.clone();
+                    tokio::spawn(async move { handlers.send_torrent_files(task_id, None).await });
+                }
+                BackendCommand::SelectTorrentFiles { task_id, selected } => {
+                    // A running torrent is stopped first, which can take
+                    // seconds: beside this loop, like a download's start.
+                    let handlers = handlers.clone();
+                    tokio::spawn(async move {
+                        let changed = handlers
+                            .queue_manager
+                            .select_torrent_files(&task_id, selected)
+                            .await
+                            .map_err(|e| e.to_string());
+                        handlers.send_torrent_files(task_id, changed.err()).await;
+                    });
+                }
+                BackendCommand::WatchTorrentFile { task_id, file } => {
+                    let handlers = handlers.clone();
+                    tokio::spawn(async move {
+                        let result = handlers.watch_address(&task_id, file).await;
+                        let _ = handlers
+                            .sender
+                            .send(BackendEvent::WatchReady { task_id, result })
+                            .await;
+                    });
+                }
+                BackendCommand::Search { id, source, query } => {
+                    // Beside this loop, like a check: a source may take its
+                    // whole timeout to answer.
+                    let (search, sender) = (Arc::clone(&search), handlers.sender.clone());
+                    tokio::spawn(async move {
+                        let result = search.search(&source, &query).await;
+                        let result = result.map_err(|why| why.to_string());
+                        let _ = sender
+                            .send(BackendEvent::SearchAnswered { id, source, result })
+                            .await;
+                    });
+                }
                 BackendCommand::PauseDownload(id) => {
                     let _ = handlers.queue_manager.pause_task(&id).await;
                     // confirmation sent via monitor loop
@@ -320,11 +485,44 @@ impl BackendActor {
                     let _ = handlers.queue_manager.cancel_task(&id).await;
                 }
                 BackendCommand::RemoveTask(id) => {
+                    handlers.seeder.removed(&id).await;
                     let _ = handlers.queue_manager.remove_task(&id).await;
+                    // Gone from the queue, so the monitor never sees it stop.
+                    handlers.stream.stopped(&id).await;
                 }
                 BackendCommand::ClearCompleted => {
                     let _ = handlers.queue_manager.clear_completed().await;
+                    handlers.seeder.cleared().await;
                 }
+                BackendCommand::SeedTorrent(task_id) => {
+                    if let Err(why) = handlers.seeder.share(&task_id).await {
+                        handlers.share_idle(task_id, why).await;
+                    }
+                }
+                BackendCommand::StopSeeding(task_id) => {
+                    handlers.seeder.stop(&task_id).await;
+                }
+                BackendCommand::RecheckTorrent(task_id) => {
+                    if let Err(why) = handlers.seeder.recheck(&task_id).await {
+                        handlers.share_idle(task_id, why).await;
+                    }
+                }
+                BackendCommand::RemoveTorrentAndData(task_id) => {
+                    // Deleting a large torrent's files takes a while: beside
+                    // this loop.
+                    let handlers = handlers.clone();
+                    tokio::spawn(async move {
+                        let result = handlers.seeder.delete_files(&task_id).await;
+                        if result.is_ok() {
+                            handlers.stream.stopped(&task_id).await;
+                        }
+                        let _ = handlers
+                            .sender
+                            .send(BackendEvent::TorrentDataDeleted { task_id, result })
+                            .await;
+                    });
+                }
+                BackendCommand::UpdateSeeding(rules) => handlers.seeder.set_rules(rules),
                 BackendCommand::ResumeAll => {
                     let _ = handlers.queue_manager.resume_all().await;
                 }
@@ -350,6 +548,179 @@ impl BackendActor {
 }
 
 impl Handlers {
+    /// A finished torrent could not be shared or checked: its row says why.
+    async fn share_idle(&self, task_id: String, why: String) {
+        let state = ShareState::Idle(Some(why));
+        let _ = self
+            .sender
+            .send(BackendEvent::TorrentShare { task_id, state })
+            .await;
+    }
+
+    async fn handle_inspect_torrent(&self, id: u64, source: TorrentSource) {
+        let result = self.inspect_torrent(&source).await.map_err(|e| {
+            warn!("Torrent {source:?} can't be added: {e}");
+            e.to_string()
+        });
+        let _ = self
+            .sender
+            .send(BackendEvent::TorrentInspected {
+                id,
+                result: result.map(Box::new),
+            })
+            .await;
+    }
+
+    async fn inspect_torrent(
+        &self,
+        source: &TorrentSource,
+    ) -> Result<TorrentPreview, TorrentError> {
+        let bytes = match source {
+            TorrentSource::Magnet(link) => {
+                let magnet = crate::torrent::parse_magnet(link)?;
+                return self.torrents.resolve_magnet(&magnet).await;
+            }
+            TorrentSource::File(path) => {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || crate::torrent::read_torrent_file(&path))
+                    .await
+                    .map_err(|e| TorrentError::BadTorrentFile(e.to_string()))??
+            }
+            TorrentSource::Url(address) => crate::torrent::fetch_torrent_file(address).await?,
+        };
+        self.torrents.open_file(&bytes).await
+    }
+
+    async fn handle_start_torrent(
+        &self,
+        preview: TorrentPreview,
+        magnet: Option<String>,
+        selected: Vec<usize>,
+        save_to: PathBuf,
+    ) {
+        let nothing = selected.is_empty();
+        let spec = TorrentSpec {
+            info_hash: preview.info_hash.clone(),
+            magnet,
+            // Every file: nothing to write down.
+            selected: (selected.len() < preview.files.len()).then_some(selected),
+            seeding: false,
+            uploaded: 0,
+        };
+        let task = DownloadTask::for_torrent(&preview, spec, &save_to);
+        let (task_id, video_info) = (task.id.clone(), task.video_info.clone());
+        let record = DownloadRecord {
+            id: task_id.clone(),
+            url: video_info.url.clone(),
+            title: video_info.title.clone(),
+            output_path: task.output_path.clone(),
+            file_size: task.format.filesize,
+            status: "Queued".to_string(),
+            created_at: task.added_at,
+            completed_at: None,
+            error_message: None,
+        };
+        let added = if nothing {
+            Err(TorrentError::NothingSelected.into())
+        } else {
+            self.queue_manager.add_task(task).await
+        };
+        if let Err(e) = added {
+            warn!("Torrent {} was not queued: {e}", preview.info_hash);
+            let _ = self
+                .sender
+                .send(BackendEvent::StartFailed {
+                    url: video_info.url,
+                    error: e.to_string(),
+                })
+                .await;
+            return;
+        }
+        // Best-effort, as for every download: the queue is the authority.
+        if let Err(e) = self.db_manager.save_download(&record).await {
+            warn!("Failed to persist download history for {}: {}", task_id, e);
+        }
+        let _ = self
+            .sender
+            .send(BackendEvent::DownloadStarted {
+                task_id,
+                video_info,
+            })
+            .await;
+    }
+
+    /// Send a queued torrent's files and which of them it downloads, or
+    /// `failed`: why a change to them was refused.
+    async fn send_torrent_files(&self, task_id: String, failed: Option<String>) {
+        let result = match failed {
+            Some(error) => Err(error),
+            None => self.torrent_files(&task_id).await,
+        };
+        let _ = self
+            .sender
+            .send(BackendEvent::TorrentFiles { task_id, result })
+            .await;
+    }
+
+    async fn torrent_files(
+        &self,
+        task_id: &str,
+    ) -> Result<(Box<TorrentPreview>, Vec<usize>), String> {
+        let tasks = self.queue_manager.get_all_tasks().await;
+        let spec = tasks
+            .into_iter()
+            .find(|task| task.id == task_id)
+            .and_then(|task| task.torrent)
+            .ok_or_else(|| "This torrent is no longer in the queue".to_string())?;
+        let preview = self
+            .torrents
+            .kept_preview(&spec.info_hash)
+            .await
+            .map_err(|e| e.to_string())?;
+        let selected = spec
+            .selected
+            .unwrap_or_else(|| preview.files.iter().map(|file| file.index).collect());
+        Ok((Box::new(preview), selected))
+    }
+
+    /// An address a player on this Mac can read `file` of a downloading
+    /// torrent from: one of the files it was told to download, and no other.
+    async fn watch_address(&self, task_id: &str, file: usize) -> Result<String, String> {
+        let tasks = self.queue_manager.get_all_tasks().await;
+        let task = tasks.into_iter().find(|task| task.id == task_id);
+        let Some((status, spec)) = task.and_then(|task| Some((task.status, task.torrent?))) else {
+            return Err("This torrent is no longer in the queue".to_string());
+        };
+        if status != TaskStatus::Downloading {
+            return Err(TorrentError::NotRunning.to_string());
+        }
+        let preview = self
+            .torrents
+            .kept_preview(&spec.info_hash)
+            .await
+            .map_err(|e| e.to_string())?;
+        let chosen = |index: usize| {
+            spec.selected
+                .as_ref()
+                .is_none_or(|selected| selected.contains(&index))
+        };
+        let file = preview
+            .files
+            .iter()
+            .find(|listed| listed.index == file && chosen(listed.index))
+            .ok_or_else(|| TorrentError::NotSelected.to_string())?;
+        self.stream
+            .open(
+                task_id,
+                &spec.info_hash,
+                file.index,
+                &file.path,
+                file.length,
+            )
+            .await
+            .map_err(|e| format!("Couldn't open an address for the player on this Mac: {e}"))
+    }
+
     async fn handle_extract_info(&self, id: u64, url: String, cookies_file: Option<PathBuf>) {
         let _ = self
             .sender
@@ -472,6 +843,7 @@ impl Handlers {
             added_at: Utc::now(),
             output_format,
             insecure_tls,
+            torrent: None,
         };
 
         // 4. Add to Queue
@@ -693,6 +1065,8 @@ impl BackendActor {
         qm: Arc<QueueManager>,
         sender: mpsc::Sender<BackendEvent>,
         db_manager: Arc<DatabaseManager>,
+        stream: Arc<StreamServer>,
+        seeder: Arc<Seeder>,
     ) {
         let mut last_statuses = std::collections::HashMap::new();
 
@@ -722,8 +1096,34 @@ impl BackendActor {
                     .unwrap_or(TaskStatus::Queued);
 
                 if task.status != last_status {
+                    // A player watching one of this task's files follows it
+                    // to the library, or loses its address with the download.
+                    match &task.status {
+                        TaskStatus::Completed => {
+                            stream.finished(&task.id, &task.output_path).await;
+                            seeder.finished(&task).await;
+                        }
+                        TaskStatus::Paused | TaskStatus::Failed(_) | TaskStatus::Cancelled => {
+                            stream.stopped(&task.id).await;
+                        }
+                        TaskStatus::Queued | TaskStatus::Downloading => {}
+                    }
                     let (status_str, completed_at, error_message) =
                         task_status_db_fields(&task.status);
+                    // Extractors rarely know the size (direct files never
+                    // do), and a torrent's is its chosen files': a finished
+                    // download's is what is on disk.
+                    let file_size = match task.status {
+                        TaskStatus::Completed => {
+                            let path = task.output_path.clone();
+                            tokio::task::spawn_blocking(move || size_on_disk(&path))
+                                .await
+                                .ok()
+                                .flatten()
+                                .or(task.format.filesize)
+                        }
+                        _ => task.format.filesize,
+                    };
 
                     let _ = sender
                         .send(BackendEvent::TaskStatusUpdated {
@@ -737,6 +1137,7 @@ impl BackendActor {
                             .send(BackendEvent::DownloadCompleted {
                                 task_id: task.id.clone(),
                                 file_path: Some(task.output_path.to_string_lossy().to_string()),
+                                file_size,
                             })
                             .await;
                     }
@@ -759,16 +1160,7 @@ impl BackendActor {
                         url: task.video_info.url.clone(),
                         title: task.video_info.title.clone(),
                         output_path: task.output_path.clone(),
-                        // Extractors rarely know the size (direct files never
-                        // do); a finished file does.
-                        file_size: match task.status {
-                            TaskStatus::Completed => tokio::fs::metadata(&task.output_path)
-                                .await
-                                .ok()
-                                .map(|m| m.len())
-                                .or(task.format.filesize),
-                            _ => task.format.filesize,
-                        },
+                        file_size,
                         status: status_str,
                         created_at: task.added_at,
                         completed_at,
@@ -800,6 +1192,7 @@ impl BackendActor {
                             downloaded: progress.downloaded_bytes,
                             total: progress.total_bytes,
                             eta: progress.eta.map(|d| d.as_secs()),
+                            torrent: progress.torrent.clone(),
                         };
 
                         let _ = sender
@@ -818,6 +1211,102 @@ impl BackendActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A player's request for bytes `first..=last` of a watch address: the
+    /// status and the body. Status 0: nothing listens there.
+    async fn read_range(address: &str, first: u64, last: u64) -> (u16, Vec<u8>) {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url = reqwest::Url::parse(address).expect("an address");
+        let host = format!("127.0.0.1:{}", url.port().expect("a port"));
+        let Ok(mut socket) = tokio::net::TcpStream::connect(&host).await else {
+            return (0, Vec::new());
+        };
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: {host}\r\nRange: bytes={first}-{last}\r\n\r\n",
+            url.path()
+        );
+        socket.write_all(request.as_bytes()).await.expect("send");
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), socket.read_to_end(&mut reply))
+            .await
+            .expect("a reply within a minute")
+            .expect("read");
+        let end = reply
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("a head");
+        let status = String::from_utf8_lossy(&reply[9..12])
+            .parse()
+            .expect("a status");
+        (status, reply[end + 4..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn search_answers_can_come_from_a_folder_instead_of_the_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("archlinux.org"),
+            r#"{"releases":[{"version":"2026.12.01","release_date":"2026-12-01","available":true,
+                "magnet_uri":"magnet:?xt=urn:btih:183b68f910ff6d73eaac7e06d65042324b09c413&dn=archlinux.iso",
+                "torrent":{"file_name":"archlinux-2026.12.01-x86_64.iso","file_length":1333084160}}]}"#,
+        )
+        .unwrap();
+        let search = search_coordinator(Some(tmp.path().into()));
+        let query = crate::search::SearchQuery {
+            text: "arch".to_string(),
+            kind: None,
+            open_licence_only: true,
+            page: 1,
+        };
+        // The other projects' lists are not in the folder; Arch's is enough.
+        let page = search.search("linux-distributions", &query).await.unwrap();
+        assert_eq!(page.results.len(), 1);
+        // A source with no file is unreachable, not empty.
+        assert!(matches!(
+            search.search("internet-archive", &query).await,
+            Err(SearchError::Unreachable(_))
+        ));
+    }
+
+    /// A stream server for a test that watches nothing.
+    fn no_stream(dir: &std::path::Path) -> Arc<StreamServer> {
+        StreamServer::new(TorrentEngine::new(EngineConfig::new(dir.join("no-stream"))))
+    }
+
+    /// Handlers for a test that touches no torrent.
+    fn handlers(
+        dir: &std::path::Path,
+        sender: mpsc::Sender<BackendEvent>,
+        extractor: Arc<HybridExtractor>,
+        queue_manager: Arc<QueueManager>,
+        db_manager: Arc<DatabaseManager>,
+    ) -> Handlers {
+        let torrents = TorrentEngine::new(EngineConfig::new(dir.join("torrents")));
+        Handlers {
+            seeder: no_seeder(&queue_manager, &torrents, &sender),
+            sender,
+            extractor,
+            queue_manager,
+            db_manager,
+            torrents,
+            stream: no_stream(dir),
+        }
+    }
+
+    fn no_seeder(
+        queue: &Arc<QueueManager>,
+        torrents: &Arc<TorrentEngine>,
+        sender: &mpsc::Sender<BackendEvent>,
+    ) -> Arc<Seeder> {
+        let rules = crate::torrent::SeedingRules::default();
+        Seeder::new(
+            Arc::clone(queue),
+            Arc::clone(torrents),
+            sender.clone(),
+            rules,
+        )
+    }
 
     /// PERF-1c: a direct file is described from the probe alone, and every
     /// quality choice picks its one format.
@@ -874,10 +1363,11 @@ mod tests {
         .await
         .expect("db");
         let (sender, mut events) = mpsc::channel(16);
-        let actor = Handlers {
+        let actor = handlers(
+            tmp.path(),
             sender,
-            extractor: Arc::new(HybridExtractor::new(Vec::new(), counting.clone())),
-            queue_manager: Arc::new(QueueManager::new(
+            Arc::new(HybridExtractor::new(Vec::new(), counting.clone())),
+            Arc::new(QueueManager::new(
                 1,
                 DownloadEngine::new(DownloadConfig::default()),
                 FileOrganizer {
@@ -887,8 +1377,8 @@ mod tests {
                 MetadataManager::new(tmp.path()),
                 event_log,
             )),
-            db_manager: Arc::new(DatabaseManager::new(pool)),
-        };
+            Arc::new(DatabaseManager::new(pool)),
+        );
 
         let url = format!("{base}/clip.mp4");
         actor.handle_extract_info(7, url.clone(), None).await;
@@ -959,10 +1449,11 @@ mod tests {
         .expect("db");
         let db_manager = Arc::new(DatabaseManager::new(pool));
         let (sender, _events) = mpsc::channel(16);
-        let actor = Handlers {
+        let actor = handlers(
+            tmp.path(),
             sender,
-            extractor: Arc::new(HybridExtractor::new(Vec::new(), Arc::new(NoExtractor))),
-            queue_manager: Arc::new(QueueManager::new(
+            Arc::new(HybridExtractor::new(Vec::new(), Arc::new(NoExtractor))),
+            Arc::new(QueueManager::new(
                 1,
                 DownloadEngine::new(DownloadConfig::default()),
                 FileOrganizer {
@@ -972,8 +1463,8 @@ mod tests {
                 MetadataManager::new(tmp.path()),
                 Arc::clone(&event_log),
             )),
-            db_manager: Arc::clone(&db_manager),
-        };
+            Arc::clone(&db_manager),
+        );
         let url = "http://127.0.0.1:1/clip.mp4".to_string();
         let info = VideoInfo {
             id: "clip".to_string(),
@@ -1214,18 +1705,19 @@ mod tests {
         let (commands, receiver) = mpsc::channel(100);
         let actor = BackendActor {
             receiver,
-            handlers: Handlers {
+            handlers: handlers(
+                tmp.path(),
                 sender,
-                extractor: Arc::new(HybridExtractor::new(
+                Arc::new(HybridExtractor::new(
                     Vec::new(),
                     Arc::new(Never {
                         started: Arc::clone(&started),
                         dropped: Arc::clone(&dropped),
                     }),
                 )),
-                queue_manager: Arc::clone(&queue),
-                db_manager: Arc::new(DatabaseManager::new(pool)),
-            },
+                Arc::clone(&queue),
+                Arc::new(DatabaseManager::new(pool)),
+            ),
         };
         tokio::spawn(actor.run());
         Stalled {
@@ -1390,6 +1882,7 @@ mod tests {
             added_at: Utc::now(),
             output_format: OutputFormat::Best,
             insecure_tls: false,
+            torrent: None,
         }
     }
 
@@ -1755,6 +2248,7 @@ mod tests {
                 timestamp: Utc::now(),
                 output_format: OutputFormat::Best,
                 insecure_tls: false,
+                torrent: None,
             })
             .await
             .expect("log TaskAdded");
@@ -1803,10 +2297,13 @@ mod tests {
             .expect("seed history row");
 
         let (tx, mut rx) = mpsc::channel(64);
+        let unused = TorrentEngine::new(EngineConfig::new(tmp.path().join("no-seeder")));
         let monitor = tokio::spawn(BackendActor::monitor_loop(
             Arc::clone(&queue_manager),
-            tx,
+            tx.clone(),
             Arc::clone(&db_manager),
+            no_stream(tmp.path()),
+            no_seeder(&queue_manager, &unused, &tx),
         ));
 
         // Several 100ms poll ticks.
@@ -1838,5 +2335,399 @@ mod tests {
             Some(finished_at.timestamp()),
             "the recorded completion time must survive a restart, not become the launch time"
         );
+    }
+
+    /// A torrent goes from its file to the library through the commands the
+    /// window sends, and its history row follows it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
+    async fn a_torrent_is_described_started_changed_and_finished_by_commands() {
+        use crate::torrent::engine::tests::Seed;
+        use std::time::Duration;
+
+        struct NoExtractor;
+        #[async_trait::async_trait]
+        impl Extractor for NoExtractor {
+            fn id(&self) -> &'static str {
+                "none"
+            }
+            fn supports(&self, _url: &str) -> bool {
+                true
+            }
+            async fn extract_info(&self, _url: &str) -> Result<VideoInfo> {
+                anyhow::bail!("not used")
+            }
+            async fn get_direct_url(&self, _url: &str, _format_id: &str) -> Result<String> {
+                anyhow::bail!("not used")
+            }
+        }
+        /// The first event `pick` takes.
+        async fn next<T>(
+            events: &mut mpsc::Receiver<BackendEvent>,
+            what: &str,
+            mut pick: impl FnMut(BackendEvent) -> Option<T>,
+        ) -> T {
+            let found = async {
+                loop {
+                    if let Some(found) = pick(events.recv().await.expect("event")) {
+                        return found;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), found)
+                .await
+                .unwrap_or_else(|_| panic!("{what}: not in 60 s"))
+        }
+
+        // A megabyte a second: the big file is still arriving when its
+        // torrent's files are chosen again.
+        let seed = Seed::new(Some(1024 * 1024)).await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let chosen = tmp.path().join("Downloads");
+        let file = tmp.path().join("swarm.torrent");
+        std::fs::write(&file, &seed.torrent).expect("write");
+        let event_log = Arc::new(EventLog::new(tmp.path()).await.expect("event log"));
+        let pool = crate::database::initialize_database(&format!(
+            "sqlite://{}?mode=rwc",
+            tmp.path().join("history.db").display()
+        ))
+        .await
+        .expect("db");
+        let db_manager = Arc::new(DatabaseManager::new(pool));
+        let torrents = seed.engine(tmp.path());
+        let queue = QueueManager::new(
+            1,
+            DownloadEngine::new(DownloadConfig::default()),
+            FileOrganizer {
+                base_dir: tmp.path().join("not-used"),
+                settings: OrganizationSettings::default(),
+            },
+            MetadataManager::new(tmp.path()),
+            event_log,
+        )
+        .with_torrents(Arc::clone(&torrents));
+        let (sender, mut events) = mpsc::channel(100);
+        let (commands, receiver) = mpsc::channel(100);
+        let queue = Arc::new(queue);
+        tokio::spawn(
+            BackendActor {
+                receiver,
+                handlers: Handlers {
+                    seeder: no_seeder(&queue, &torrents, &sender),
+                    sender,
+                    extractor: Arc::new(HybridExtractor::new(Vec::new(), Arc::new(NoExtractor))),
+                    queue_manager: Arc::clone(&queue),
+                    db_manager: Arc::clone(&db_manager),
+                    stream: StreamServer::new(Arc::clone(&torrents)),
+                    torrents: Arc::clone(&torrents),
+                },
+            }
+            .run(),
+        );
+        let send = |command| {
+            let commands = commands.clone();
+            async move { commands.send(command).await.expect("backend") }
+        };
+        let inspected = |wanted: u64| {
+            move |event| match event {
+                BackendEvent::TorrentInspected { id, result } if id == wanted => Some(result),
+                _ => None,
+            }
+        };
+
+        // Described from its file, from its magnet link, and not from a
+        // file that isn't there.
+        send(BackendCommand::InspectTorrent {
+            id: 1,
+            source: TorrentSource::File(file),
+        })
+        .await;
+        let preview = next(&mut events, "the file's description", inspected(1))
+            .await
+            .expect("described");
+        assert_eq!(preview.name, "swarm");
+        assert_eq!(preview.files.len(), 3);
+        assert!(!preview.hybrid && !preview.private);
+        send(BackendCommand::InspectTorrent {
+            id: 2,
+            source: TorrentSource::Magnet(seed.magnet.link.clone()),
+        })
+        .await;
+        let from_peers = next(&mut events, "the magnet link's description", inspected(2))
+            .await
+            .expect("resolved");
+        assert_eq!(from_peers.info_hash, preview.info_hash);
+        assert_eq!(from_peers.files, preview.files);
+        send(BackendCommand::InspectTorrent {
+            id: 3,
+            source: TorrentSource::File(tmp.path().join("missing.torrent")),
+        })
+        .await;
+        let refused = next(&mut events, "the refusal", inspected(3))
+            .await
+            .expect_err("no such file");
+        assert!(refused.contains("can't be read"), "{refused}");
+
+        // Started with the big file alone.
+        let index = |path: &str| {
+            let file = preview.files.iter().find(|file| file.path == path);
+            file.expect("listed").index
+        };
+        let big = vec![index("video.bin")];
+        let small = vec![index("notes.txt"), index("sub/extra.bin")];
+        send(BackendCommand::StartTorrent {
+            preview: preview.clone(),
+            magnet: None,
+            selected: big.clone(),
+            save_to: chosen.clone(),
+        })
+        .await;
+        let task_id = next(&mut events, "the start", |event| match event {
+            BackendEvent::DownloadStarted {
+                task_id,
+                video_info,
+            } => {
+                assert_eq!(video_info.title, "swarm");
+                Some(task_id)
+            }
+            BackendEvent::StartFailed { error, .. } => panic!("not started: {error}"),
+            _ => None,
+        })
+        .await;
+        let files = |wanted: String| {
+            move |event| match event {
+                BackendEvent::TorrentFiles { task_id, result } if task_id == wanted => Some(result),
+                _ => None,
+            }
+        };
+        send(BackendCommand::TorrentFiles(task_id.clone())).await;
+        let (listed, selected) = next(&mut events, "its files", files(task_id.clone()))
+            .await
+            .expect("files");
+        assert_eq!(
+            (listed.info_hash, selected),
+            (preview.info_hash.clone(), big.clone())
+        );
+
+        // Watched while it downloads: the big file, from an address on this
+        // Mac, and not a file that was left out.
+        let watch = |file: usize| BackendCommand::WatchTorrentFile {
+            task_id: task_id.clone(),
+            file,
+        };
+        let address = |wanted: String| {
+            move |event| match event {
+                BackendEvent::WatchReady { task_id, result } if task_id == wanted => Some(result),
+                _ => None,
+            }
+        };
+        let mut watching = Err(String::new());
+        for _ in 0..100 {
+            send(watch(big[0])).await;
+            watching = next(&mut events, "an address", address(task_id.clone())).await;
+            // A moment after its start the task is still waiting its turn.
+            if watching.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let watching = watching.expect("an address for the big file");
+        let theirs = std::fs::read(seed.path("video.bin")).expect("the seed's file");
+        let (status, body) = read_range(&watching, 1000, 2999).await;
+        assert_eq!(status, 206);
+        assert!(body == theirs[1000..3000], "the file's own bytes");
+        send(watch(small[0])).await;
+        let refused = next(&mut events, "a refusal", address(task_id.clone()))
+            .await
+            .expect_err("not one of its files");
+        assert!(
+            refused.contains("isn't one of the files chosen"),
+            "{refused}"
+        );
+
+        // Paused, the address is gone; resumed, there is a new one.
+        send(BackendCommand::PauseDownload(task_id.clone())).await;
+        let status_is = |wanted: &'static str| {
+            move |event| match event {
+                BackendEvent::TaskStatusUpdated { status, .. } if status == wanted => Some(()),
+                _ => None,
+            }
+        };
+        next(&mut events, "the pause", status_is("Paused")).await;
+        assert_eq!(read_range(&watching, 0, 9).await.0, 0, "nothing listens");
+        send(watch(big[0])).await;
+        let paused = next(&mut events, "a refusal", address(task_id.clone()))
+            .await
+            .expect_err("paused");
+        assert!(paused.contains("isn't downloading right now"), "{paused}");
+        send(BackendCommand::ResumeDownload(task_id.clone())).await;
+        next(&mut events, "the resume", status_is("Downloading")).await;
+
+        // The same torrent a second time is refused while the first runs.
+        send(BackendCommand::StartTorrent {
+            preview: preview.clone(),
+            magnet: None,
+            selected: small.clone(),
+            save_to: chosen.clone(),
+        })
+        .await;
+        let twice = next(
+            &mut events,
+            "the refusal of a second start",
+            |event| match event {
+                BackendEvent::StartFailed { error, .. } => Some(error),
+                _ => None,
+            },
+        )
+        .await;
+        assert!(twice.contains("already in the queue"), "{twice}");
+
+        // Its files chosen again as it runs: the two small ones arrive.
+        send(BackendCommand::SelectTorrentFiles {
+            task_id: task_id.clone(),
+            selected: small.clone(),
+        })
+        .await;
+        let (_, selected) = next(&mut events, "the new choice", files(task_id.clone()))
+            .await
+            .expect("changed");
+        assert_eq!(selected, small);
+        // One of them is watched, and goes on playing when the torrent is
+        // done and its files are in the library.
+        let mut watching = Err(String::new());
+        for _ in 0..100 {
+            send(watch(small[1])).await;
+            watching = next(&mut events, "an address", address(task_id.clone())).await;
+            if watching.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let watching = watching.expect("an address for the small file");
+        let library = chosen.join("Rustloader").join("Torrents").join("swarm");
+        let saved = next(&mut events, "completion", |event| match event {
+            BackendEvent::DownloadCompleted {
+                task_id: id,
+                file_path,
+                file_size,
+            } if id == task_id => file_path.zip(file_size),
+            BackendEvent::DownloadFailed { error, .. } => panic!("failed: {error}"),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            saved,
+            (library.to_string_lossy().to_string(), 70_000 + 300_123)
+        );
+        let library = PathBuf::from(saved.0);
+        assert!(seed.same(&library, "notes.txt") && seed.same(&library, "sub/extra.bin"));
+        assert!(!library.join("video.bin").exists(), "the file left out");
+        let theirs = std::fs::read(seed.path("sub/extra.bin")).expect("the seed's file");
+        let (status, body) = read_range(&watching, 0, 99).await;
+        assert_eq!(status, 206, "served from the library");
+        assert!(body == theirs[..100]);
+
+        // The history row is written a moment after the event.
+        let mut row = None;
+        for _ in 0..100 {
+            row = db_manager.get_download(&task_id).await.expect("history");
+            if row.as_ref().is_some_and(|row| row.status == "Completed") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let row = row.expect("history row");
+        assert_eq!(row.status, "Completed");
+        assert_eq!(row.output_path, library);
+        assert_eq!(row.file_size, Some(70_000 + 300_123), "what is on disk");
+        assert_eq!(row.title, "swarm");
+
+        // Finished, its file list is kept for as long as its row is.
+        send(BackendCommand::TorrentFiles(task_id.clone())).await;
+        let (_, selected) = next(&mut events, "its files still", files(task_id.clone()))
+            .await
+            .expect("kept");
+        assert_eq!(selected, small);
+
+        // Checked again where it lies: both files match, nothing is shared.
+        let share = |wanted: String| {
+            move |event| match event {
+                BackendEvent::TorrentShare { task_id, state } if task_id == wanted => Some(state),
+                _ => None,
+            }
+        };
+        let ended = |wanted: String| {
+            let share = share(wanted);
+            move |event| share(event).filter(|state| !matches!(state, ShareState::Checking { .. }))
+        };
+        send(BackendCommand::RecheckTorrent(task_id.clone())).await;
+        let found = next(&mut events, "the check", ended(task_id.clone())).await;
+        let ShareState::Checked(found) = found else {
+            panic!("not a check's result: {found:?}");
+        };
+        assert_eq!((found.intact, found.changed.len()), (2, 0));
+        let shared = || async {
+            let tasks = queue.get_all_tasks().await;
+            let task = tasks
+                .iter()
+                .find(|task| task.id == task_id)
+                .expect("listed");
+            task.torrent.as_ref().expect("a torrent").seeding
+        };
+        assert!(!shared().await);
+
+        // Shared, then stopped: the queue remembers which.
+        send(BackendCommand::SeedTorrent(task_id.clone())).await;
+        let state = next(&mut events, "sharing", ended(task_id.clone())).await;
+        let ShareState::Seeding { size, changed, .. } = state else {
+            panic!("not shared: {state:?}");
+        };
+        assert_eq!((size, changed.len()), (70_000 + 300_123, 0));
+        assert!(shared().await);
+        // A check while it is shared is refused, and the sharing goes on.
+        send(BackendCommand::RecheckTorrent(task_id.clone())).await;
+        let refused = next(&mut events, "a refusal", |event| {
+            match share(task_id.clone())(event) {
+                Some(ShareState::Idle(why)) => why,
+                _ => None,
+            }
+        })
+        .await;
+        assert!(refused.contains("Stop sharing"), "{refused}");
+        assert!(shared().await);
+        send(BackendCommand::StopSeeding(task_id.clone())).await;
+        let stopped = next(&mut events, "the stop", |event| {
+            match share(task_id.clone())(event) {
+                Some(ShareState::Idle(None)) => Some(()),
+                _ => None,
+            }
+        });
+        stopped.await;
+        assert!(!shared().await);
+        assert!(seed.same(&library, "notes.txt"), "sharing wrote nothing");
+
+        // Removed with its data: its two files go, and the folder they left
+        // empty, and nothing else.
+        let beside = chosen.join("Rustloader/Torrents/mine.txt");
+        std::fs::write(&beside, "mine").expect("write");
+        send(BackendCommand::RemoveTorrentAndData(task_id.clone())).await;
+        let deleted = next(&mut events, "the deletion", |event| match event {
+            BackendEvent::TorrentDataDeleted { result, .. } => Some(result),
+            _ => None,
+        })
+        .await;
+        assert_eq!(deleted, Ok(2));
+        assert!(!library.exists() && beside.exists());
+        send(BackendCommand::TorrentFiles(task_id.clone())).await;
+        let gone = next(&mut events, "no files to choose", files(task_id.clone()))
+            .await
+            .expect_err("removed");
+        assert!(gone.contains("no longer in the queue"), "{gone}");
+        assert_eq!(crate::torrent::engine::tests::in_session(&torrents), 0);
+        torrents.shutdown().await;
+        seed.session.stop().await;
     }
 }

@@ -1,24 +1,27 @@
 //! Main GUI application
 #![allow(dead_code, unused_imports, unused_variables, unused_mut)]
 
-use crate::backend::{BackendActor, BackendCommand, BackendEvent};
+use crate::backend::{BackendActor, BackendCommand, BackendEvent, ShareState, TorrentSource};
 use crate::bridge::{self, BridgeEvent, BridgeRequest};
 use crate::database::{initialize_database, DatabaseManager, DownloadRecord};
 use crate::extractor::VideoInfo;
 use crate::gui::clipboard;
 use crate::gui::clipboard_monitor::ClipboardWatch;
 use crate::gui::icons::{self, Icon};
+use crate::gui::player::{Phase, Player};
 use std::time::{Duration, Instant};
 // DownloadProgressData defined below
 use crate::cli::sanitize_filename;
 use crate::queue::TaskStatus;
+use crate::search::{self, ProviderMetadata, SearchQuery, SearchResult};
+use crate::torrent::{SeedingRules, TorrentPhase, TorrentPreview, TorrentProgress};
 use crate::utils::config::{AppSettings, OutputFormat, VideoQuality};
 use crate::utils::update_check::{self, UpdateInfo};
 use crate::utils::{classify_error, ErrorKind};
 
 use anyhow::Result;
 use iced::{executor, Alignment, Application, Command, Element, Subscription, Theme};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
@@ -68,6 +71,10 @@ pub struct RustloaderApp {
     // Clipboard content is only held in memory for de-dup, never persisted or
     // logged.
     clipboard_monitoring: bool,
+    /// When finished torrents are shared (Settings); the backend has a copy.
+    seeding: SeedingRules,
+    /// The film playing in Rustloader's own window.
+    watching: Option<Watching>,
     clipboard_watch: ClipboardWatch,
     detected_url: Option<String>,
 
@@ -135,12 +142,150 @@ pub struct RustloaderApp {
     url_error: Option<String>,
     /// Why the chosen download folder was refused (shown in Settings).
     location_error: Option<String>,
+    search: SearchPage,
+}
+
+/// One source's part of the Search page.
+#[derive(Debug, Clone)]
+pub struct SourceAnswer {
+    pub source: &'static ProviderMetadata,
+    /// The page of results asked for last.
+    pub page: u32,
+    pub waiting: bool,
+    /// Why the page asked for last didn't come.
+    pub failed: Option<String>,
+    pub results: Vec<SearchResult>,
+    pub more: bool,
+}
+
+/// The Search page: what is typed and chosen, and each source's answer to
+/// the search made last.
+#[derive(Debug, Clone)]
+pub struct SearchPage {
+    pub words: String,
+    pub kind: Option<search::Kind>,
+    pub open_licence_only: bool,
+    /// The sources switched off, by id.
+    pub off: BTreeSet<&'static str>,
+    /// Names the search made last; answers carrying another are stale.
+    id: u64,
+    /// That search, as its first page was asked for.
+    pub asked: Option<SearchQuery>,
+    pub answers: Vec<SourceAnswer>,
+}
+
+impl SearchPage {
+    /// Begin a search of what is typed: one command for each source that is
+    /// switched on, every one of which now waits for its answer.
+    fn start(&mut self) -> Result<Vec<BackendCommand>, &'static str> {
+        let query = SearchQuery {
+            text: self.words.clone(),
+            kind: self.kind,
+            open_licence_only: self.open_licence_only,
+            page: 1,
+        };
+        if query.words().is_empty() {
+            return Err("Type a word to look for");
+        }
+        let sources: Vec<&'static ProviderMetadata> = search::PROVIDERS
+            .into_iter()
+            .filter(|source| !self.off.contains(source.id))
+            .collect();
+        if sources.is_empty() {
+            return Err("Choose at least one source to search");
+        }
+        self.id += 1;
+        self.answers = sources
+            .iter()
+            .map(|source| SourceAnswer {
+                source,
+                page: 1,
+                waiting: true,
+                failed: None,
+                results: Vec::new(),
+                more: false,
+            })
+            .collect();
+        self.asked = Some(query.clone());
+        let command = |source: &&'static ProviderMetadata| BackendCommand::Search {
+            id: self.id,
+            source: source.id.to_string(),
+            query: query.clone(),
+        };
+        Ok(sources.iter().map(command).collect())
+    }
+
+    /// Ask `source` for the page after the ones shown.
+    fn more(&mut self, source: &str) -> Option<BackendCommand> {
+        let asked = self.asked.clone()?;
+        let answer = self
+            .answers
+            .iter_mut()
+            .find(|answer| answer.source.id == source && answer.more && !answer.waiting)?;
+        answer.page += 1;
+        answer.waiting = true;
+        answer.failed = None;
+        Some(BackendCommand::Search {
+            id: self.id,
+            source: source.to_string(),
+            query: SearchQuery {
+                page: answer.page,
+                ..asked
+            },
+        })
+    }
+
+    /// `source`'s answer to the search `id` names, or why none came. An
+    /// answer to an older search, or one nobody waits for, changes nothing.
+    fn answered(&mut self, id: u64, source: &str, result: Result<search::Page, String>) {
+        let waiting = self
+            .answers
+            .iter_mut()
+            .find(|answer| id == self.id && answer.source.id == source && answer.waiting);
+        let Some(answer) = waiting else {
+            return;
+        };
+        answer.waiting = false;
+        match result {
+            Ok(page) => {
+                answer.failed = None;
+                answer.more = page.more;
+                if answer.page <= 1 {
+                    answer.results = page.results;
+                } else {
+                    answer.results.extend(page.results);
+                }
+            }
+            Err(why) => {
+                // "More results" asks for this page again.
+                answer.page = answer.page.saturating_sub(1).max(1);
+                answer.failed = Some(why);
+            }
+        }
+    }
+}
+
+impl Default for SearchPage {
+    fn default() -> Self {
+        Self {
+            words: String::new(),
+            kind: None,
+            // The Archive doesn't vouch for its uploads: open licences only,
+            // until the user chooses otherwise.
+            open_licence_only: true,
+            off: BTreeSet::new(),
+            id: 0,
+            asked: None,
+            answers: Vec::new(),
+        }
+    }
 }
 
 /// Application view
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     Main,
+    Search,
     Queue,
     Settings,
     History,
@@ -242,46 +387,212 @@ pub enum Analysis {
     Ready(String, Box<VideoInfo>, bool),
     /// Checking or starting failed; `detail` is the cleaned-up raw error.
     Failed { kind: ErrorKind, detail: String },
-    /// A magnet link, summarised from the link itself (Rustloader doesn't
-    /// download torrents yet). A `.torrent` file's address is an ordinary
-    /// file download.
-    Torrent(TorrentSummary),
+    /// A torrent whose files are known, waiting for Download.
+    Torrent(Box<TorrentCard>),
+    /// A torrent that can't be added, in the engine's own words: they
+    /// already say what to do.
+    TorrentFailed(String),
 }
 
-/// What a magnet link says about itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TorrentSummary {
-    pub name: Option<String>,
-    pub hash: Option<String>,
-    pub trackers: usize,
+/// A torrent on New Download: what it holds, and the files ticked.
+#[derive(Debug, Clone)]
+pub struct TorrentCard {
+    /// The field's text it was described for.
+    pub link: String,
+    pub preview: TorrentPreview,
+    /// The link the engine is given, when it came from a magnet link.
+    pub magnet: Option<String>,
+    pub selected: BTreeSet<usize>,
 }
 
-/// A summary for a magnet link, read from the link alone; anything else is
-/// not a torrent.
-pub fn torrent_summary(url: &str) -> Option<TorrentSummary> {
-    let parsed = reqwest::Url::parse(url.trim()).ok()?;
-    match parsed.scheme() {
-        "magnet" => {
-            let mut summary = TorrentSummary {
-                name: None,
-                hash: None,
-                trackers: 0,
-            };
-            for (key, value) in parsed.query_pairs() {
-                match key.as_ref() {
-                    "dn" => summary.name = Some(value.into_owned()),
-                    "xt" => {
-                        summary.hash = value
-                            .strip_prefix("urn:btih:")
-                            .map(|h| h.to_ascii_lowercase())
-                    }
-                    "tr" => summary.trackers += 1,
-                    _ => {}
-                }
-            }
-            Some(summary)
+/// What a torrent's Queue row knows beyond any download's.
+#[derive(Debug, Clone, Default)]
+pub struct TorrentRow {
+    /// The engine's last report.
+    pub progress: Option<TorrentProgress>,
+    pub files_open: bool,
+    /// Its files, once the row asked for them.
+    pub files: Option<TorrentFiles>,
+    /// Why its files can't be shown, or why a change to them was refused.
+    pub files_error: Option<String>,
+    /// Once it has finished: its sharing or its check, as last reported.
+    pub share: Option<ShareState>,
+    /// "Delete files…" was pressed; nothing is deleted until the row's
+    /// question is answered.
+    pub confirm_delete: bool,
+}
+
+impl TorrentRow {
+    /// Shared with other peers, or about to be: not done with, so Clear
+    /// completed leaves its row.
+    pub fn shared(&self) -> bool {
+        matches!(
+            self.share,
+            Some(ShareState::Seeding { .. } | ShareState::Checking { sharing: true, .. })
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TorrentFiles {
+    pub preview: TorrentPreview,
+    /// Ticked in the row.
+    pub selected: BTreeSet<usize>,
+    /// What the queue downloads; Apply is live while the two differ.
+    pub applied: BTreeSet<usize>,
+}
+
+impl TorrentFiles {
+    /// The file the row's Watch plays: the largest video or audio file of
+    /// the ones being downloaded.
+    pub fn watchable(&self) -> Option<usize> {
+        self.preview
+            .files
+            .iter()
+            .filter(|file| self.applied.contains(&file.index))
+            .filter(|file| crate::stream::media_type(&file.path).is_some())
+            .max_by_key(|file| file.length)
+            .map(|file| file.index)
+    }
+}
+
+/// A film in Rustloader's own player window (`gui::player`), and the task
+/// whose torrent it is read from.
+struct Watching {
+    task_id: String,
+    title: String,
+    /// Where the film is read from: for another app, if this one can't.
+    address: String,
+    player: Player,
+    phase: Phase,
+    /// Where the film stood when the player was last read, in seconds.
+    position: f64,
+    /// Some of it has played here.
+    played: bool,
+    /// Its download was seen finished.
+    finished: bool,
+}
+
+/// Whether a film can still be read, by its download's status in the list
+/// (`None`: no row). The address answers while the download runs and after
+/// it finished, and a finished download's row can be cleared from the list
+/// under its film (`StreamServer::stopped`).
+fn film_can_be_read(status: Option<&str>, finished: bool) -> bool {
+    match status {
+        Some(status) => matches!(status, "Downloading" | "Completed"),
+        None => finished,
+    }
+}
+
+/// What the film is doing, given where it stood when the player was last
+/// read, half a second before. A player that says it is playing and has not
+/// moved is waiting: after a jump ahead of the download AVKit went on saying
+/// "playing" for 16 seconds at the point the film had stopped at.
+fn phase_seen(said: Phase, position: f64, before: f64) -> Phase {
+    if said == Phase::Playing && position == before {
+        Phase::Waiting
+    } else {
+        said
+    }
+}
+
+/// What the status line says about the film in the player.
+fn watching_line(title: &str, phase: &Phase) -> String {
+    match phase {
+        Phase::Loading => format!("Opening \"{title}\" in the player…"),
+        Phase::Playing => format!("Playing \"{title}\""),
+        Phase::Waiting => format!("\"{title}\" is waiting for the download"),
+        Phase::Paused => format!("\"{title}\" is paused in the player"),
+        Phase::Failed(why) => format!("The player stopped: {why}"),
+    }
+}
+
+/// For tests of the whole app: the program handed a watch address in place
+/// of a media player.
+const TEST_PLAYER: &str = "RUSTLOADER_WATCH_WITH";
+
+/// The command that plays `address`, a file a torrent is still downloading:
+/// QuickTime Player for what macOS reads itself, otherwise IINA or VLC if
+/// `installed` finds one. Nothing is converted, so there may be no player.
+fn player_command(
+    address: &str,
+    tried_here: bool,
+    installed: impl Fn(&str) -> bool,
+) -> Result<std::process::Command, String> {
+    if let Some(program) = std::env::var_os(TEST_PLAYER) {
+        let mut player = std::process::Command::new(program);
+        player.arg(address);
+        return Ok(player);
+    }
+    let quicktime = crate::stream::plays_in_quicktime(address);
+    // What Rustloader's own player could not start goes to a different
+    // player if there is one.
+    let other = if quicktime && !tried_here {
+        None
+    } else {
+        ["IINA", "VLC"].into_iter().find(|app| installed(app))
+    };
+    let app = match other {
+        Some(app) => app,
+        None if quicktime => "QuickTime Player",
+        None => {
+            return Err(
+                "QuickTime Player can't play this kind of file. Install IINA or VLC to watch \
+                 it while it downloads"
+                    .to_string(),
+            )
         }
+    };
+    let mut open = std::process::Command::new("/usr/bin/open");
+    open.args(["-a", app, address]);
+    Ok(open)
+}
+
+/// Whether the app named `app` is in one of the two Applications folders.
+fn app_installed(app: &str) -> bool {
+    let bundle = format!("{app}.app");
+    let home = dirs::home_dir().map(|home| home.join("Applications"));
+    [Some(PathBuf::from("/Applications")), home]
+        .into_iter()
+        .flatten()
+        .any(|folder| folder.join(&bundle).is_dir())
+}
+
+/// The torrent `text` names, if it names one: a magnet link, a `.torrent`
+/// file on this Mac, or a `.torrent` file's web address.
+pub fn torrent_source(text: &str) -> Option<TorrentSource> {
+    let text = text.trim();
+    let torrent_file = |path: &str| path.to_ascii_lowercase().ends_with(".torrent");
+    if text
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
+    {
+        return Some(TorrentSource::Magnet(text.to_string()));
+    }
+    if text.starts_with('/') && torrent_file(text) {
+        return Some(TorrentSource::File(PathBuf::from(text)));
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    match url.scheme() {
+        "http" | "https" if torrent_file(url.path()) => Some(TorrentSource::Url(text.to_string())),
+        "file" if torrent_file(url.path()) => url.to_file_path().ok().map(TorrentSource::File),
         _ => None,
+    }
+}
+
+/// Tick or clear in `selected` every file of `preview` under `folder` (a
+/// path ending in `/`; empty: every file).
+fn tick_files(preview: &TorrentPreview, selected: &mut BTreeSet<usize>, folder: &str, on: bool) {
+    for file in preview
+        .files
+        .iter()
+        .filter(|file| file.path.starts_with(folder))
+    {
+        if on {
+            selected.insert(file.index);
+        } else {
+            selected.remove(&file.index);
+        }
     }
 }
 
@@ -305,6 +616,8 @@ pub struct DownloadTaskUI {
     pub last_progress_at: Instant,       // v0.6.0: For stall detection
     pub was_resumed_after_failure: bool, // v0.6.0: Track retry attempts
     pub details_open: bool,              // The Queue row's Details are shown
+    /// Set on a torrent's row.
+    pub torrent: Option<TorrentRow>,
 }
 
 /// Why `folder` can't be the Download Location: it, or the `Rustloader`
@@ -406,17 +719,35 @@ impl DownloadTaskUI {
         if advanced {
             self.last_progress_at = Instant::now();
         }
+        if let (Some(row), Some(report)) = (self.torrent.as_mut(), &data.torrent) {
+            // Time spent in another phase (hashing, waiting for a peer) is
+            // not time without progress in this one.
+            if row.progress.as_ref().map(|was| was.phase) != Some(report.phase) {
+                self.last_progress_at = Instant::now();
+            }
+            row.progress = Some(report.clone());
+        }
+    }
+
+    /// What a running torrent is doing, in the engine's last report.
+    pub fn torrent_phase(&self) -> Option<TorrentPhase> {
+        let row = self.torrent.as_ref()?;
+        row.progress.as_ref().map(|report| report.phase)
     }
 
     /// Downloading, mid-transfer, and no bytes for 30 s. Before the first byte
     /// (extraction) and at 100% (ffmpeg merge/remux) nothing is counted, so
     /// those phases are not stalls; extraction (60 s) and a yt-dlp run (30 min)
     /// have their own limits.
+    ///
+    /// A torrent is stalled only while it has peers: with none it is waiting
+    /// for peers, which the row says instead.
     pub fn is_stalled(&self) -> bool {
         self.status == "Downloading"
             && self.downloaded_bytes > 0
             && self.progress < 1.0
             && self.last_progress_at.elapsed() > Duration::from_secs(30)
+            && (self.torrent.is_none() || self.torrent_phase() == Some(TorrentPhase::Downloading))
     }
 
     /// Apply a status from the backend. Entering "Downloading" (a resume, or a
@@ -438,6 +769,8 @@ pub struct DownloadProgressData {
     pub downloaded: u64,
     pub total: u64,
     pub eta: Option<u64>,
+    /// A torrent's phase, peers and per-file bytes.
+    pub torrent: Option<TorrentProgress>,
 }
 
 /// Application messages
@@ -466,6 +799,45 @@ pub enum Message {
     OpenDownloadFolder(String),
     OpenFailed(String), // The system could not open a file, folder or page
 
+    // Torrents. `task` names a Queue row; `None` is the New Download card.
+    /// Pick a `.torrent` file with the system's dialog.
+    OpenTorrentFile,
+    /// A `.torrent` file picked there, or dropped on the window.
+    TorrentFileChosen(Option<PathBuf>),
+    TorrentFileToggled {
+        task: Option<String>,
+        index: usize,
+        on: bool,
+    },
+    /// Every file under `folder` (a path ending in `/`; empty: every file).
+    TorrentFilesToggled {
+        task: Option<String>,
+        folder: String,
+        on: bool,
+    },
+    /// Show or hide a Queue row's files.
+    ShowTorrentFiles(String),
+    /// Play one file of a downloading torrent, by its place in the torrent.
+    WatchTorrent {
+        task: String,
+        file: usize,
+    },
+    /// Download the files ticked in a Queue row.
+    ApplyTorrentFiles(String),
+    /// Share a finished torrent's files with other peers, or stop.
+    SeedTorrent(String),
+    StopSeeding(String),
+    /// Hash a finished torrent's files again.
+    RecheckTorrent(String),
+    /// "Delete files…": ask first (`true`), or take the question back.
+    AskDeleteTorrentFiles(String, bool),
+    /// The answer was yes: remove the row and delete its files.
+    DeleteTorrentFiles(String),
+    /// Settings: when finished torrents are shared, and how fast.
+    SeedAfterDownloadToggled(bool),
+    SeedRatioChanged(String),
+    UploadLimitChanged(String),
+
     // v0.7.0: Recovery actions
     ResetTask(String),         // Start Over: remove it, check its link again
     ToggleTaskDetails(String), // A Queue row's Details
@@ -476,6 +848,20 @@ pub enum Message {
     SwitchToSettings,
     SwitchToHistory,
     SwitchToQueue,
+    SwitchToSearch,
+    SearchWordsChanged(String),
+    /// "Anything", or a `search::Kind`'s label.
+    SearchKindPicked(&'static str),
+    /// A source, by id, switched on or off.
+    SearchSourceToggled(&'static str, bool),
+    SearchOpenLicenceToggled(bool),
+    SearchSubmitted,
+    /// The next page of one source's results.
+    SearchMore(&'static str),
+    /// Check a result's link on New Download, like a pasted one.
+    SearchAdd(String),
+    /// Open a result's page at its source in the browser.
+    SearchOpenPage(String),
     ToggleAdvancedOptions,
     ToggleErrorDetails,
     /// The "sign in" recovery: Settings, where a browser's sign-in is chosen.
@@ -513,6 +899,9 @@ pub enum Message {
 
     // Browser bridge (F-EXT-001)
     BridgeEventReceived(BridgeEvent),
+    /// macOS asked the app to open this: a magnet link clicked in a
+    /// browser, a `.torrent` file opened from Finder.
+    OpenedBySystem(String),
 
     // Clipboard monitoring (opt-in)
     ClipboardTick,      // Poll timer fired; check the clipboard for a new URL
@@ -543,6 +932,8 @@ pub enum Message {
 
     // System
     Tick, // For periodic UI updates
+    /// Twice a second while a film is open in Rustloader's player.
+    PlayerTick,
 }
 
 impl RustloaderApp {
@@ -577,17 +968,75 @@ impl RustloaderApp {
     /// id moves on only for a command the backend took: an answer is awaited
     /// (`is_extracting`) for exactly the check `extraction_id` names.
     fn send_check(&mut self, url: String, cookies_file: Option<PathBuf>) -> bool {
-        let id = self.extraction_id + 1;
-        let sent = self.send_command(BackendCommand::ExtractInfo {
+        self.send_check_with(|id| BackendCommand::ExtractInfo {
             id,
             url,
             cookies_file,
-        });
+        })
+    }
+
+    /// Send the check `command` builds from the next check id.
+    fn send_check_with(&mut self, command: impl FnOnce(u64) -> BackendCommand) -> bool {
+        let id = self.extraction_id + 1;
+        let sent = self.send_command(command(id));
         if sent {
             self.extraction_id = id;
             self.is_extracting = true;
         }
         sent
+    }
+
+    /// The files ticked for a torrent, and the torrent: of the Queue row
+    /// `task`, or of the New Download card.
+    fn torrent_selection(
+        &mut self,
+        task: Option<&str>,
+    ) -> Option<(&TorrentPreview, &mut BTreeSet<usize>)> {
+        match task {
+            None => match &mut self.analysis {
+                Analysis::Torrent(card) => {
+                    let TorrentCard {
+                        preview, selected, ..
+                    } = &mut **card;
+                    Some((preview, selected))
+                }
+                _ => None,
+            },
+            Some(id) => {
+                let row = self.active_downloads.iter_mut().find(|t| t.id == id)?;
+                let files = row.torrent.as_mut()?.files.as_mut()?;
+                Some((&files.preview, &mut files.selected))
+            }
+        }
+    }
+
+    /// Queue the ticked files of the torrent on the New Download card.
+    fn start_torrent(&mut self, card: TorrentCard) {
+        if let Some(reason) = download_location_conflict(Path::new(&self.download_location)) {
+            self.url_error = Some(reason);
+            self.status_message = "Download not started".to_string();
+            return;
+        }
+        if card.selected.is_empty() {
+            self.url_error = Some("Pick at least one file of this torrent".to_string());
+            return;
+        }
+        self.url_error = None;
+        self.status_message = format!("Starting download: {}", card.preview.name);
+        // The address the backend names this start by, in its answer.
+        let link = card
+            .magnet
+            .clone()
+            .unwrap_or_else(|| format!("magnet:?xt=urn:btih:{}", card.preview.info_hash));
+        let sent = self.send_command(BackendCommand::StartTorrent {
+            preview: Box::new(card.preview),
+            magnet: card.magnet,
+            selected: card.selected.into_iter().collect(),
+            save_to: PathBuf::from(&self.download_location),
+        });
+        if sent {
+            self.pending_start = Some((self.url_input.clone(), link));
+        }
     }
 
     /// Fetch the checked video's thumbnail, once per page address. `checked`
@@ -607,18 +1056,50 @@ impl RustloaderApp {
         )
     }
 
+    /// Send searches to the backend. One that can't be sent is answered
+    /// here, with the reason, so its source doesn't wait for ever.
+    fn send_searches(&mut self, commands: Vec<BackendCommand>) {
+        for command in commands {
+            let BackendCommand::Search { id, source, .. } = &command else {
+                continue;
+            };
+            let (id, source) = (*id, source.clone());
+            if !self.send_command(command) {
+                let why = self.status_message.clone();
+                self.search.answered(id, &source, Err(why));
+            }
+        }
+    }
+
+    /// Put a torrent's link or file in New Download's field, as if it had
+    /// been pasted there.
+    fn put_in_field(&mut self, text: String) {
+        self.current_view = View::Main;
+        self.url_input = text;
+        self.url_error = None;
+        self.analysis = Analysis::Idle;
+    }
+
+    /// Put a torrent's link or file in New Download's field and check it.
+    /// Nothing starts: the card it leads to has the Download button.
+    fn check_in_field(&mut self, text: String) {
+        self.put_in_field(text);
+        self.check_link();
+    }
+
     /// Send the field's link to be checked (New Download's first step).
     fn check_link(&mut self) {
         if self.url_input.is_empty() {
             return;
         }
-        if let Some(summary) = torrent_summary(&self.url_input) {
-            self.analysis = Analysis::Torrent(summary);
-            self.status_message = "Torrents aren't supported yet".to_string();
-            return;
-        }
+        let torrent = torrent_source(&self.url_input);
         self.show_error_details = false;
-        self.status_message = "Checking your link…".to_string();
+        self.status_message = match &torrent {
+            Some(TorrentSource::Magnet(_)) => "Looking for peers with this torrent's file list…",
+            Some(_) => "Reading the torrent…",
+            None => "Checking your link…",
+        }
+        .to_string();
         if self.bridge_active.is_some() {
             // An extension request's check starts its download when it ends,
             // so it is never replaced: this link waits for it.
@@ -627,7 +1108,13 @@ impl RustloaderApp {
         }
         // A check still running for another link ends here; the backend
         // answers only the newest.
-        if self.send_check(self.url_input.clone(), None) {
+        let sent = match torrent {
+            Some(source) => {
+                self.send_check_with(|id| BackendCommand::InspectTorrent { id, source })
+            }
+            None => self.send_check(self.url_input.clone(), None),
+        };
+        if sent {
             self.analysis = Analysis::Checking(self.url_input.clone());
         }
     }
@@ -686,6 +1173,123 @@ impl RustloaderApp {
         }
     }
 
+    /// Play `address`, a file of the torrent of `task_id`, in Rustloader's
+    /// own window. False when it is another app's to play: a kind macOS
+    /// does not read, or a window that won't open (as in a test, which is
+    /// not on the main thread).
+    fn watch_here(&mut self, task_id: &str, address: &str) -> bool {
+        if !crate::stream::plays_in_quicktime(address) {
+            return false;
+        }
+        let task = self.active_downloads.iter().find(|task| task.id == task_id);
+        let finished = task.is_some_and(|task| task.status == "Completed");
+        let title = task.map_or_else(|| "Rustloader".to_string(), |task| task.title.clone());
+        match Player::open(address, &title) {
+            Ok(player) => {
+                self.status_message = watching_line(&title, &Phase::Loading);
+                // One film at a time: the last one's window closes here.
+                self.watching = Some(Watching {
+                    task_id: task_id.to_string(),
+                    title,
+                    address: address.to_string(),
+                    player,
+                    phase: Phase::Loading,
+                    position: 0.0,
+                    played: false,
+                    finished,
+                });
+                true
+            }
+            Err(why) => {
+                tracing::warn!("{why}; opening another app instead");
+                false
+            }
+        }
+    }
+
+    /// Hand a film's address, or the reason there is none, to another app:
+    /// QuickTime Player, IINA or VLC (`player_command`). `tried_here`:
+    /// Rustloader's own player could not start it.
+    fn watch_elsewhere(
+        &mut self,
+        address: Result<String, String>,
+        tried_here: bool,
+    ) -> Command<Message> {
+        match address.and_then(|address| player_command(&address, tried_here, app_installed)) {
+            Ok(command) => {
+                self.status_message = "Opening the player…".to_string();
+                Command::perform(
+                    async move {
+                        run_launcher(vec![command], OPEN_TIMEOUT)
+                            .await
+                            .err()
+                            .map(|e| format!("Couldn't open the player: {e}"))
+                    },
+                    |failed| failed.map_or(Message::Tick, Message::OpenFailed),
+                )
+            }
+            Err(why) => {
+                self.status_message = why;
+                Command::none()
+            }
+        }
+    }
+
+    /// Follow the film in the player window: say when it waits for the
+    /// download, close it when its window was closed or its download
+    /// stopped (the address it reads stops answering then), and hand a film
+    /// it could not start to another app.
+    fn follow_player(&mut self) -> Command<Message> {
+        let Some(watching) = &mut self.watching else {
+            return Command::none();
+        };
+        let state = watching.player.state();
+        let said = match state.phase {
+            // The system's words are shown and logged: never with the
+            // film's address, which holds its key.
+            Phase::Failed(why) => Phase::Failed(why.replace(&watching.address, "its address")),
+            said => said,
+        };
+        let phase = phase_seen(said, state.position, watching.position);
+        watching.position = state.position;
+        let status = self
+            .active_downloads
+            .iter()
+            .find(|task| task.id == watching.task_id)
+            .map(|task| task.status.as_str());
+        watching.finished |= status == Some("Completed");
+        if !state.open {
+            self.status_message = "Ready".to_string();
+            self.watching = None;
+        } else if !film_can_be_read(status, watching.finished) {
+            self.status_message = "The player closed: the download is not running".to_string();
+            self.watching = None;
+        } else if let (Phase::Failed(why), false) = (&phase, watching.played) {
+            tracing::warn!("Rustloader's player can't play it ({why}); opening another app");
+            let address = watching.address.clone();
+            self.watching = None;
+            return self.watch_elsewhere(Ok(address), true);
+        } else if phase != watching.phase {
+            self.status_message = watching_line(&watching.title, &phase);
+            let title = match &phase {
+                Phase::Waiting => format!("{} — waiting for the download", watching.title),
+                Phase::Failed(_) => format!("{} — can't be played", watching.title),
+                _ => watching.title.clone(),
+            };
+            watching.player.set_title(&title);
+            watching.played |= phase == Phase::Playing;
+            watching.phase = phase;
+        }
+        Command::none()
+    }
+
+    /// How the film in Rustloader's player is doing, if one is open.
+    pub fn watching(&self) -> Option<(&Player, &Phase)> {
+        self.watching
+            .as_ref()
+            .map(|watching| (&watching.player, &watching.phase))
+    }
+
     /// Hand a command to the backend actor, reporting failure rather than
     /// swallowing it.
     ///
@@ -694,6 +1298,12 @@ impl RustloaderApp {
     /// construction can fail: no yt-dlp, or event-log/organizer init trouble)
     /// or when its queue is full, and discarding that error made the click do
     /// nothing at all, with nothing said anywhere.
+    /// What a torrent's Queue row knows beyond any download's.
+    fn torrent_row(&mut self, task_id: &str) -> Option<&mut TorrentRow> {
+        let task = self.active_downloads.iter_mut().find(|t| t.id == task_id);
+        task.and_then(|t| t.torrent.as_mut())
+    }
+
     fn send_command(&mut self, command: BackendCommand) -> bool {
         match deliver_command(&self.backend_sender, command) {
             Ok(()) => true,
@@ -790,6 +1400,10 @@ impl Application for RustloaderApp {
     type Flags = Vec<String>;
 
     fn new(startup_warnings: Self::Flags) -> (Self, Command<Message>) {
+        // The event loop exists by now and has not run: a link or file the
+        // app was launched to open arrives after this.
+        crate::utils::opened::listen();
+
         // Initialize settings
         let mut settings = AppSettings::default();
 
@@ -893,6 +1507,8 @@ impl Application for RustloaderApp {
             cookies_from_browser: settings.cookies_from_browser.clone().unwrap_or_default(),
             cookie_browser_options: crate::utils::cookies::detect_browsers(),
             clipboard_monitoring: settings.clipboard_monitoring,
+            seeding: settings.seeding,
+            watching: None,
             clipboard_watch: ClipboardWatch::new(),
             detected_url: None,
             browser_bridge: settings.browser_bridge,
@@ -933,6 +1549,7 @@ impl Application for RustloaderApp {
             settings_section: SettingsSection::default(),
             url_error: location_conflict.clone(),
             location_error: location_conflict,
+            search: SearchPage::default(),
         };
 
         // The once-per-launch checks (Rustloader, and the download component
@@ -992,6 +1609,10 @@ impl Application for RustloaderApp {
                             self.start_download(info, insecure_tls);
                         }
                     }
+                    Analysis::Torrent(card) if card.link == self.url_input => {
+                        let card = (**card).clone();
+                        self.start_torrent(card);
+                    }
                     _ => self.check_link(),
                 }
                 Command::none()
@@ -1031,10 +1652,12 @@ impl Application for RustloaderApp {
                 // the `downloads` table (#34 remains the sole writer).
                 let mut should_refresh_history = false;
                 let mut thumbnail_fetch = Command::none();
+                let mut player = Command::none();
                 match *event {
                     // A check that was replaced: its answer is for another link.
                     BackendEvent::ExtractionStarted { id }
                     | BackendEvent::ExtractionCompleted { id, .. }
+                    | BackendEvent::TorrentInspected { id, .. }
                         if id != self.extraction_id => {}
                     BackendEvent::ExtractionStarted { .. } => {
                         self.status_message = "Extracting video information...".to_string();
@@ -1097,6 +1720,108 @@ impl Application for RustloaderApp {
                             self.status_message = "Ready".to_string();
                         }
                     }
+                    BackendEvent::TorrentInspected { result, .. } => {
+                        self.is_extracting = false;
+                        let checked = match std::mem::take(&mut self.analysis) {
+                            Analysis::Checking(url) => Some(url),
+                            other => {
+                                self.analysis = other;
+                                None
+                            }
+                        };
+                        let current = checked.as_deref() == Some(self.url_input.as_str());
+                        match result {
+                            Ok(preview) if current => {
+                                let magnet = crate::torrent::parse_magnet(&self.url_input).ok();
+                                let listed: BTreeSet<usize> =
+                                    preview.files.iter().map(|file| file.index).collect();
+                                // BEP 53: the files the link itself asks for,
+                                // where the torrent has them.
+                                let asked: BTreeSet<usize> = magnet
+                                    .as_ref()
+                                    .and_then(|magnet| magnet.select_only.as_ref())
+                                    .map(|only| {
+                                        only.iter()
+                                            .copied()
+                                            .filter(|index| listed.contains(index))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                self.status_message = format!("Ready: {}", preview.name);
+                                self.analysis = Analysis::Torrent(Box::new(TorrentCard {
+                                    link: self.url_input.clone(),
+                                    preview: *preview,
+                                    magnet: magnet.map(|magnet| magnet.link),
+                                    selected: if asked.is_empty() { listed } else { asked },
+                                }));
+                            }
+                            Err(why) if current => {
+                                self.status_message = "Couldn't add this torrent".to_string();
+                                self.analysis = Analysis::TorrentFailed(why);
+                            }
+                            _ => {}
+                        }
+                        // The extension's requests that waited for this check.
+                        self.finish_bridge_request();
+                        let queued = self.check_queued.take();
+                        if queued.as_deref() == Some(self.url_input.as_str()) && !current {
+                            self.check_link();
+                        } else if !current && !self.is_extracting {
+                            // The link changed while it was being checked.
+                            self.status_message = "Ready".to_string();
+                        }
+                    }
+                    BackendEvent::TorrentFiles { task_id, result } => {
+                        if let Some(row) = self
+                            .active_downloads
+                            .iter_mut()
+                            .find(|t| t.id == task_id)
+                            .and_then(|t| t.torrent.as_mut())
+                        {
+                            match result {
+                                Ok((preview, selected)) => {
+                                    let selected: BTreeSet<usize> = selected.into_iter().collect();
+                                    row.files = Some(TorrentFiles {
+                                        preview: *preview,
+                                        applied: selected.clone(),
+                                        selected,
+                                    });
+                                    row.files_error = None;
+                                }
+                                Err(why) => row.files_error = Some(why),
+                            }
+                        }
+                    }
+                    BackendEvent::SearchAnswered { id, source, result } => {
+                        self.search.answered(id, &source, result);
+                    }
+                    BackendEvent::TorrentShare { task_id, state } => {
+                        if let Some(row) = self.torrent_row(&task_id) {
+                            row.share = Some(state);
+                        }
+                    }
+                    BackendEvent::TorrentDataDeleted { task_id, result } => match result {
+                        Ok(deleted) => {
+                            self.active_downloads.retain(|t| t.id != task_id);
+                            self.status_message = format!(
+                                "Removed the torrent and deleted {deleted} file{}",
+                                if deleted == 1 { "" } else { "s" }
+                            );
+                        }
+                        Err(why) => {
+                            if let Some(row) = self.torrent_row(&task_id) {
+                                row.share = Some(ShareState::Idle(Some(why)));
+                            }
+                        }
+                    },
+                    BackendEvent::WatchReady { task_id, result } => {
+                        let here = result
+                            .as_deref()
+                            .is_ok_and(|address| self.watch_here(&task_id, address));
+                        if !here {
+                            player = self.watch_elsewhere(result, false);
+                        }
+                    }
                     BackendEvent::DownloadStarted {
                         task_id,
                         video_info,
@@ -1129,27 +1854,43 @@ impl Application for RustloaderApp {
                             last_progress_at: Instant::now(),
                             was_resumed_after_failure: false,
                             details_open: false,
+                            torrent: video_info
+                                .url
+                                .starts_with("magnet:")
+                                .then(TorrentRow::default),
                         };
+                        // A torrent's row knows its files from the start:
+                        // which of them Watch plays.
+                        if task_ui.torrent.is_some() {
+                            self.send_command(BackendCommand::TorrentFiles(task_id));
+                        }
                         self.active_downloads.push(task_ui);
                         self.status_message = format!("Added to queue: {}", video_info.title);
                     }
                     BackendEvent::TasksRestored { tasks } => {
-                        let restored = tasks.len();
+                        // A finished torrent that is shared comes back too.
+                        let restored = tasks.iter().filter(|t| t.status != "Completed").count();
                         for task in tasks {
                             if self.active_downloads.iter().any(|t| t.id == task.task_id) {
                                 continue;
                             }
+                            if task.url.starts_with("magnet:") {
+                                self.send_command(BackendCommand::TorrentFiles(
+                                    task.task_id.clone(),
+                                ));
+                            }
                             self.active_downloads.push(DownloadTaskUI {
+                                torrent: task.url.starts_with("magnet:").then(TorrentRow::default),
                                 id: task.task_id,
                                 title: task.title,
                                 url: task.url,
-                                progress: 0.0,
+                                progress: if task.file_path.is_some() { 1.0 } else { 0.0 },
                                 speed: 0.0,
                                 status: task.status,
                                 downloaded_mb: 0.0,
-                                total_mb: 0.0,
+                                total_mb: task.file_size.unwrap_or(0) as f64 / (1024.0 * 1024.0),
                                 eta_seconds: None,
-                                file_path: None,
+                                file_path: task.file_path,
                                 error_message: None,
                                 // Byte counts live in the engine, not the event
                                 // log, so a restored row starts at zero and
@@ -1182,12 +1923,19 @@ impl Application for RustloaderApp {
                             }
                         }
                     }
-                    BackendEvent::DownloadCompleted { task_id, file_path } => {
+                    BackendEvent::DownloadCompleted {
+                        task_id,
+                        file_path,
+                        file_size,
+                    } => {
                         if let Some(task) =
                             self.active_downloads.iter_mut().find(|t| t.id == task_id)
                         {
                             task.status = "Completed".to_string();
                             task.progress = 1.0;
+                            if let Some(bytes) = file_size {
+                                task.total_mb = bytes as f64 / (1024.0 * 1024.0);
+                            }
                             if let Some(p) = file_path {
                                 task.file_path = Some(p);
                             }
@@ -1223,10 +1971,15 @@ impl Application for RustloaderApp {
                         let pending = self.pending_start.take_if(|(_, started)| *started == url);
                         self.status_message = if let Some((text, _)) = pending {
                             if text == self.url_input {
-                                self.analysis = Analysis::Failed {
-                                    kind: classify_error(&error),
-                                    detail: error_detail(&error),
-                                };
+                                if matches!(self.analysis, Analysis::Torrent(_)) {
+                                    // Its card stays: the files ticked are kept.
+                                    self.url_error = Some(error.clone());
+                                } else {
+                                    self.analysis = Analysis::Failed {
+                                        kind: classify_error(&error),
+                                        detail: error_detail(&error),
+                                    };
+                                }
                             }
                             "Couldn't start this download".to_string()
                         } else {
@@ -1240,7 +1993,7 @@ impl Application for RustloaderApp {
                 } else {
                     Command::none()
                 };
-                Command::batch([history, thumbnail_fetch])
+                Command::batch([history, thumbnail_fetch, player])
             }
 
             Message::ThumbnailLoaded(page, handle) => {
@@ -1279,7 +2032,11 @@ impl Application for RustloaderApp {
             }
 
             Message::ClearAllCompleted => {
-                self.active_downloads.retain(|t| t.status != "Completed");
+                // A finished torrent that is shared is still at work.
+                let shared =
+                    |t: &DownloadTaskUI| t.torrent.as_ref().is_some_and(TorrentRow::shared);
+                self.active_downloads
+                    .retain(|t| t.status != "Completed" || shared(t));
                 self.send_command(BackendCommand::ClearCompleted);
                 Command::none()
             }
@@ -1298,6 +2055,171 @@ impl Application for RustloaderApp {
                     }
                 }
                 self.send_command(BackendCommand::ResumeDownload(task_id));
+                Command::none()
+            }
+
+            Message::OpenTorrentFile => Command::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Torrent files", &["torrent"])
+                        .pick_file()
+                        .await
+                        .map(|file| file.path().to_path_buf())
+                },
+                Message::TorrentFileChosen,
+            ),
+
+            Message::TorrentFileChosen(path) => {
+                if let Some(path) = path {
+                    let text = path.to_string_lossy().to_string();
+                    if torrent_source(&text).is_some() {
+                        self.check_in_field(text);
+                    } else {
+                        self.status_message = format!("{} is not a .torrent file", path.display());
+                    }
+                }
+                Command::none()
+            }
+
+            // `tools/local-ci/check-open-handler.sh` reads the lines logged
+            // here.
+            Message::OpenedBySystem(address) => match torrent_source(&address) {
+                Some(TorrentSource::File(path)) => {
+                    tracing::info!("macOS asked to open a .torrent file");
+                    self.update(Message::TorrentFileChosen(Some(path)))
+                }
+                Some(TorrentSource::Magnet(link)) => {
+                    tracing::info!("macOS asked to open a magnet link");
+                    // Not checked until asked: a check joins the link's
+                    // swarm and calls its trackers, and any page or app can
+                    // hand a link over.
+                    self.put_in_field(link);
+                    self.status_message =
+                        "A magnet link was opened with Rustloader. Press Download to check it"
+                            .to_string();
+                    Command::none()
+                }
+                // Only what the bundle says it opens is taken from outside.
+                _ => {
+                    tracing::info!("macOS asked to open something that is not a torrent");
+                    self.status_message =
+                        "Rustloader opens magnet links and .torrent files".to_string();
+                    Command::none()
+                }
+            },
+
+            Message::TorrentFileToggled { task, index, on } => {
+                if let Some((_, selected)) = self.torrent_selection(task.as_deref()) {
+                    if on {
+                        selected.insert(index);
+                    } else {
+                        selected.remove(&index);
+                    }
+                }
+                Command::none()
+            }
+
+            Message::TorrentFilesToggled { task, folder, on } => {
+                if let Some((preview, selected)) = self.torrent_selection(task.as_deref()) {
+                    tick_files(preview, selected, &folder, on);
+                }
+                Command::none()
+            }
+
+            Message::WatchTorrent { task, file } => {
+                self.send_command(BackendCommand::WatchTorrentFile {
+                    task_id: task,
+                    file,
+                });
+                Command::none()
+            }
+
+            Message::SeedTorrent(task_id) => {
+                self.send_command(BackendCommand::SeedTorrent(task_id));
+                Command::none()
+            }
+
+            Message::StopSeeding(task_id) => {
+                self.send_command(BackendCommand::StopSeeding(task_id));
+                Command::none()
+            }
+
+            Message::RecheckTorrent(task_id) => {
+                self.send_command(BackendCommand::RecheckTorrent(task_id));
+                Command::none()
+            }
+
+            Message::AskDeleteTorrentFiles(task_id, ask) => {
+                if let Some(row) = self.torrent_row(&task_id) {
+                    row.confirm_delete = ask;
+                }
+                Command::none()
+            }
+
+            Message::DeleteTorrentFiles(task_id) => {
+                if let Some(row) = self.torrent_row(&task_id) {
+                    row.confirm_delete = false;
+                }
+                // The film in the player is read from these files.
+                if self.watching.as_ref().is_some_and(|w| w.task_id == task_id) {
+                    self.watching = None;
+                }
+                self.send_command(BackendCommand::RemoveTorrentAndData(task_id));
+                Command::none()
+            }
+
+            Message::SeedAfterDownloadToggled(on) => {
+                self.seeding.after_download = on;
+                self.send_command(BackendCommand::UpdateSeeding(self.seeding));
+                Command::none()
+            }
+
+            Message::SeedRatioChanged(label) => {
+                let ratios = crate::gui::views::settings_view::RATIOS.iter();
+                let ratio = { ratios }.find(|(name, _)| *name == label);
+                self.seeding.ratio = ratio.and_then(|(_, ratio)| *ratio);
+                self.send_command(BackendCommand::UpdateSeeding(self.seeding));
+                Command::none()
+            }
+
+            Message::UploadLimitChanged(label) => {
+                let limits = crate::gui::views::settings_view::UPLOAD_LIMITS.iter();
+                let limit = { limits }.find(|(name, _)| *name == label);
+                self.seeding.upload_limit = limit.and_then(|(_, limit)| *limit);
+                self.send_command(BackendCommand::UpdateSeeding(self.seeding));
+                Command::none()
+            }
+
+            Message::ShowTorrentFiles(task_id) => {
+                let row = self
+                    .active_downloads
+                    .iter_mut()
+                    .find(|t| t.id == task_id)
+                    .and_then(|t| t.torrent.as_mut());
+                let mut ask = false;
+                if let Some(row) = row {
+                    row.files_open = !row.files_open;
+                    ask = row.files_open && row.files.is_none();
+                }
+                if ask {
+                    self.send_command(BackendCommand::TorrentFiles(task_id));
+                }
+                Command::none()
+            }
+
+            Message::ApplyTorrentFiles(task_id) => {
+                let selected = self
+                    .torrent_selection(Some(&task_id))
+                    .map(|(_, selected)| selected.iter().copied().collect::<Vec<_>>());
+                if let Some(selected) = selected {
+                    if selected.is_empty() {
+                        self.status_message = "Pick at least one file of this torrent".to_string();
+                    } else if self
+                        .send_command(BackendCommand::SelectTorrentFiles { task_id, selected })
+                    {
+                        self.status_message = "Changing this torrent's files…".to_string();
+                    }
+                }
                 Command::none()
             }
 
@@ -1390,6 +2312,79 @@ impl Application for RustloaderApp {
             // View navigation
             Message::SwitchToQueue => {
                 self.current_view = View::Queue;
+                Command::none()
+            }
+
+            Message::SwitchToSearch => {
+                self.current_view = View::Search;
+                Command::none()
+            }
+
+            Message::SearchWordsChanged(words) => {
+                self.search.words = words.chars().take(200).collect();
+                Command::none()
+            }
+
+            Message::SearchKindPicked(label) => {
+                self.search.kind = search::Kind::ALL
+                    .into_iter()
+                    .find(|kind| kind.label() == label);
+                Command::none()
+            }
+
+            Message::SearchSourceToggled(source, on) => {
+                if on {
+                    self.search.off.remove(source);
+                } else {
+                    self.search.off.insert(source);
+                }
+                Command::none()
+            }
+
+            Message::SearchOpenLicenceToggled(on) => {
+                self.search.open_licence_only = on;
+                Command::none()
+            }
+
+            Message::SearchSubmitted => {
+                match self.search.start() {
+                    Ok(commands) => {
+                        self.status_message.clear();
+                        self.send_searches(commands);
+                    }
+                    Err(why) => self.status_message = why.to_string(),
+                }
+                Command::none()
+            }
+
+            Message::SearchMore(source) => {
+                if let Some(command) = self.search.more(source) {
+                    self.send_searches(vec![command]);
+                }
+                Command::none()
+            }
+
+            Message::SearchAdd(link) => {
+                // Same path as a pasted link: checked, then started from the
+                // New Download screen by the user (I-2, I-20).
+                if torrent_source(&link).is_some() {
+                    self.url_input = link;
+                    self.url_error = None;
+                    self.analysis = Analysis::Idle;
+                    self.current_view = View::Main;
+                    self.check_link();
+                }
+                Command::none()
+            }
+
+            Message::SearchOpenPage(page) => {
+                // Only a page on a source's own host opens (I-20).
+                if search::PROVIDERS
+                    .iter()
+                    .any(|source| search::on_hosts(source, &page))
+                {
+                    return open_in_background(page.into(), "Could not open the page".to_string());
+                }
                 Command::none()
             }
 
@@ -1702,6 +2697,15 @@ impl Application for RustloaderApp {
                         self.bridge_port = None;
                         self.bridge_error = Some(e);
                     }
+                    // A torrent from the browser is shown, never started:
+                    // it goes to New Download's field like a pasted link,
+                    // and the fetch of a .torrent address takes no cookies.
+                    BridgeEvent::Request(req) if torrent_source(&req.url).is_some() => {
+                        if let Some(cookies) = &req.cookies_file {
+                            let _ = std::fs::remove_file(cookies);
+                        }
+                        self.check_in_field(req.url);
+                    }
                     BridgeEvent::Request(req) => {
                         // Non-intrusive: a status-bar note, and the normal
                         // extract → auto-download path (I-2). If an
@@ -2009,6 +3013,7 @@ impl Application for RustloaderApp {
                     check_updates_on_launch: self.check_updates_on_launch,
                     browser_bridge: self.browser_bridge,
                     bridge_token: self.bridge_token.clone(),
+                    seeding: self.seeding,
                 };
 
                 // Save settings to database. The result is surfaced (see
@@ -2042,6 +3047,7 @@ impl Application for RustloaderApp {
             }
 
             Message::Tick => Command::none(), // No polling needed
+            Message::PlayerTick => self.follow_player(),
         }
     }
 
@@ -2102,11 +3108,32 @@ impl Application for RustloaderApp {
         // toggle is ON, poll the clipboard every 2s (`iced::time::every`,
         // tokio backend). Turning the toggle OFF removes the subscription
         // entirely — no timer runs and the clipboard is never read.
-        let mut subscriptions = vec![backend_events];
+        let mut subscriptions = vec![
+            backend_events,
+            // A .torrent file dropped on the window.
+            iced::event::listen_with(|event, _status| match event {
+                iced::Event::Window(_, iced::window::Event::FileDropped(path)) => {
+                    Some(Message::TorrentFileChosen(Some(path)))
+                }
+                _ => None,
+            }),
+            // A magnet link or .torrent file macOS handed to the app.
+            iced::subscription::unfold("opened-by-macos", (), |()| async {
+                let address = crate::utils::opened::next().await;
+                (Message::OpenedBySystem(address), ())
+            }),
+        ];
         if self.clipboard_monitoring {
             subscriptions.push(
                 iced::time::every(std::time::Duration::from_secs(2))
                     .map(|_| Message::ClipboardTick),
+            );
+        }
+        // Only while a film is open in Rustloader's player.
+        if self.watching.is_some() {
+            subscriptions.push(
+                iced::time::every(std::time::Duration::from_millis(500))
+                    .map(|_| Message::PlayerTick),
             );
         }
         // Browser bridge (opt-in): while the toggle is ON, this subscription
@@ -2209,7 +3236,7 @@ impl Application for RustloaderApp {
             .filter(|t| matches!(t.status.as_str(), "Downloading" | "Queued" | "Paused"))
             .count();
 
-        // Sidebar: the app's icon and name, the four places, the version.
+        // Sidebar: the app's icon and name, the five places, the version.
         let sidebar = container(
             column![
                 container(
@@ -2231,6 +3258,13 @@ impl Application for RustloaderApp {
                     "New Download",
                     View::Main,
                     Message::SwitchToMain,
+                    0
+                ),
+                nav(
+                    Icon::Search,
+                    "Search",
+                    View::Search,
+                    Message::SwitchToSearch,
                     0
                 ),
                 nav(
@@ -2318,6 +3352,7 @@ impl Application for RustloaderApp {
                     },
                 })
             }
+            View::Search => crate::gui::views::search_view(&self.search),
             View::Queue => crate::gui::views::queue_view(
                 &self.active_downloads,
                 self.show_advanced,
@@ -2337,6 +3372,7 @@ impl Application for RustloaderApp {
                     cookies_from_browser: &self.cookies_from_browser,
                     detected_browsers: &self.cookie_browser_options,
                     clipboard_monitoring: self.clipboard_monitoring,
+                    seeding: self.seeding,
                     check_updates_on_launch: self.check_updates_on_launch,
                     browser_bridge: self.browser_bridge,
                     bridge_token: self.bridge_token.as_deref(),
@@ -2755,6 +3791,11 @@ async fn load_settings_from_db(db_manager: &DatabaseManager) -> Result<AppSettin
         }
     }
 
+    // Load the sharing rules (absent/unreadable => nothing is shared unasked)
+    if let Some(value) = db_manager.get_setting("seeding").await? {
+        settings.seeding = serde_json::from_str(&value).unwrap_or_default();
+    }
+
     // Load output format (absent/unknown => Best, i.e. no conversion)
     if let Some(value) = db_manager.get_setting("output_format").await? {
         settings.output_format = OutputFormat::from_key(&value);
@@ -2826,6 +3867,10 @@ async fn save_settings_to_db(db_manager: &DatabaseManager, settings: &AppSetting
         .await?;
 
     db_manager
+        .save_setting("seeding", &serde_json::to_string(&settings.seeding)?)
+        .await?;
+
+    db_manager
         .save_setting(
             "check_updates_on_launch",
             &settings.check_updates_on_launch.to_string(),
@@ -2882,6 +3927,11 @@ mod settings_tests {
             // (F-EXT-001): reloading them proves pairing survives a restart.
             browser_bridge: true,
             bridge_token: Some("deadbeefdeadbeefdeadbeefdeadbeef".to_string()),
+            seeding: crate::torrent::SeedingRules {
+                after_download: true,
+                ratio: Some(2.0),
+                upload_limit: Some(250 * 1024),
+            },
             ..AppSettings::default()
         };
 
@@ -2901,6 +3951,7 @@ mod settings_tests {
         assert_eq!(loaded.max_concurrent, 7);
         assert_eq!(loaded.segments, 12);
         assert!(loaded.clipboard_monitoring);
+        assert_eq!(loaded.seeding, settings.seeding);
         assert!(!loaded.check_updates_on_launch);
         assert!(loaded.browser_bridge);
         assert_eq!(
@@ -3075,6 +4126,7 @@ mod progress_tests {
             last_progress_at,
             was_resumed_after_failure: false,
             details_open: false,
+            torrent: None,
         }
     }
 
@@ -3085,6 +4137,7 @@ mod progress_tests {
             downloaded,
             total: 10 * 1024 * 1024,
             eta: Some(30),
+            torrent: None,
         }
     }
 
@@ -3282,36 +4335,330 @@ mod engine_status_tests {
 }
 
 #[cfg(test)]
-mod torrent_tests {
-    use super::{torrent_summary, TorrentSummary};
+mod search_tests {
+    use super::*;
+    use crate::search::{Page, TorrentLink};
+
+    fn result(title: &str) -> SearchResult {
+        SearchResult {
+            title: title.to_string(),
+            about: None,
+            by: None,
+            kind: None,
+            size: None,
+            published: None,
+            licence: None,
+            page: "https://archive.org/details/x".to_string(),
+            link: TorrentLink::File("https://archive.org/download/x/x_archive.torrent".to_string()),
+        }
+    }
+
+    fn page(titles: &[&str], more: bool) -> Result<Page, String> {
+        Ok(Page {
+            results: titles.iter().map(|title| result(title)).collect(),
+            more,
+        })
+    }
+
+    /// The (id, source, page) of each search command.
+    fn sent(commands: &[BackendCommand]) -> Vec<(u64, String, u32)> {
+        let asked = commands.iter().map(|command| match command {
+            BackendCommand::Search { id, source, query } => (*id, source.clone(), query.page),
+            other => panic!("not a search: {other:?}"),
+        });
+        asked.collect()
+    }
 
     #[test]
-    fn magnet_links_are_summarised_and_torrent_files_are_files() {
+    fn a_search_asks_each_source_switched_on_and_nobody_without_a_word() {
+        let mut search = SearchPage::default();
+        assert!(
+            search.open_licence_only,
+            "open licences until chosen otherwise"
+        );
+        search.words = "  \"\" ".to_string();
+        assert_eq!(search.start().unwrap_err(), "Type a word to look for");
+        assert!(search.answers.is_empty());
+
+        search.words = "Night of the Living Dead".to_string();
+        search.kind = Some(search::Kind::Video);
+        search.off.insert("academic-torrents");
+        let commands = search.start().expect("commands");
         assert_eq!(
-            torrent_summary(
-                "magnet:?xt=urn:btih:ABCDEF0123&dn=Some+Name&tr=udp%3A%2F%2Fa&tr=udp%3A%2F%2Fb"
-            ),
-            Some(TorrentSummary {
-                name: Some("Some Name".to_string()),
-                hash: Some("abcdef0123".to_string()),
-                trackers: 2,
+            sent(&commands),
+            [
+                (1, "internet-archive".to_string(), 1),
+                (1, "linux-distributions".to_string(), 1)
+            ]
+        );
+        let BackendCommand::Search { query, .. } = &commands[0] else {
+            unreachable!()
+        };
+        assert_eq!(query.kind, Some(search::Kind::Video));
+        assert!(query.open_licence_only);
+        assert!(search.answers.iter().all(|answer| answer.waiting));
+
+        for source in search::PROVIDERS {
+            search.off.insert(source.id);
+        }
+        assert_eq!(
+            search.start().unwrap_err(),
+            "Choose at least one source to search"
+        );
+    }
+
+    #[test]
+    fn answers_fill_their_own_source_and_stale_ones_are_dropped() {
+        let mut search = SearchPage {
+            words: "roads".to_string(),
+            ..SearchPage::default()
+        };
+        search.start().expect("first");
+        search.words = "romance".to_string();
+        search.start().expect("second");
+        // The first search's answer arrives late.
+        search.answered(1, "internet-archive", page(&["old"], false));
+        assert!(search.answers[0].waiting);
+
+        search.answered(2, "internet-archive", page(&["a", "b"], true));
+        search.answered(2, "academic-torrents", Err("it answered 503".to_string()));
+        let archive = &search.answers[0];
+        assert_eq!(
+            (archive.waiting, archive.results.len(), archive.more),
+            (false, 2, true)
+        );
+        assert_eq!(search.answers[1].failed.as_deref(), Some("it answered 503"));
+        assert!(search.answers[2].waiting, "the third source is still asked");
+        // Nobody waits for a second answer from it.
+        search.answered(2, "internet-archive", page(&[], false));
+        assert_eq!(search.answers[0].results.len(), 2);
+    }
+
+    #[test]
+    fn more_results_adds_the_next_page_and_asks_again_after_a_failure() {
+        let mut search = SearchPage {
+            words: "roads".to_string(),
+            ..SearchPage::default()
+        };
+        search.start().expect("commands");
+        assert!(
+            search.more("internet-archive").is_none(),
+            "nothing shown yet"
+        );
+        search.answered(1, "internet-archive", page(&["a"], true));
+
+        let next = search.more("internet-archive").expect("page two");
+        assert_eq!(sent(&[next]), [(1, "internet-archive".to_string(), 2)]);
+        assert!(search.more("internet-archive").is_none(), "one at a time");
+        search.answered(1, "internet-archive", page(&["b"], true));
+        let titles = |search: &SearchPage| -> Vec<String> {
+            let results = search.answers[0].results.iter();
+            results.map(|result| result.title.clone()).collect()
+        };
+        assert_eq!(titles(&search), ["a", "b"]);
+
+        let third = search.more("internet-archive").expect("page three");
+        assert_eq!(sent(&[third]), [(1, "internet-archive".to_string(), 3)]);
+        search.answered(
+            1,
+            "internet-archive",
+            Err("it could not be reached".to_string()),
+        );
+        // What was found stays, and the same page is asked for again.
+        assert_eq!(titles(&search), ["a", "b"]);
+        assert!(search.answers[0].failed.is_some());
+        let again = search.more("internet-archive").expect("page three again");
+        assert_eq!(sent(&[again]), [(1, "internet-archive".to_string(), 3)]);
+        search.answered(1, "internet-archive", page(&["c"], false));
+        assert_eq!(titles(&search), ["a", "b", "c"]);
+        assert!(
+            search.more("internet-archive").is_none(),
+            "that was the last"
+        );
+    }
+
+    #[test]
+    fn a_results_link_is_one_new_download_reads_as_a_torrent() {
+        // What "Add" hands to New Download is checked as a torrent, not sent
+        // to the video extractor.
+        for link in [
+            "https://archive.org/download/x/x_archive.torrent",
+            "https://academictorrents.com/download/fa25a56886572bfc0897428f9d85fe604635929e.torrent",
+            "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-desktop-amd64.iso.torrent",
+            "magnet:?xt=urn:btih:183b68f910ff6d73eaac7e06d65042324b09c413&dn=archlinux.iso",
+        ] {
+            assert!(torrent_source(link).is_some(), "{link}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod torrent_tests {
+    use super::{
+        film_can_be_read, phase_seen, player_command, tick_files, torrent_source, TorrentFiles,
+    };
+    use crate::backend::TorrentSource;
+    use crate::gui::player::Phase;
+    use crate::torrent::{RawFile, TorrentPreview};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_player_that_says_it_plays_and_stands_still_is_waiting() {
+        assert_eq!(phase_seen(Phase::Playing, 40.0, 40.0), Phase::Waiting);
+        assert_eq!(phase_seen(Phase::Playing, 40.5, 40.0), Phase::Playing);
+        // Dragged back along the timeline: it moved.
+        assert_eq!(phase_seen(Phase::Playing, 12.0, 40.0), Phase::Playing);
+        // Standing still is what a paused film does.
+        assert_eq!(phase_seen(Phase::Paused, 40.0, 40.0), Phase::Paused);
+        assert_eq!(phase_seen(Phase::Loading, 0.0, 0.0), Phase::Loading);
+    }
+
+    #[test]
+    fn a_film_outlives_its_finished_row_and_no_other() {
+        assert!(film_can_be_read(Some("Downloading"), false));
+        assert!(film_can_be_read(Some("Completed"), true));
+        for stopped in ["Paused", "Failed", "Cancelled", "Queued"] {
+            assert!(!film_can_be_read(Some(stopped), false), "{stopped}");
+            // Finished once, then started again and paused: not read now.
+            assert!(!film_can_be_read(Some(stopped), true), "{stopped}");
+        }
+        // Clear completed took the row of a finished download.
+        assert!(film_can_be_read(None, true));
+        // Removed while it was downloading.
+        assert!(!film_can_be_read(None, false));
+    }
+
+    #[test]
+    fn a_torrent_is_a_magnet_link_or_a_torrent_file_and_nothing_else_is() {
+        let magnet = " MAGNET:?xt=urn:btih:abcdef0123 ";
+        assert_eq!(
+            torrent_source(magnet),
+            Some(TorrentSource::Magnet(magnet.trim().to_string()))
+        );
+        assert_eq!(
+            torrent_source("/Users/me/Downloads/Ubuntu 26.04.TORRENT"),
+            Some(TorrentSource::File(PathBuf::from(
+                "/Users/me/Downloads/Ubuntu 26.04.TORRENT"
+            )))
+        );
+        // Without a drive letter this address names no file on Windows.
+        #[cfg(unix)]
+        assert_eq!(
+            torrent_source("file:///Users/me/a%20b.torrent"),
+            Some(TorrentSource::File(PathBuf::from("/Users/me/a b.torrent")))
+        );
+        let address = "https://example.org/files/ubuntu.iso.torrent?mirror=2";
+        assert_eq!(
+            torrent_source(address),
+            Some(TorrentSource::Url(address.to_string()))
+        );
+        for other in [
+            "https://www.youtube.com/watch?v=x",
+            "https://example.org/torrent",
+            "https://example.org/a.torrent.zip",
+            "/Users/me/movie.mp4",
+            "relative/a.torrent",
+            "ftp://example.org/a.torrent",
+            "not a link",
+            "",
+        ] {
+            assert_eq!(torrent_source(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_folders_box_ticks_the_files_under_it_and_no_others() {
+        let file = |path: &str| RawFile {
+            components: path.split('/').map(str::to_string).collect(),
+            length: 1,
+            padding: false,
+        };
+        let raw = [file("a/1"), file("a/b/2"), file("ab/3"), file("4")];
+        let preview =
+            TorrentPreview::new("ab".repeat(20), Some("t"), false, &raw, 1, vec![], false)
+                .expect("preview");
+        let mut selected = BTreeSet::new();
+        tick_files(&preview, &mut selected, "a/", true);
+        assert_eq!(
+            selected,
+            BTreeSet::from([0, 1]),
+            "not ab/, which only starts alike"
+        );
+        tick_files(&preview, &mut selected, "a/b/", false);
+        assert_eq!(selected, BTreeSet::from([0]));
+        tick_files(&preview, &mut selected, "", true);
+        assert_eq!(selected, BTreeSet::from([0, 1, 2, 3]));
+        tick_files(&preview, &mut selected, "", false);
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn watch_plays_the_largest_film_being_downloaded_in_a_player_that_reads_it() {
+        let file = |path: &str, length| RawFile {
+            components: path.split('/').map(str::to_string).collect(),
+            length,
+            padding: false,
+        };
+        let raw = [
+            file("film.mkv", 900),
+            file("extras/trailer.MP4", 50),
+            file("extras/song.mp3", 70),
+            file("cover.jpg", 5000),
+        ];
+        let preview =
+            TorrentPreview::new("ab".repeat(20), Some("t"), false, &raw, 1, vec![], false)
+                .expect("preview");
+        let place = |path: &str| {
+            let file = preview.files.iter().find(|file| file.path == path);
+            file.expect("listed").index
+        };
+        let downloading = |paths: &[&str]| TorrentFiles {
+            preview: preview.clone(),
+            selected: BTreeSet::new(),
+            applied: paths.iter().map(|path| place(path)).collect(),
+        };
+        let all = [
+            "film.mkv",
+            "extras/trailer.MP4",
+            "extras/song.mp3",
+            "cover.jpg",
+        ];
+        assert_eq!(downloading(&all).watchable(), Some(place("film.mkv")));
+        assert_eq!(
+            downloading(&all[1..]).watchable(),
+            Some(place("extras/song.mp3")),
+            "of the files being downloaded, not of the torrent's"
+        );
+        assert_eq!(downloading(&["cover.jpg"]).watchable(), None);
+
+        let chosen = |address: &str, tried_here: bool, apps: &[&str]| {
+            player_command(address, tried_here, |app| apps.contains(&app)).map(|player| {
+                let args = player
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().to_string());
+                (
+                    player.get_program().to_string_lossy().to_string(),
+                    args.collect::<Vec<_>>(),
+                )
             })
-        );
-        assert_eq!(
-            torrent_summary("magnet:?xt=urn:sha1:XYZ"),
-            Some(TorrentSummary {
-                name: None,
-                hash: None,
-                trackers: 0,
-            })
-        );
-        // The .torrent file itself downloads like any other file.
-        assert_eq!(
-            torrent_summary("https://example.org/ubuntu.iso.torrent"),
-            None
-        );
-        assert_eq!(torrent_summary("https://www.youtube.com/watch?v=x"), None);
-        assert_eq!(torrent_summary("not a link"), None);
+        };
+        let with = |app: &str, address: &str| {
+            let args = ["-a", app, address].map(str::to_string).to_vec();
+            Ok(("/usr/bin/open".to_string(), args))
+        };
+        let opened = |address: &str, apps: &[&str]| chosen(address, false, apps);
+        let mp4 = "http://127.0.0.1:5000/0123/trailer.MP4";
+        let mkv = "http://127.0.0.1:5000/0123/film.mkv";
+        assert_eq!(opened(mp4, &["IINA", "VLC"]), with("QuickTime Player", mp4));
+        // What Rustloader's player could not start: a different player
+        // first, QuickTime Player if there is no other.
+        assert_eq!(chosen(mp4, true, &["VLC"]), with("VLC", mp4));
+        assert_eq!(chosen(mp4, true, &[]), with("QuickTime Player", mp4));
+        assert_eq!(opened(mkv, &["IINA", "VLC"]), with("IINA", mkv));
+        assert_eq!(opened(mkv, &["VLC"]), with("VLC", mkv));
+        let none = opened(mkv, &[]).expect_err("no player reads it");
+        assert!(none.contains("Install IINA or VLC"), "{none}");
     }
 }
 

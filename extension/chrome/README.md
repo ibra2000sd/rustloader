@@ -40,6 +40,11 @@ With Rustloader running:
   **Download with Rustloader**. The icon flashes **✓** when the app accepted
   the request or **!** when something failed — the Options page shows the
   last error.
+- **Right-click a magnet link** → **Download with Rustloader** (Rustloader
+  0.14.0 and later). The link is sent alone: no cookies and no page address
+  go with it. Rustloader shows what the torrent holds on New Download and
+  starts nothing until you press Download there. A link to a `.torrent`
+  file is shown the same way.
 
 ## What it can access, and why
 
@@ -78,7 +83,7 @@ The sniffer's URL/content-type filtering and the overlay's visibility
 decision are pure modules with node tests:
 
 ```
-node --test extension/chrome/media-filter.test.js extension/chrome/overlay-logic.test.js
+node --test extension/chrome/media-filter.test.js extension/chrome/overlay-logic.test.js extension/chrome/target.test.js
 ```
 
 (`package.json` here only marks the directory as ES modules for node; Chrome

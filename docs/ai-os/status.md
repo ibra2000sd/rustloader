@@ -3,7 +3,7 @@
 > Update at the end of any session that lands work. This file — not `ROADMAP.md`
 > or `README.md` — is the live source of truth for "where are we".
 
-**As of:** 2026-12-04
+**As of:** 2026-12-05
 **Released version:** v0.13.0, GitHub's Latest release and the first
 macOS-only one (DEC-21, DEC-27), published 2026-12-04 (tag `v0.13.0` at `main`
 `62cb4fe`, #114; see `CHANGELOG.md`). It holds M1 (#113: security and
@@ -26,6 +26,50 @@ Apple Silicon (the runner only starts it), and Linux or Windows beyond CI's
 non-blocking jobs.
 **Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
 M1's record: `docs/engineering/next-generation/M1_LEDGER.md`.
+**Release candidate (2026-12-05, not published): v0.14.0, which is M2,
+torrents.** Proposed to `main` as one pull request; it is not a release
+until its gates pass (BLK-3: the owner's complete text of 2026-12-05 allows
+one release then). This paragraph is replaced by the release's
+record once it is published. Built and
+tested on a loopback swarm (one Intel Mac, macOS 13): magnet links and
+`.torrent` files (picked, dropped on the window, or from an address) are
+described before any of their files is downloaded, files are chosen per file
+or folder,
+the download runs as a queue task with Pause, Resume, Cancel and a change of
+files while it runs, every piece is verified, and finished files land in
+`<library>/Torrents`. A video or audio file of a running torrent can be
+watched in Rustloader's own player window (IINA or VLC for containers macOS
+does not read) through a server on `127.0.0.1` that serves verified bytes
+only (I-19). For that window the app is signed ad hoc with the hardened
+runtime (DEC-34; no Developer ID and no notarization, BLK-2 stands): in an
+unsigned bundle macOS asked for the microphone and the film did not start. A Search page finds torrents in the
+Internet Archive, Academic Torrents and four Linux distributions' own lists
+and hands a result to New Download; it starts no download itself (I-20). A
+finished torrent can be rechecked, shared (off unless asked; with a ratio
+and an upload limit in Settings; from the library's files, which are only
+read) and removed together with the files it downloaded, after a question
+(I-21). A magnet link clicked in a browser, a `.torrent` file opened from
+Finder and a magnet link sent by the browser extension open on New
+Download and start nothing by themselves; a magnet link from macOS is not
+looked up until the user presses Download (I-22). Two reviews (correctness,
+security) were run on 2026-12-05 and their findings fixed or recorded
+(`docs/engineering/m2/ARCHITECTURE.md` section 11), and a second pair
+before the release, whose findings were each run before they were fixed;
+six checks live in patched copies of three librqbit crates (`patches/`). One run by hand on the
+public network on 2026-12-05: search results of all three sources opened, a
+12 MB dataset downloaded from a public swarm and verified, a magnet link's
+file list fetched from a peer (`PROTOCOL_MATRIX.md`, last section). Not
+built yet: web seeds, torrents from the command line. Not run yet: a large
+or interrupted download on a public swarm, an upload to a public peer. The
+release workflow checks the packaged app on its Apple Silicon and Intel
+runners (links and files from macOS among the steps) and runs the player
+check on the Apple Silicon one. A dry run on the candidate passed all of
+these (run 47538635621, 2026-12-05), after an earlier one had failed on
+Apple Silicon because the check itself ran the app without its tools; the
+player check on Intel was run by hand on one Mac, against that dry run's
+app. Nobody has used the window by hand on Apple Silicon. Record: `docs/engineering/m2/` (`ARCHITECTURE.md`,
+`PROTOCOL_MATRIX.md`, `TORRENT_ENGINE_DECISION.md`, `STATE_OF_THE_ART.md`,
+`WATCH_WHILE_DOWNLOADING.md`, `SEARCH.md`, `PERFORMANCE.md`).
 
 The sections below are earlier status, kept as history: the 2026-11-28 audit,
 then the 2026-07-03 status.

@@ -30,6 +30,8 @@ pub struct DownloadProgress {
     pub status: DownloadStatus,
     pub segments_completed: usize,
     pub total_segments: usize,
+    /// Set by the torrent engine only: phase, peers, upload, per-file bytes.
+    pub torrent: Option<crate::torrent::TorrentProgress>,
 }
 
 impl DownloadProgress {
@@ -43,6 +45,7 @@ impl DownloadProgress {
             status: DownloadStatus::Initializing,
             segments_completed: 0,
             total_segments,
+            torrent: None,
         }
     }
 

@@ -34,8 +34,10 @@ twice: on the Apple Silicon runner that built it, and on an Intel runner
 from the mounted `.dmg`. It checks that every program carries both
 architectures and needs no newer macOS than the app declares, that the
 licences are inside, that the bundled tools start, that the packaged program
-downloads a file intact, and that the window starts. A failed check means no
-draft.
+downloads a file intact, that the window starts, and that a magnet link and
+a `.torrent` file handed over by macOS reach it
+(`tools/local-ci/check-open-handler.sh`, which runs the program in a
+throwaway bundle of its own). A failed check means no draft.
 
 Hyphenated tags (`v0.13.0-rc.1`) publish as pre-releases.
 
@@ -77,8 +79,9 @@ hdiutil detach /tmp/rl-$V/mnt
 ```
 
 `--youtube` downloads one public video through the bundled tools, which the
-workflow does not do. The bundle is unsigned; signing and notarization
-(Developer ID required) are in [`SIGNING.md`](SIGNING.md).
+workflow does not do. The bundle is signed ad hoc with the hardened runtime
+(`scripts/build-macos-app.sh` says why) and has no Developer ID signature;
+signing with one and notarization are in [`SIGNING.md`](SIGNING.md).
 
 ### 3. Add the source of the GPL tools
 
@@ -138,8 +141,8 @@ The release notes:
 - start by saying the release is for macOS only. v0.12.0 on Windows and
   Linux checks GitHub for a newer release and will show its users the update
   notice, and those notes are where they learn there is no file for them;
-- say the app is not code-signed or notarized, and how to open it the first
-  time (README, "First run on macOS");
+- say the app has no Developer ID signature and is not notarized, and how to
+  open it the first time (README, "First run on macOS");
 - say that the app contains GPL builds of yt-dlp and ffmpeg, and that the two
   source archives on the same page are their source.
 

@@ -33,6 +33,10 @@ pub enum QueueEvent {
         /// so pre-existing event-log lines rehydrate with validation ON.
         #[serde(default)]
         insecure_tls: bool,
+        /// The torrent a torrent task downloads. Additive like the two
+        /// above, and left out of every other task's line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        torrent: Option<crate::torrent::TorrentSpec>,
     },
     /// A task started downloading
     TaskStarted {
@@ -64,6 +68,22 @@ pub enum QueueEvent {
     /// A task was cancelled/removed
     TaskRemoved {
         task_id: String,
+        timestamp: DateTime<Utc>,
+    },
+    /// The files a torrent task downloads were chosen again. A build from
+    /// before torrents skips the line, as it does any line it can't read.
+    TorrentSelection {
+        task_id: String,
+        selected: Vec<usize>,
+        timestamp: DateTime<Utc>,
+    },
+    /// A finished torrent's files began or stopped being shared; `uploaded`
+    /// is every byte uploaded for the task so far. A build from before
+    /// seeding skips the line.
+    TorrentSharing {
+        task_id: String,
+        seeding: bool,
+        uploaded: u64,
         timestamp: DateTime<Utc>,
     },
 }
