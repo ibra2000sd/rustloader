@@ -132,21 +132,27 @@ to it; if the feed's address changes, the source says it could not be read.
 Rustloader does not use the pause (I-17), so nothing here is affected. The
 faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4. Others had
 already taken both to librqbit, as a look on 2026-12-05 showed: the piece a
-pause strands is `ikatson/rqbit` issue 773 (of 2026-11-24), and the pause
-that is lost at the end of the first check is pull request 721 (of
+pause strands is `ikatson/rqbit` issue 773 (of 2026-11-24, UTC), and the
+pause that is lost at the end of the first check is pull request 721 (of
 2026-10-31). Both were open that day, so no issue was opened from here.
+The private report of B-TOR-005 only names the two faults, under "Not
+included", and its first follow-up says where they are tracked.
 
 Pull request 782 there changes how the errors of a pause are handled. It
-does not fix the stranded piece: issue 773's own program left the download
-unfinished in 8 of 12 runs on 9.1.0 and in 8 of 12 with 782's diff applied
-(2026-12-05; a debug build, with 120 ms between the pauses, because within
-the program's own 30 ms nothing was downloaded here). A comment with that
-result is drafted for issue 773 and not posted: librqbit's AI policy asks
-that a person reviews and edits a text written with AI before it is
-posted, so it waits for the owner.
+does not fix the stranded piece: issue 773's program (its timings made
+adjustable, and its wait ended once the download is finished) left the
+download unfinished in 8 of 12 runs on 9.1.0 and in 8 of 12 with 782's
+diff applied (2026-12-05; a debug build, with 120 ms of running before
+each pause). With the program's own 30 ms no run was left unfinished, 0 of
+12 with and 0 of 12 without the diff: less than 1 MiB of the 48 had
+arrived at any pause (seen in three more runs of the build with the
+diff). A comment with the 8-of-12 result is drafted for issue 773 and not
+posted: librqbit's AI policy asks that a person reviews and edits a text
+written with AI before it is posted, so it waits for the owner.
 
-Resume's hash pass can go when a librqbit release has the fix and it holds
-under Rustloader's own test (the decision record's open point 12).
+Resume's hash pass can go when a librqbit release has both fixes and its
+pause holds under Rustloader's own test (the decision record's open point
+12).
 
 ### B-TOR-005 — Six librqbit changes are patched here; reported upstream, no answer yet · open · SMALL
 A piece length of 0 divides by zero in `Lengths::new`; a base32 id of the
@@ -164,10 +170,11 @@ as `GHSA-cjg7-47xh-p65r` on `ikatson/rqbit` (in triage that day, and not
 public: a request for it without a sign-in gets a 404). The report says
 that these patched copies are public. Two private comments were added to
 it the same day: one compares it with pull request 776 there (public, of
-2026-11-26, not merged), which already covers part of it, and one says
-that the report was written with an AI assistant, as librqbit's AI policy
-asks. Still open: the maintainer's answer. Drop each patch when a release
-has its check.
+2026-11-26, UTC, not merged), which already covers part of it, and one
+says that the report was written with an AI assistant, as librqbit's AI
+policy asks, and that the first comment was posted without a person's
+review. Still open: the maintainer's answer. Drop each patch when a
+release has its check.
 
 ### B-TOR-006 — Limits the security review left · open · MEDIUM
 From `docs/engineering/m2/ARCHITECTURE.md` section 11. Each needs a change
