@@ -345,4 +345,4 @@ The repository roadmap calls BitTorrent "M3": `docs/engineering/next-generation/
 11. **Tracker addresses.** Closed on 2026-12-05. The filter judges an address as it is written; where a name resolves and where a tracker redirects are held to the same rule in a patched copy of librqbit-tracker-comms (`patches/librqbit-tracker-comms/PATCHED.md`).
 12. **Resume costs a hash pass** over the torrent's data (section 3.4). It can go when the engine's pause is fixed upstream and shown to hold under the same test.
 13. A finished torrent whose files could not be moved to the library stays, complete, in its temporary folder: a later start does not move it, because no log line holds its list of selected files.
-14. The two pause faults of section 3.4 are not reported upstream yet.
+14. The two pause faults of section 3.4 are tracked upstream by others' reports, both open on 2026-12-05 (`ikatson/rqbit` issue 773 and pull request 721); nothing was reported from here (backlog B-TOR-001).

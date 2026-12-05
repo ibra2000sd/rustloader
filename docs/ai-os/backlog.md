@@ -128,11 +128,25 @@ Search reads the feed its front page links (`database.xml`). The site's API
 pages answered 404 on 2026-12-04. If an API with stated terms appears, move
 to it; if the feed's address changes, the source says it could not be read.
 
-### B-TOR-001 — The engine's pause has two faults; they are not reported upstream · open · SMALL
+### B-TOR-001 — The engine's pause has two faults; both are tracked upstream, neither is fixed there · open · SMALL
 Rustloader does not use the pause (I-17), so nothing here is affected. The
-faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4 and should be
-reported to librqbit. The report of B-TOR-005 names that section and says
-they can go in a public issue; no such issue is open yet.
+faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4. Others had
+already taken both to librqbit, as a look on 2026-12-05 showed: the piece a
+pause strands is `ikatson/rqbit` issue 773 (of 2026-11-24), and the pause
+that is lost at the end of the first check is pull request 721 (of
+2026-10-31). Both were open that day, so no issue was opened from here.
+
+Pull request 782 there changes how the errors of a pause are handled. It
+does not fix the stranded piece: issue 773's own program left the download
+unfinished in 8 of 12 runs on 9.1.0 and in 8 of 12 with 782's diff applied
+(2026-12-05; a debug build, with 120 ms between the pauses, because within
+the program's own 30 ms nothing was downloaded here). A comment with that
+result is drafted for issue 773 and not posted: librqbit's AI policy asks
+that a person reviews and edits a text written with AI before it is
+posted, so it waits for the owner.
+
+Resume's hash pass can go when a librqbit release has the fix and it holds
+under Rustloader's own test (the decision record's open point 12).
 
 ### B-TOR-005 — Six librqbit changes are patched here; reported upstream, no answer yet · open · SMALL
 A piece length of 0 divides by zero in `Lengths::new`; a base32 id of the
@@ -148,8 +162,12 @@ the repository's private vulnerability reporting, not a public issue: sent
 on 2026-12-05 with the owner's approval, from the owner's GitHub account,
 as `GHSA-cjg7-47xh-p65r` on `ikatson/rqbit` (in triage that day, and not
 public: a request for it without a sign-in gets a 404). The report says
-that these patched copies are public. Still open: the maintainer's answer.
-Drop each patch when a release has its check.
+that these patched copies are public. Two private comments were added to
+it the same day: one compares it with pull request 776 there (public, of
+2026-11-26, not merged), which already covers part of it, and one says
+that the report was written with an AI assistant, as librqbit's AI policy
+asks. Still open: the maintainer's answer. Drop each patch when a release
+has its check.
 
 ### B-TOR-006 — Limits the security review left · open · MEDIUM
 From `docs/engineering/m2/ARCHITECTURE.md` section 11. Each needs a change
@@ -209,9 +227,11 @@ content that is a whole number of pieces the closing test adds the hash of
 no bytes. Rustloader makes no torrent itself (its tests and examples do,
 with sizes that avoid this) and refuses such a torrent: "its list of pieces
 doesn't match its size". Found on 2026-12-05 by `examples/torrent_bench.rs`.
-The report of B-TOR-005 describes it under "Not included" (it is not a
-security fault; the same lines are on upstream's `main`, `f23bacd`). Still
-to decide: whether one surplus hash of no bytes should be accepted.
+The same lines are on upstream's `main` (`f23bacd`). A fix is in the open
+pull request 776 of `ikatson/rqbit` (its commit `efa95362`, read on
+2026-12-05: one hash for each piece, with a test for files that end on a
+piece's end); it is not merged, and nothing was added to it from here.
+Still to decide: whether one surplus hash of no bytes should be accepted.
 
 ### B-TOR-010 — No free-space check before a torrent starts · open · SMALL
 A direct download of a known size is compared with the free space first
