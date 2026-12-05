@@ -104,7 +104,7 @@ Linux files stay on its release page and are not updated. The shared Rust
 code is kept portable and CI still builds and tests it on Linux and Windows,
 as a check that does not block a change. A finished torrent's files are
 read with a Unix-only call, so Recheck and Seed do not work on Windows; the
-eight tests that need them are skipped there. Whether the rest of the
+nine tests that need them are skipped there. Whether the rest of the
 Windows check passes was not known when this was written (backlog
 B-TOR-007). On Linux every test passes.
 **Workaround**: Use v0.12.0 on Windows or Linux, or build from source

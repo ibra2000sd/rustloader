@@ -178,18 +178,20 @@ without yt-dlp and fail only the downloads that need it.
 
 ### B-TOR-007 — Windows: Recheck and Seed are not there, and CI has not passed · open · SMALL
 CI's non-blocking Windows job (PR #116, 2026-12-05): on `71f0559`, 515
-library tests passed and 10 failed. Eight need `torrent::placed`, which
+library tests passed and 10 failed. Nine need `torrent::placed`, which
 reads a finished torrent's files with a positioned read written for Unix
 only (its `#[cfg(not(unix))]` branch answers "finished torrents can't be
 read on this system yet"), so Recheck and Seed do not work on Windows:
-those eight are now ignored off Unix. Two expected Unix paths
-(`backend::actor` compared a path joined with `/`; `gui::app::torrent_tests`
-read `file:///Users/…`) and were changed. Not known until the job gets
-further: whether the integration tests and clippy pass on Windows; neither
-has run there since the engine was added, because the library's tests
-failed first. To do: the Windows read
-(`std::os::windows::fs::FileExt::seek_read`, and a way to tell that a file
-was replaced), then take the eight tests' mark away. Windows is not a
+those nine are now ignored off Unix. Eight were ignored first, and two
+tests that expected Unix paths were changed (`backend::actor` compared a
+path joined with `/`; `gui::app::torrent_tests` read `file:///Users/…`); on
+that head, `a470c23`, 518 passed and one failed: the `backend::actor` test
+got past its path and reached Recheck, which found nothing intact. It is
+the ninth. Not known until the job gets further: whether the integration
+tests and clippy pass on Windows; neither has run there since the engine
+was added, because the library's tests failed first. To do: the Windows
+read (`std::os::windows::fs::FileExt::seek_read`, and a way to tell that a
+file was replaced), then take the nine tests' mark away. Windows is not a
 released platform (ISSUE-010).
 
 ### B-TOR-009 — The engine's `create_torrent` writes one hash too many · open · SMALL

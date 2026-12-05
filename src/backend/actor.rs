@@ -2340,6 +2340,10 @@ mod tests {
     /// A torrent goes from its file to the library through the commands the
     /// window sends, and its history row follows it.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     async fn a_torrent_is_described_started_changed_and_finished_by_commands() {
         use crate::torrent::engine::tests::Seed;
         use std::time::Duration;
