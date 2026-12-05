@@ -361,7 +361,7 @@ visible in `ps` for a moment and its four slots are counted before the
 token; previews that were never started stay in the data folder until the
 next launch; three `RUSTLOADER_*` test hooks are read by the release build
 (whoever sets the app's environment already runs as the user). The
-librqbit faults are not reported upstream yet (B-TOR-005).
+librqbit faults were reported upstream on 2026-12-05 (B-TOR-005).
 
 ### Before the release: a second pair of reviews (2026-12-05)
 

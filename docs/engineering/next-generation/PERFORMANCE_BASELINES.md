@@ -113,6 +113,34 @@ More, on the dry-run build:
 
 **Not measured.** Pause and Cancel pressed in the packaged window (a script can't press a button without macOS's Accessibility permission), real networks, other file sizes, Apple Silicon. Nothing was compared with another download manager.
 
+## v0.14.0 against the published 0.13.0, measured 2026-12-05
+
+Same Mac and method as the two sections above (Intel, macOS 13.7.8; a 200 MiB file over loopback; `tools/bench/ab.py`, random order in each round, a second arm of the same 0.13.0 binary as the control, the listen queue of 128). 0.13.0 is the published app's binary (`076d4ded…`). 0.14.0 is, in the first two rows, the release workflow's dry-run build of `71f0559` (`8f191cb7…`), which differs from the released commit only inside test modules and in documents, examples and tools; in the other rows it is the published app's binary (`c59c7068…`). Where each program ran from: in the first five rows 0.14.0 ran from the mounted `.dmg` and 0.13.0 was the installed app, open at the time; in the next two 0.14.0 was the installed app, open at the time, and 0.13.0 ran from the install's backup folder; in the last two both were copies of the programs, without their bundles, in one scratch folder (a subfolder each) and neither was the open app's file, which is the only arrangement the rule at the end of this document allows. Medians; the last column is the paired difference from 0.13.0 with its standard error, then the control's.
+
+| Measure | 0.13.0 | control | 0.14.0 | 0.14.0 − 0.13.0; control − 0.13.0 |
+|---|---:|---:|---:|---|
+| No cap, wall, dry-run build (10 rounds) | 2.33 s | 2.44 s | 2.42 s | −0.03 s (0.17); +0.21 s (0.15) |
+| 2 MB/s per connection, dry-run build (6 rounds) | 7.11 s | 7.09 s | 7.11 s | −0.01 s (0.03); −0.03 s (0.04) |
+| No cap, published build run from the mounted `.dmg` (10 rounds) | 2.66 s | 2.71 s | 2.85 s | +0.23 s (0.10); −0.03 s (0.10) |
+| The same again (14 rounds) | 2.59 s | 2.54 s | 2.58 s | +0.07 s (0.08); +0.05 s (0.09) |
+| 2 MB/s per connection, published build from the mounted `.dmg` (6 rounds) | 7.15 s | 7.18 s | 7.21 s | +0.11 s (0.06); +0.06 s (0.04) |
+| No cap, published build installed, both on the internal disk (14 rounds) | 2.46 s | 2.20 s | 2.35 s | −0.17 s (0.12); −0.32 s (0.11) |
+| 2 MB/s per connection, installed, both on the internal disk (6 rounds) | 7.12 s | 7.12 s | 7.09 s | −0.05 s (0.04); −0.02 s (0.04) |
+| No cap, published build, both copied into one folder (14 rounds) | 2.80 s | 2.70 s | 2.78 s | −0.06 s (0.15); −0.13 s (0.17) |
+| 2 MB/s per connection, both copied into one folder (6 rounds) | 7.71 s | 7.72 s | 7.69 s | +0.12 s (0.14); +0.05 s (0.06) |
+
+No run had a failed request or saved wrong bytes. Peak memory footprint of the downloading process on the dry-run build, no cap: 25.7 to 27.5 MiB (0.13.0), 25.7 to 27.6 MiB (control), 25.7 to 27.6 MiB (0.14.0). With the cap it was 9.0 to 20.8 MiB, 9.1 to 19.7 MiB and 9.6 to 20.0 MiB. In the published build's seven series: 25.0 to 29.2 MiB, 25.1 to 27.5 MiB and 25.7 to 28.6 MiB without the cap, and 9.1 to 26.4 MiB, 9.0 to 22.4 MiB and 9.5 to 26.1 MiB with it.
+
+The start of the program (`--version`, 60 runs each, the order drawn at random in each pair; medians, with the quartiles): as copies in one folder, 16.4 ms (15.9 to 17.1) for 0.13.0 and 23.5 ms (22.5 to 24.8) for 0.14.0; with 0.14.0 installed and open and 0.13.0 in the backup folder, 16.2 ms (16.1 to 16.5) and 19.4 ms (19.2 to 19.6). The universal program is 20.4 MB in 0.13.0 and 28.2 MB in 0.14.0.
+
+More, on the dry-run build:
+- The packaged window, in a temporary profile (3 rounds each, `0.13.0` and `0.14.0` in alternating order): from start to its bridge port answering 1.24 to 1.39 s and 1.25 to 1.31 s; a download sent to the queue was accepted in 11 to 12 ms by both; 40 MiB through the queue took 0.49 to 0.50 s and 0.48 to 0.54 s; a quit during a yt-dlp download took 0.11 to 0.12 s and 0.12 s, and neither left a helper process.
+- The torrent engine, the player and the app at rest have no 0.13.0 figure to stand beside: `docs/engineering/m2/PERFORMANCE.md`.
+
+**Reading.** No slowdown of a direct download was found, and one of about a tenth of a second is not ruled out. In the last two rows, the only fair arrangement, 0.14.0 differs from 0.13.0 by less than one standard error, as the control does: −0.06 s (0.15) without the cap and +0.12 s (0.14) with it. Every other row breaks the rule that neither arm is the open app's file, and those rows disagree with each other: the three with the published build on the mounted `.dmg` put 0.14.0 behind by 0.07 to 0.23 s (two of them by about two standard errors), the two with the dry-run build on the same mount do not, and the two with 0.14.0 installed put it ahead by 0.05 to 0.17 s. Why those three lag is not known. In the window's figures, on the dry-run build, the two versions' ranges overlap in every measure. What did change is the start: the program is larger and answers `--version` 3 to 7 ms later, depending on where it runs from.
+
+**Not measured.** Apple Silicon, real networks, other file sizes, the window with a torrent running beside a direct download. Nothing was compared with another download manager or torrent client.
+
 ## Measurement rule (learned 2026-11-28)
 
 Checkouts with identical `Cargo.toml`/`Cargo.lock` that share a target directory can reuse each other's binary (Cargo reports `Fresh`). Before an A/B build, remove `target/<profile>/deps/rustloader-*` and `target/<profile>/.fingerprint/rustloader-*`. Then confirm `Compiling rustloader` for each checkout and that the binary hashes differ.
@@ -124,3 +152,4 @@ Checkouts with identical `Cargo.toml`/`Cargo.lock` that share a target directory
 - A test server needs a listen queue larger than the connections the engine opens at once (16). The audit's copy of the server (`docs/audit/2026-11/bench/range_server.py`) and the sections above this one were measured with Python's default of 5, so a run there that is a second or more slower than its neighbours may be this retry and not the engine.
 - Maximum resident size from `/usr/bin/time -l` is the largest child's (yt-dlp's). The process's own figure is "peak memory footprint".
 - Compare binaries from the same folder, neither of them the running app: the installed app answered `--version` 2 ms sooner than a copy of itself elsewhere.
+- (2026-12-05) The rule above was broken in seven of the nine rows of the v0.14.0 section (an arm was the open app's file; in five of them the arms were also on different volumes), and those rows gave differences of both signs. Copy both programs into one folder first.

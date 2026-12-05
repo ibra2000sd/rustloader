@@ -7,28 +7,31 @@ Most of the open items below were surfaced by the **aria2 adoption spike (audit,
 2026-06-30)** — a read-only investigation whose findings are the source for the
 download-reliability work.
 
-## M2 — torrents (in progress, local branch `feature/m2-torrent-engine`)
+## M2 — torrents (released in v0.14.0, 2026-12-05, `ea98f50`, #116)
 
-Not on `main`. The record is `docs/engineering/m2/`; what works and what is
-tested is in `PROTOCOL_MATRIX.md`.
+The record is `docs/engineering/m2/`; what works and what is tested is in
+`PROTOCOL_MATRIX.md`. The entries marked open below are what the release
+left.
 
-### F-TOR-001 — Magnet links and `.torrent` files as queue downloads · in-progress · LARGE
+### F-TOR-001 — Magnet links and `.torrent` files as queue downloads · closed (v0.14.0, `ea98f50`) · LARGE
 Engine (librqbit behind `src/torrent/`), queue task, backend commands, the
 torrent card and the Queue row's files panel are built and tested on a
-loopback swarm. Open before it can ship: a public-swarm run, Apple Silicon,
-CI (the `aws-lc-sys` build on the runners has not been tried), licence
-notices for the crates librqbit brings.
+loopback swarm. What was open before it shipped is done: runs on a public
+swarm (`PROTOCOL_MATRIX.md`, last section), CI and the packaged checks on
+the Apple Silicon and Intel runners (`aws-lc-sys` builds there), and the
+licence notices for the crates librqbit brings.
 
-### F-TOR-002 — Seeding after completion, with limits · built, not released · MEDIUM
+### F-TOR-002 — Seeding after completion, with limits · closed (v0.14.0, `ea98f50`) · MEDIUM
 Built (I-21): Seed and Stop seeding on a finished torrent's row, sharing
 from the library's files through read-only storage, only pieces that passed
 the check at the start; Settings for "share when a download finishes" (off
 by default), a ratio to stop at, and one upload limit for all torrents;
 sharing resumes at the next start. The task stays `Completed` and the row
-says "Seeding". Tested on loopback. Open: a public-swarm run; the upload
-limit's rate is not measured by a test; the items below.
+says "Seeding". Tested on loopback, the upload limit's rate among the
+tests. Open: an upload to a public peer (a one-minute share on a public
+swarm saw no peer); the items below.
 
-### F-TOR-003 — Recheck on request; remove a task with its data · built, not released · SMALL-MEDIUM
+### F-TOR-003 — Recheck on request; remove a task with its data · closed (v0.14.0, `ea98f50`) · SMALL-MEDIUM
 Built (I-21): Recheck on a finished torrent's row (hashes the library's
 files, writes nothing, says which files are no longer as downloaded), and
 "Delete files…" behind a second confirming press, which deletes only the
@@ -60,7 +63,7 @@ others (as before M2). Rehydration drops finished tasks anyway, so nothing
 visible follows from it; it is recorded for the maintainer and not changed
 here.
 
-### F-TOR-004 — Open magnet links and `.torrent` files from Finder and a browser · built, not released · MEDIUM
+### F-TOR-004 — Open magnet links and `.torrent` files from Finder and a browser · closed (v0.14.0, `ea98f50`) · MEDIUM
 Built (I-22): `Info.plist` entries for the `magnet` scheme and the
 `.torrent` type, `application:openURLs:` added to winit 0.29's delegate
 (`utils/opened.rs`), the Chrome extension's right-click on a magnet link,
@@ -90,7 +93,7 @@ user's choice in the browser or Finder. A Settings button that asks macOS
 (`LSSetDefaultHandlerForURLScheme`, with macOS's own confirmation) would
 save a step. Not done: it changes a system setting.
 
-### F-TOR-005 — Watch a file while it downloads · built, not released · LARGE
+### F-TOR-005 — Watch a file while it downloads · closed (v0.14.0, `ea98f50`) · LARGE
 Built: a server on `127.0.0.1` that serves only verified bytes of one
 selected file behind a per-session token (I-19), the Queue row's Watch, a
 player window of Rustloader's own for what macOS reads, and IINA or VLC for
@@ -107,7 +110,7 @@ player to use does not exist either: what macOS reads plays in Rustloader's
 window, everything else goes to IINA or VLC if one is installed. Also open:
 several films at once, and remembering where a film was stopped.
 
-### F-TOR-006 — Search of legal sources · built, not released · LARGE
+### F-TOR-006 — Search of legal sources · closed (v0.14.0, `ea98f50`) · LARGE
 Built: `src/search/` (a provider interface, a coordinator that fetches only
 from each source's own hosts, I-20) with the Internet Archive, Academic
 Torrents and the Arch, Debian, Fedora and Ubuntu lists, and the Search page.
@@ -125,12 +128,33 @@ Search reads the feed its front page links (`database.xml`). The site's API
 pages answered 404 on 2026-12-04. If an API with stated terms appears, move
 to it; if the feed's address changes, the source says it could not be read.
 
-### B-TOR-001 — The engine's pause has two faults; they are not reported upstream · open · SMALL
+### B-TOR-001 — The engine's pause has two faults; both are tracked upstream, neither is fixed there · open · SMALL
 Rustloader does not use the pause (I-17), so nothing here is affected. The
-faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4 and should be
-reported to librqbit.
+faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4. Others had
+already taken both to librqbit, as a look on 2026-12-05 showed: the piece a
+pause strands is `ikatson/rqbit` issue 773 (of 2026-11-24, UTC), and the
+pause that is lost at the end of the first check is pull request 721 (of
+2026-10-31). Both were open that day, so no issue was opened from here.
+The private report of B-TOR-005 only names the two faults, under "Not
+included", and its first follow-up says where they are tracked.
 
-### B-TOR-005 — Six librqbit changes are patched here and not reported upstream · open · SMALL
+Pull request 782 there changes how the errors of a pause are handled. It
+does not fix the stranded piece: issue 773's program (its timings made
+adjustable, and its wait ended once the download is finished) left the
+download unfinished in 8 of 12 runs on 9.1.0 and in 8 of 12 with 782's
+diff applied (2026-12-05; a debug build, with 120 ms of running before
+each pause). With the program's own 30 ms no run was left unfinished, 0 of
+12 with and 0 of 12 without the diff: less than 1 MiB of the 48 had
+arrived at any pause (seen in three more runs of the build with the
+diff). A comment with the 8-of-12 result is drafted for issue 773 and not
+posted: librqbit's AI policy asks that a person reviews and edits a text
+written with AI before it is posted, so it waits for the owner.
+
+Resume's hash pass can go when a librqbit release has both fixes and its
+pause holds under Rustloader's own test (the decision record's open point
+12).
+
+### B-TOR-005 — Six librqbit changes are patched here; reported upstream, no answer yet · open · SMALL
 A piece length of 0 divides by zero in `Lengths::new`; a base32 id of the
 wrong decoded length panics in `Id::from_str`; an HTTP tracker's reply is
 read with no limit; an announce follows any redirect and any name into a
@@ -138,11 +162,18 @@ private network; a piece of metadata a peer sends without being asked
 panics in the metadata reader; the peers named in peer exchange are kept
 without limit (`patches/librqbit-core/PATCHED.md`,
 `patches/librqbit-tracker-comms/PATCHED.md`, `patches/librqbit/PATCHED.md`;
-all six still in upstream's `main`, `f23bacd`, on 2026-12-05). Report them
-to librqbit. Three of them end a program that aborts on a panic, so the
-report goes through the repository's private vulnerability reporting
-(Security → Report a vulnerability on `ikatson/rqbit`, open on 2026-12-05),
-not a public issue; it is the maintainer's to send. Drop each patch when a
+all six still in upstream's `main`, `f23bacd`, on 2026-12-05). Three of
+them end a program that aborts on a panic, so they were reported through
+the repository's private vulnerability reporting, not a public issue: sent
+on 2026-12-05 with the owner's approval, from the owner's GitHub account,
+as `GHSA-cjg7-47xh-p65r` on `ikatson/rqbit` (in triage that day, and not
+public: a request for it without a sign-in gets a 404). The report says
+that these patched copies are public. Two private comments were added to
+it the same day: one compares it with pull request 776 there (public, of
+2026-11-26, UTC, not merged), which already covers part of it, and one
+says that the report was written with an AI assistant, as librqbit's AI
+policy asks, and that the first comment was posted without a person's
+review. Still open: the maintainer's answer. Drop each patch when a
 release has its check.
 
 ### B-TOR-006 — Limits the security review left · open · MEDIUM
@@ -176,7 +207,7 @@ how the release dry run of 2026-12-05 failed its open-handler check (the
 check ran the app's program without the app's tools). Start the service
 without yt-dlp and fail only the downloads that need it.
 
-### B-TOR-007 — Windows: Recheck and Seed are not there, and CI has not passed · open · SMALL
+### B-TOR-007 — Windows: Recheck and Seed are not there; nine tests are skipped · open · SMALL
 CI's non-blocking Windows job (PR #116, 2026-12-05): on `71f0559`, 515
 library tests passed and 10 failed. Nine need `torrent::placed`, which
 reads a finished torrent's files with a positioned read written for Unix
@@ -187,9 +218,11 @@ tests that expected Unix paths were changed (`backend::actor` compared a
 path joined with `/`; `gui::app::torrent_tests` read `file:///Users/…`); on
 that head, `a470c23`, 518 passed and one failed: the `backend::actor` test
 got past its path and reached Recheck, which found nothing intact. It is
-the ninth. Not known until the job gets further: whether the integration
-tests and clippy pass on Windows; neither has run there since the engine
-was added, because the library's tests failed first. To do: the Windows
+the ninth. With all nine ignored the job passes: on `719b4b4`, the head
+that was merged, 548 tests passed, none failed and 13 were ignored (the
+nine, and four that need the public network and are ignored everywhere),
+and clippy and the format check passed, as did the Windows smoke job. To
+do: the Windows
 read (`std::os::windows::fs::FileExt::seek_read`, and a way to tell that a
 file was replaced), then take the nine tests' mark away. Windows is not a
 released platform (ISSUE-010).
@@ -201,8 +234,11 @@ content that is a whole number of pieces the closing test adds the hash of
 no bytes. Rustloader makes no torrent itself (its tests and examples do,
 with sizes that avoid this) and refuses such a torrent: "its list of pieces
 doesn't match its size". Found on 2026-12-05 by `examples/torrent_bench.rs`.
-Report it upstream with B-TOR-005 (it is not a security fault), and decide
-whether one surplus hash of no bytes should be accepted.
+The same lines are on upstream's `main` (`f23bacd`). A fix is in the open
+pull request 776 of `ikatson/rqbit` (its commit `efa95362`, read on
+2026-12-05: one hash for each piece, with a test for files that end on a
+piece's end); it is not merged, and nothing was added to it from here.
+Still to decide: whether one surplus hash of no bytes should be accepted.
 
 ### B-TOR-010 — No free-space check before a torrent starts · open · SMALL
 A direct download of a known size is compared with the free space first
@@ -210,6 +246,22 @@ A direct download of a known size is compared with the free space first
 ends the download with "No space left on device" (tried once through the
 engine: `docs/engineering/m2/PERFORMANCE.md`, section 2). Not tried: Resume
 after space was made, and the same through the window.
+
+### B-PKG-002 — The player and open-handler checks leave files in the real Library · open · SMALL
+`tools/local-ci/check-player.sh` gives its test bundle a new identifier on
+every run (`com.rustloader.playercheck.<time>`), and
+`check-open-handler.sh` uses `com.rustloader.opencheck`. Both run the app
+under a temporary HOME, but macOS keeps things per identifier in the real
+one whatever HOME says: for both checks a folder of saved window state
+(`~/Library/Saved Application State/<identifier>.savedState`), and for the
+player check also a small preferences file of the system player
+(`~/Library/Preferences/com.rustloader.playercheck.<time>.plist`). Seen on
+the maintainer's Mac on 2026-12-05: thirteen such files and thirteen such
+folders after a day of player checks, removed by hand after the release.
+GitHub's runners are thrown away, so this matters on a developer's Mac
+only. To do: one fixed identifier for the player check, and both scripts
+remove what they left when they end (`defaults delete <identifier>`, and
+the folder).
 
 ### B-TOR-002 — A finished torrent that could not be moved to the library is not moved later · open · SMALL
 If the move out of staging fails (disk full, permissions), the task fails

@@ -4,33 +4,37 @@
 > or `README.md` — is the live source of truth for "where are we".
 
 **As of:** 2026-12-05
-**Released version:** v0.13.0, GitHub's Latest release and the first
-macOS-only one (DEC-21, DEC-27), published 2026-12-04 (tag `v0.13.0` at `main`
-`62cb4fe`, #114; see `CHANGELOG.md`). It holds M1 (#113: security and
-integrity fixes in the download engine and thumbnails, a command loop that no
-longer waits on link checks, process-group cleanup, one window per data
-folder), four fixes from the release's reviews and CI, the licences and the
-source of the bundled GPL tools (DEC-28), and a `.dmg` built and checked by
-the release workflow (DEC-29). Advisories GHSA-hmgv-28qg-whmp and
-GHSA-8fgx-29w9-5q5p are published, patched in 0.13.0. The `.dmg` is unsigned
-and not notarized (BLK-2).
-**Before it:** v0.12.0 (published 2026-12-03; tag `v0.12.0` at `main`
+**Released version:** v0.14.0, GitHub's Latest release, published 2026-12-05
+(tag `v0.14.0` at `main` `ea98f50`, #116; see `CHANGELOG.md`). It is M2:
+torrents and magnet links, described under "What v0.14.0 holds" below. The
+`.dmg` was built and checked by the release workflow from the tag (run
+47553076774). The app is signed ad hoc with the hardened runtime, which the
+player window needs (DEC-34); it has no Developer ID signature and is not
+notarized (BLK-2).
+**Before it:** v0.13.0 (published 2026-12-04; tag `v0.13.0` at `main`
+`62cb4fe`, #114), the first macOS-only release (DEC-21, DEC-27): M1 (#113),
+the licences and the source of the bundled GPL tools (DEC-28), a `.dmg`
+built and checked by the release workflow (DEC-29); advisories
+GHSA-hmgv-28qg-whmp and GHSA-8fgx-29w9-5q5p are published, patched in
+0.13.0. v0.12.0 (published 2026-12-03; tag `v0.12.0` at `main`
 `2246530`, #111), the last release with Windows and Linux archives; it stays
 as published. v0.11.1 (security release, 2026-12-03, `main` `d86a172`;
 advisories GHSA-4x48-xr88-527c, GHSA-rqf5-5w4q-rwp5 and GHSA-q7xh-gc3c-6v45).
-**Verified:** tests, clippy, fmt, audit and the runtime smoke test green at
-`62cb4fe` on the macOS runners (Apple Silicon and Intel), which are the gate;
-the `.dmg` checked by the release workflow on both, then tested and installed
-on an Intel Mac (macOS 13). Not verified: the window used by a person on
-Apple Silicon (the runner only starts it), and Linux or Windows beyond CI's
-non-blocking jobs.
+**Verified:** tests (622 on each macOS runner), clippy, fmt, audit and the
+runtime smoke test green at `ea98f50` on the macOS runners (Apple Silicon
+and Intel), which are the gate (run 47550740286); the `.dmg` checked by the
+release workflow on both and the player on the Apple Silicon one, then
+tested and installed on an Intel Mac (macOS 13). Not verified: the
+window used by a person on Apple Silicon (the runner only starts it), a
+button pressed in the packaged window (a script needs macOS's Accessibility
+permission for that), an upload to a public peer, a large or interrupted
+download on a public swarm, and Linux or Windows beyond CI's non-blocking
+jobs.
 **Detailed state:** `docs/engineering/next-generation/CURRENT_STATE.md`.
-M1's record: `docs/engineering/next-generation/M1_LEDGER.md`.
-**Release candidate (2026-12-05, not published): v0.14.0, which is M2,
-torrents.** Proposed to `main` as one pull request; it is not a release
-until its gates pass (BLK-3: the owner's complete text of 2026-12-05 allows
-one release then). This paragraph is replaced by the release's
-record once it is published. Built and
+M2's record: `docs/engineering/m2/`. M1's:
+`docs/engineering/next-generation/M1_LEDGER.md`.
+**What v0.14.0 holds: M2, torrents.** Merged as #116 and released on
+2026-12-05, under the owner's text of that day (BLK-3). Built and
 tested on a loopback swarm (one Intel Mac, macOS 13): magnet links and
 `.torrent` files (picked, dropped on the window, or from an address) are
 described before any of their files is downloaded, files are chosen per file
@@ -55,19 +59,24 @@ looked up until the user presses Download (I-22). Two reviews (correctness,
 security) were run on 2026-12-05 and their findings fixed or recorded
 (`docs/engineering/m2/ARCHITECTURE.md` section 11), and a second pair
 before the release, whose findings were each run before they were fixed;
-six checks live in patched copies of three librqbit crates (`patches/`). One run by hand on the
-public network on 2026-12-05: search results of all three sources opened, a
-12 MB dataset downloaded from a public swarm and verified, a magnet link's
-file list fetched from a peer (`PROTOCOL_MATRIX.md`, last section). Not
+six checks live in patched copies of three librqbit crates (`patches/`). Runs by hand on the
+public network on 2026-12-05 (one test three times, the hybrid one twice):
+search results of all three sources opened, a 12 MB dataset downloaded from
+a public swarm and verified, a magnet link's file list fetched from a peer,
+and one file of a public hybrid torrent (`PROTOCOL_MATRIX.md`, last section; `PERFORMANCE.md`,
+section 5). Not
 built yet: web seeds, torrents from the command line. Not run yet: a large
 or interrupted download on a public swarm, an upload to a public peer. The
 release workflow checks the packaged app on its Apple Silicon and Intel
 runners (links and files from macOS among the steps) and runs the player
-check on the Apple Silicon one. A dry run on the candidate passed all of
-these (run 47538635621, 2026-12-05), after an earlier one had failed on
-Apple Silicon because the check itself ran the app without its tools; the
-player check on Intel was run by hand on one Mac, against that dry run's
-app. Nobody has used the window by hand on Apple Silicon. Record: `docs/engineering/m2/` (`ARCHITECTURE.md`,
+check on the Apple Silicon one. Three dry runs (47538635621, 47543889320,
+47545919353) and the release's own run (47553076774) passed all of these,
+after two dry runs on earlier heads had failed on Apple Silicon
+(47445501474, 47450720723; the second one's log showed that the check
+itself ran the app without its tools) and one had been cancelled; the
+player check on Intel was run by hand
+on one Mac, the last time against the release's app before it was
+published. Nobody has used the window by hand on Apple Silicon. Record: `docs/engineering/m2/` (`ARCHITECTURE.md`,
 `PROTOCOL_MATRIX.md`, `TORRENT_ENGINE_DECISION.md`, `STATE_OF_THE_ART.md`,
 `WATCH_WHILE_DOWNLOADING.md`, `SEARCH.md`, `PERFORMANCE.md`).
 
