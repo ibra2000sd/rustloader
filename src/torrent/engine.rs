@@ -2694,18 +2694,18 @@ pub(crate) mod tests {
     /// never ends the download, whatever is already on disk.
     #[test]
     fn reports_follow_the_engine() {
-        let look = |state, finished, error: Option<&str>| {
-            TorrentEngine::progress_of(TorrentStats {
-                state,
-                file_progress: vec![7],
-                error: error.map(String::from),
-                progress_bytes: 7,
-                uploaded_bytes: 3,
-                total_bytes: 10,
-                finished,
-                live: None,
-            })
+        let figures = |state, finished, error: Option<&str>| TorrentStats {
+            state,
+            file_progress: vec![7],
+            error: error.map(String::from),
+            progress_bytes: 7,
+            uploaded_bytes: 3,
+            total_bytes: 10,
+            finished,
+            live: None,
         };
+        let look =
+            |state, finished, error| TorrentEngine::progress_of(figures(state, finished, error));
         let seen = |state, finished| {
             let (report, complete) = look(state, finished, None).expect("a report");
             assert_eq!((report.total_bytes, report.downloaded_bytes), (10, 7));
@@ -2734,6 +2734,24 @@ pub(crate) mod tests {
         assert_eq!(
             seen(TorrentStatsState::Live, true),
             (TorrentPhase::Downloading, DownloadStatus::Downloading, true)
+        );
+        // With a peer, an unfinished torrent is downloading, at the
+        // engine's speeds in bytes.
+        let mut with_peers = figures(TorrentStatsState::Live, false, None);
+        let live = with_peers.live.insert(Default::default());
+        live.download_speed.mbps = 2.0;
+        live.upload_speed.mbps = 0.5;
+        live.snapshot.peer_stats.live = 3;
+        live.snapshot.peer_stats.seen = 9;
+        let (report, complete) = TorrentEngine::progress_of(with_peers).expect("a report");
+        let torrent = report.torrent.expect("the torrent's part");
+        assert_eq!(
+            (torrent.phase, torrent.peers, torrent.known_peers, complete),
+            (TorrentPhase::Downloading, 3, 9, false)
+        );
+        assert_eq!(
+            (report.speed, torrent.upload_speed),
+            (2.0 * 1024.0 * 1024.0, 0.5 * 1024.0 * 1024.0)
         );
         for (state, error, said) in [
             (TorrentStatsState::Error, Some("disk full"), "disk full"),

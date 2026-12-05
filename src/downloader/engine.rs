@@ -4984,9 +4984,13 @@ exit 1\n",
         use std::os::unix::fs::PermissionsExt;
         const HELPER: &str = "RUSTLOADER_TEST_EXIT_HELPER";
         const HOW: &str = "RUSTLOADER_TEST_EXIT_HOW";
-        // The helper gives up before the test does, so the test can say so.
+        // The helper's wait is the shorter: when it gives up, the test is
+        // most often still there to say what the helper left.
         const HELPER_WAIT: Duration = Duration::from_secs(60);
         const TEST_WAIT: Duration = Duration::from_secs(90);
+        // Longer than every wait here together: nothing in this test ends
+        // by itself, so what is gone at the end was stopped.
+        const STUB_SECONDS: u64 = 600;
 
         if let Some(dir) = std::env::var_os(HELPER) {
             let dir = PathBuf::from(dir);
@@ -5038,7 +5042,7 @@ exit 1\n",
             std::fs::write(
                 &stub,
                 format!(
-                    "#!/bin/sh\necho $$ > {dir}/pid\nsleep 30 &\n\
+                    "#!/bin/sh\necho $$ > {dir}/pid\nsleep {STUB_SECONDS} &\n\
                      {{ sleep 0.3; echo $!; }} > {dir}/child-pid\nwait\n",
                     dir = tmp.path().display()
                 ),
