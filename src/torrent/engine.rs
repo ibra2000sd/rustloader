@@ -24,7 +24,7 @@ use librqbit::{
     api::TorrentIdOrHash, dht::DhtPersistenceConfig, limits::LimitsConfig,
     storage::StorageFactoryExt, AddTorrent, AddTorrentOptions, AddTorrentResponse,
     DhtSessionConfig, ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
-    TorrentStatsState,
+    TorrentStats, TorrentStatsState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -897,6 +897,8 @@ impl TorrentEngine {
     }
 
     /// Report the torrent's progress until its selected files are complete.
+    /// The engine is looked at once per `PROGRESS_EVERY`, so a state that
+    /// lasts less (a quick check of what is on disk) may never be reported.
     async fn follow(
         handle: &ManagedTorrent,
         progress: &mpsc::Sender<DownloadProgress>,
@@ -904,52 +906,58 @@ impl TorrentEngine {
         let mut tick = tokio::time::interval(PROGRESS_EVERY);
         loop {
             tick.tick().await;
-            let stats = handle.stats();
-            let mut torrent = TorrentProgress {
-                uploaded_bytes: stats.uploaded_bytes,
-                file_bytes: stats.file_progress.clone(),
-                ..phase(TorrentPhase::Verifying)
-            };
-            let mut speed = 0.0;
-            match stats.state {
-                TorrentStatsState::Error => {
-                    return Err(TorrentError::Engine(
-                        stats.error.unwrap_or_else(|| "unknown error".into()),
-                    ));
-                }
-                TorrentStatsState::Live => {
-                    if let Some(live) = &stats.live {
-                        speed = live.download_speed.mbps * 1024.0 * 1024.0;
-                        torrent.upload_speed = live.upload_speed.mbps * 1024.0 * 1024.0;
-                        torrent.peers = live.snapshot.peer_stats.live;
-                        torrent.known_peers = live.snapshot.peer_stats.seen;
-                    }
-                    torrent.phase = if torrent.peers == 0 && !stats.finished {
-                        TorrentPhase::WaitingForPeers
-                    } else {
-                        TorrentPhase::Downloading
-                    };
-                }
-                // Hashing what is on disk.
-                TorrentStatsState::Initializing { .. } => {}
-                // Rustloader never pauses a torrent inside the session.
-                TorrentStatsState::Paused => {
-                    return Err(TorrentError::Engine(
-                        "it was paused inside the engine".into(),
-                    ));
-                }
-            }
-            let live = matches!(stats.state, TorrentStatsState::Live);
-            let mut update = report(stats.total_bytes, stats.progress_bytes, speed, torrent);
-            if live {
-                update.status = DownloadStatus::Downloading;
-            }
+            let (update, complete) = Self::progress_of(handle.stats())?;
             // A full channel loses one report, not the download.
             let _ = progress.try_send(update);
-            if live && stats.finished {
+            if complete {
                 return Ok(());
             }
         }
+    }
+
+    /// One report from the engine's figures, and whether the selected files
+    /// are complete.
+    fn progress_of(stats: TorrentStats) -> Result<(DownloadProgress, bool), TorrentError> {
+        let mut torrent = TorrentProgress {
+            uploaded_bytes: stats.uploaded_bytes,
+            file_bytes: stats.file_progress.clone(),
+            ..phase(TorrentPhase::Verifying)
+        };
+        let mut speed = 0.0;
+        match stats.state {
+            TorrentStatsState::Error => {
+                return Err(TorrentError::Engine(
+                    stats.error.unwrap_or_else(|| "unknown error".into()),
+                ));
+            }
+            TorrentStatsState::Live => {
+                if let Some(live) = &stats.live {
+                    speed = live.download_speed.mbps * 1024.0 * 1024.0;
+                    torrent.upload_speed = live.upload_speed.mbps * 1024.0 * 1024.0;
+                    torrent.peers = live.snapshot.peer_stats.live;
+                    torrent.known_peers = live.snapshot.peer_stats.seen;
+                }
+                torrent.phase = if torrent.peers == 0 && !stats.finished {
+                    TorrentPhase::WaitingForPeers
+                } else {
+                    TorrentPhase::Downloading
+                };
+            }
+            // Hashing what is on disk.
+            TorrentStatsState::Initializing { .. } => {}
+            // Rustloader never pauses a torrent inside the session.
+            TorrentStatsState::Paused => {
+                return Err(TorrentError::Engine(
+                    "it was paused inside the engine".into(),
+                ));
+            }
+        }
+        let live = matches!(stats.state, TorrentStatsState::Live);
+        let mut update = report(stats.total_bytes, stats.progress_bytes, speed, torrent);
+        if live {
+            update.status = DownloadStatus::Downloading;
+        }
+        Ok((update, live && stats.finished))
     }
 
     /// Take the torrent out of the session if the run `epoch` still owns
@@ -1495,6 +1503,16 @@ pub(crate) mod tests {
 
         pub(crate) fn same(&self, folder: &Path, name: &str) -> bool {
             std::fs::read(folder.join(name)).ok() == std::fs::read(self.path(name)).ok()
+        }
+
+        /// The bytes of its files this seed has sent so far. It counts a
+        /// block after writing it, so a peer can hold a block not counted yet.
+        fn sent(&self) -> u64 {
+            self.session.with_torrents(|torrents| {
+                torrents
+                    .map(|(_, torrent)| torrent.stats().uploaded_bytes)
+                    .sum()
+            })
         }
 
         /// The seed's own copy of a file.
@@ -2623,16 +2641,24 @@ pub(crate) mod tests {
         bytes[2_000_000..3_000_000].fill(0);
         std::fs::write(&path, &bytes).expect("damage");
         engine.open_file(&seed.torrent).await.expect("open again");
-        let (tx2, mut rx2) = mpsc::channel(1000);
+        let sent = seed.sent();
+        let (tx2, _rx2) = mpsc::channel(1000);
         within("repair", engine.download(&wanted, &folder, tx2))
             .await
             .expect("repair");
         assert!(seed.same(&folder, "video.bin"));
-        let phases: Vec<_> = drain(&mut rx2)
-            .iter()
-            .filter_map(|report| report.torrent.as_ref().map(|t| t.phase))
-            .collect();
-        assert!(phases.contains(&TorrentPhase::Verifying), "{phases:?}");
+        // What was on disk was hashed: the seed sent the damaged megabyte
+        // again and not the files. How long the hashing takes, and so
+        // whether a report shows it (`reports_follow_the_engine`), is the
+        // disk's affair; what was fetched is not.
+        within("the seed's count of the repair", async {
+            while seed.sent() - sent < 1_000_000 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let again = seed.sent() - sent;
+        assert!(again < preview.total_bytes / 2, "{again}");
 
         // Cancel or Remove: the run is dropped, then the torrent forgotten.
         engine
@@ -2662,6 +2688,63 @@ pub(crate) mod tests {
         assert!(engine.lock().is_empty());
         engine.shutdown().await;
         seed.session.stop().await;
+    }
+
+    /// What one look at the engine becomes. Hashing is `Verifying`, and it
+    /// never ends the download, whatever is already on disk.
+    #[test]
+    fn reports_follow_the_engine() {
+        let look = |state, finished, error: Option<&str>| {
+            TorrentEngine::progress_of(TorrentStats {
+                state,
+                file_progress: vec![7],
+                error: error.map(String::from),
+                progress_bytes: 7,
+                uploaded_bytes: 3,
+                total_bytes: 10,
+                finished,
+                live: None,
+            })
+        };
+        let seen = |state, finished| {
+            let (report, complete) = look(state, finished, None).expect("a report");
+            assert_eq!((report.total_bytes, report.downloaded_bytes), (10, 7));
+            let torrent = report.torrent.expect("the torrent's part");
+            assert_eq!(
+                (torrent.uploaded_bytes, &torrent.file_bytes[..]),
+                (3, &[7][..])
+            );
+            (torrent.phase, report.status, complete)
+        };
+        let hashing = || TorrentStatsState::Initializing { paused: false };
+        for finished in [false, true] {
+            assert_eq!(
+                seen(hashing(), finished),
+                (TorrentPhase::Verifying, DownloadStatus::Initializing, false)
+            );
+        }
+        assert_eq!(
+            seen(TorrentStatsState::Live, false),
+            (
+                TorrentPhase::WaitingForPeers,
+                DownloadStatus::Downloading,
+                false
+            )
+        );
+        assert_eq!(
+            seen(TorrentStatsState::Live, true),
+            (TorrentPhase::Downloading, DownloadStatus::Downloading, true)
+        );
+        for (state, error, said) in [
+            (TorrentStatsState::Error, Some("disk full"), "disk full"),
+            (TorrentStatsState::Error, None, "unknown error"),
+            (TorrentStatsState::Paused, None, "paused inside the engine"),
+        ] {
+            match look(state, true, error) {
+                Err(TorrentError::Engine(why)) => assert!(why.contains(said), "{why}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

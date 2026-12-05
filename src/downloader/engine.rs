@@ -2391,7 +2391,8 @@ extern "C" fn end_on_signal(signal: libc::c_int) {
 /// normal exit (Quit, the window closing) and on SIGTERM, SIGINT and SIGHUP.
 /// They lead their own groups, so nothing else would stop them, and they
 /// would keep downloading with no app to show it. A crash or a forced quit
-/// (SIGKILL) still leaves them.
+/// (SIGKILL) still leaves them, and so does an end that falls between a
+/// download's `spawn()` and its `track_group` (backlog B-DL-011).
 pub fn stop_downloads_at_exit() {
     #[cfg(unix)]
     unsafe {
@@ -4937,6 +4938,43 @@ exit 1\n",
         );
     }
 
+    /// The pid a stub wrote into `file`, once its line is whole. The shell
+    /// makes the file before it writes the number, so a file that exists
+    /// may still be empty.
+    #[cfg(unix)]
+    fn pid_in(file: &Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(file).ok()?;
+        text.strip_suffix('\n')?.parse().ok()
+    }
+
+    /// Ask `ready` until it has an answer, for at most `limit`.
+    #[cfg(unix)]
+    fn wait_for<T>(what: &str, limit: Duration, mut ready: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if let Some(answer) = ready() {
+                return answer;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: not within {limit:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pid_file_holds_a_pid_once_its_line_is_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("pid");
+        assert_eq!(pid_in(&file), None, "no file");
+        for (written, pid) in [("", None), ("41", None), ("412\n", Some(412))] {
+            std::fs::write(&file, written).expect("write");
+            assert_eq!(pid_in(&file), pid, "{written:?}");
+        }
+    }
+
     /// The app ending must not leave a download's yt-dlp and ffmpeg running
     /// with no app to show or stop them. A helper process (this test binary
     /// again) starts a queue-style download and then ends as the app does.
@@ -4946,6 +4984,9 @@ exit 1\n",
         use std::os::unix::fs::PermissionsExt;
         const HELPER: &str = "RUSTLOADER_TEST_EXIT_HELPER";
         const HOW: &str = "RUSTLOADER_TEST_EXIT_HOW";
+        // The helper gives up before the test does, so the test can say so.
+        const HELPER_WAIT: Duration = Duration::from_secs(60);
+        const TEST_WAIT: Duration = Duration::from_secs(90);
 
         if let Some(dir) = std::env::var_os(HELPER) {
             let dir = PathBuf::from(dir);
@@ -4967,40 +5008,38 @@ exit 1\n",
                     )
                     .await;
             });
-            while !dir.join("child-pid").exists() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            // The download an ending app has to stop: yt-dlp and its ffmpeg
+            // run, and the engine has the group on its list.
+            wait_for("a running download", HELPER_WAIT, || {
+                let ytdlp = pid_in(&dir.join("pid"))?;
+                pid_in(&dir.join("child-pid"))?;
+                RUNNING_GROUPS
+                    .iter()
+                    .any(|slot| slot.load(std::sync::atomic::Ordering::SeqCst) == ytdlp)
+                    .then_some(())
+            });
+            std::fs::write(dir.join("running"), "").expect("tell the test");
             if std::env::var(HOW).as_deref() == Ok("exit") {
                 // What Quit and a closed window come to.
                 std::process::exit(0);
             }
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-            }
+            // The test's SIGTERM ends this process; a test that died does
+            // not leave it behind for good.
+            std::thread::sleep(TEST_WAIT);
+            std::process::exit(1);
         }
 
-        let read_pid = |file: &Path| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            loop {
-                let text = std::fs::read_to_string(file).unwrap_or_default();
-                if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
-                    return pid;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "{file:?} never written"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
         for how in ["exit", "sigterm"] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let stub = tmp.path().join("fake-yt-dlp.sh");
-            // yt-dlp with an ffmpeg under it.
+            // yt-dlp with an ffmpeg under it. `child-pid` is there, and
+            // empty, for a while before its number: a helper that took the
+            // file for the number ended the app before the shell wrote it.
             std::fs::write(
                 &stub,
                 format!(
-                    "#!/bin/sh\necho $$ > {dir}/pid\nsleep 30 &\necho $! > {dir}/child-pid\nwait\n",
+                    "#!/bin/sh\necho $$ > {dir}/pid\nsleep 30 &\n\
+                     {{ sleep 0.3; echo $!; }} > {dir}/child-pid\nwait\n",
                     dir = tmp.path().display()
                 ),
             )
@@ -5019,8 +5058,14 @@ exit 1\n",
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("helper");
-            let ytdlp = read_pid(&tmp.path().join("pid"));
-            let ffmpeg = read_pid(&tmp.path().join("child-pid"));
+            let running = tmp.path().join("running");
+            wait_for("the helper's download", TEST_WAIT, || {
+                (running.exists() || helper.try_wait().expect("helper").is_some()).then_some(())
+            });
+            let pids = ["pid", "child-pid"].map(|file| pid_in(&tmp.path().join(file)));
+            let (true, [Some(ytdlp), Some(ffmpeg)]) = (running.exists(), pids) else {
+                panic!("the helper ended before its download ran ({how}); its pids: {pids:?}");
+            };
             if how == "sigterm" {
                 unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGTERM) };
             }
