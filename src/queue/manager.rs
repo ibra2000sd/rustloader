@@ -4147,6 +4147,10 @@ mod torrent_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     async fn a_second_task_of_a_finished_torrent_takes_nothing_from_the_first_when_it_goes() {
         // Slow enough for the second task to be caught unfinished.
         let seed = Seed::new(Some(256 * 1024)).await;

@@ -102,11 +102,11 @@ Rustloader is developed and released for. It is tested by hand on an Intel
 Mac; on Apple Silicon only CI's tests and CLI smoke run. v0.12.0's Windows and
 Linux files stay on its release page and are not updated. The shared Rust
 code is kept portable and CI still builds and tests it on Linux and Windows,
-as a check that does not block a change. Since 0.14.0 that check fails on
-Windows: nine torrent tests fail there, seven because a finished torrent's
-files are read with a Unix-only call (Recheck and Seed do not work on
-Windows) and two because they expect Unix paths. On Linux every test
-passes.
+as a check that does not block a change. A finished torrent's files are
+read with a Unix-only call, so Recheck and Seed do not work on Windows; the
+eight tests that need them are skipped there. Whether the rest of the
+Windows check passes was not known when this was written (backlog
+B-TOR-007). On Linux every test passes.
 **Workaround**: Use v0.12.0 on Windows or Linux, or build from source
 (unsupported).
 
@@ -258,14 +258,24 @@ session.
 - A finished torrent that was not being shared can't be shared or rechecked
   after Rustloader is opened again.
 - Torrents are not downloaded from the command line.
+- A torrent's size is not compared with the free space before it starts,
+  as a direct download's known size is. When the disk filled in a test of
+  the engine, the download ended at once with the system's "No space left
+  on device"; this was not tried through the window
+  (`docs/engineering/m2/PERFORMANCE.md`, section 2).
+- A torrent whose list of piece hashes is not exactly one hash for each
+  piece is refused ("its list of pieces doesn't match its size"). The
+  torrent engine's own `create_torrent` (librqbit 9.1.0) writes one hash
+  too many when the content is a whole number of pieces, so a torrent made
+  with it for such content is refused.
 - Watch plays what macOS reads itself in a player window of Rustloader's
   own; other containers (mkv, webm, avi) open in IINA or VLC if one is
   installed, and nothing is converted. The player is a separate window, not
   part of the main one, and plays one film at a time. If the swarm is
   slower than the film, playback waits. While a film is in the player, the
   main window's status line is the player's. The player was checked in a
-  signed app bundle on one Intel Mac (macOS 13.7.8), and the release
-  workflow runs the same check on its Apple Silicon runner; nobody has used
+  signed app bundle on one Intel Mac (macOS 13.7.8) and, by the release
+  workflow, on its Apple Silicon runner (macOS 26); nobody has used
   it by hand on Apple Silicon. Not tried: a film of a finished download
   left paused in the player for more than ten minutes
   (`docs/engineering/m2/WATCH_WHILE_DOWNLOADING.md`, section 4).
@@ -310,6 +320,7 @@ DHT and peer exchange are the engine's
 own code (librqbit 9.1.0), and tracker announces go through Rustloader's
 patched copy of its tracker client; they have no tests here beyond which
 addresses they may reach and how large and slow a tracker's reply may be.
+What was measured, and what was not: `docs/engineering/m2/PERFORMANCE.md`.
 **Workaround**: None; reports are welcome.
 
 #### ISSUE-006: Unmaintained/unsound transitive dependencies

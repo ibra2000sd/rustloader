@@ -60,10 +60,16 @@ public network on 2026-12-05: search results of all three sources opened, a
 12 MB dataset downloaded from a public swarm and verified, a magnet link's
 file list fetched from a peer (`PROTOCOL_MATRIX.md`, last section). Not
 built yet: web seeds, torrents from the command line. Not run yet: a large
-or interrupted download on a public swarm, an upload to a public peer,
-Apple Silicon, CI. Record: `docs/engineering/m2/` (`ARCHITECTURE.md`,
+or interrupted download on a public swarm, an upload to a public peer. The
+release workflow checks the packaged app on its Apple Silicon and Intel
+runners (links and files from macOS among the steps) and runs the player
+check on the Apple Silicon one. A dry run on the candidate passed all of
+these (run 47538635621, 2026-12-05), after an earlier one had failed on
+Apple Silicon because the check itself ran the app without its tools; the
+player check on Intel was run by hand on one Mac, against that dry run's
+app. Nobody has used the window by hand on Apple Silicon. Record: `docs/engineering/m2/` (`ARCHITECTURE.md`,
 `PROTOCOL_MATRIX.md`, `TORRENT_ENGINE_DECISION.md`, `STATE_OF_THE_ART.md`,
-`WATCH_WHILE_DOWNLOADING.md`, `SEARCH.md`).
+`WATCH_WHILE_DOWNLOADING.md`, `SEARCH.md`, `PERFORMANCE.md`).
 
 The sections below are earlier status, kept as history: the 2026-11-28 audit,
 then the 2026-07-03 status.

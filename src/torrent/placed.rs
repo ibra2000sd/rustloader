@@ -159,6 +159,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     fn only_plain_files_of_the_right_length_are_read_and_nothing_is_written() {
         let dir = tempfile::tempdir().unwrap();
         let whole = dir.path().join("whole.bin");
@@ -202,6 +206,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     fn a_file_that_changed_after_it_was_opened_is_not_read_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("film.bin");

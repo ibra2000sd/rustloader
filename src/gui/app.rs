@@ -4542,6 +4542,8 @@ mod torrent_tests {
                 "/Users/me/Downloads/Ubuntu 26.04.TORRENT"
             )))
         );
+        // Without a drive letter this address names no file on Windows.
+        #[cfg(unix)]
         assert_eq!(
             torrent_source("file:///Users/me/a%20b.torrent"),
             Some(TorrentSource::File(PathBuf::from("/Users/me/a b.torrent")))

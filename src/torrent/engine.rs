@@ -1982,6 +1982,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     async fn a_finished_torrent_is_checked_where_it_lies_and_nothing_is_written() {
         let seed = Seed::new(None).await;
         let root = tempfile::tempdir().expect("tempdir");
@@ -2051,6 +2055,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     async fn a_part_of_a_torrent_is_checked_by_the_pieces_that_lie_in_it() {
         let seed = Seed::new(None).await;
         let root = tempfile::tempdir().expect("tempdir");
@@ -2077,6 +2085,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     async fn a_finished_torrent_is_shared_from_the_library_until_it_is_stopped_or_changes() {
         let seed = Seed::new(None).await;
         let root = tempfile::tempdir().expect("tempdir");
@@ -2202,6 +2214,10 @@ pub(crate) mod tests {
     /// rate needs. (The engine's limiter lets the first second's worth go
     /// at once.)
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     async fn a_share_is_no_faster_than_its_upload_limit() {
         const LIMIT: u32 = 1024 * 1024;
         let seed = Seed::new(None).await;

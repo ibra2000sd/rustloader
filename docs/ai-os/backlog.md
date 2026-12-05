@@ -176,18 +176,38 @@ how the release dry run of 2026-12-05 failed its open-handler check (the
 check ran the app's program without the app's tools). Start the service
 without yt-dlp and fail only the downloads that need it.
 
-### B-TOR-007 — Windows: nine torrent tests fail in CI · open · SMALL
-CI's non-blocking Windows job (PR #116, 2026-12-05): 508 library tests
-pass, 9 fail. Seven need `torrent::placed`, which reads a finished
-torrent's files with a positioned read written for Unix only (its
-`#[cfg(not(unix))]` branch answers "finished torrents can't be read on
-this system yet"), so Recheck and Seed do not work on Windows. Two expect
-Unix paths (`backend::actor` compares a path joined with `/`;
-`gui::app::torrent_tests` reads `file:///Users/…`). Clippy has not run on
-Windows since the engine was added, because the test step fails first.
-Either add the Windows read (`std::os::windows::fs::FileExt::seek_read`)
-or mark the seven tests ignored off Unix, and make the two path tests
-portable. Windows is not a released platform (ISSUE-010).
+### B-TOR-007 — Windows: Recheck and Seed are not there, and CI has not passed · open · SMALL
+CI's non-blocking Windows job (PR #116, 2026-12-05): on `71f0559`, 515
+library tests passed and 10 failed. Eight need `torrent::placed`, which
+reads a finished torrent's files with a positioned read written for Unix
+only (its `#[cfg(not(unix))]` branch answers "finished torrents can't be
+read on this system yet"), so Recheck and Seed do not work on Windows:
+those eight are now ignored off Unix. Two expected Unix paths
+(`backend::actor` compared a path joined with `/`; `gui::app::torrent_tests`
+read `file:///Users/…`) and were changed. Not known until the job gets
+further: whether the integration tests and clippy pass on Windows; neither
+has run there since the engine was added, because the library's tests
+failed first. To do: the Windows read
+(`std::os::windows::fs::FileExt::seek_read`, and a way to tell that a file
+was replaced), then take the eight tests' mark away. Windows is not a
+released platform (ISSUE-010).
+
+### B-TOR-009 — The engine's `create_torrent` writes one hash too many · open · SMALL
+librqbit 9.1.0, `create_torrent_file.rs`: after the last whole piece the
+count of bytes left in the piece is set back to the piece length, so for
+content that is a whole number of pieces the closing test adds the hash of
+no bytes. Rustloader makes no torrent itself (its tests and examples do,
+with sizes that avoid this) and refuses such a torrent: "its list of pieces
+doesn't match its size". Found on 2026-12-05 by `examples/torrent_bench.rs`.
+Report it upstream with B-TOR-005 (it is not a security fault), and decide
+whether one surplus hash of no bytes should be accepted.
+
+### B-TOR-010 — No free-space check before a torrent starts · open · SMALL
+A direct download of a known size is compared with the free space first
+(`ensure_free_space`); a torrent is not. When the disk fills, the engine
+ends the download with "No space left on device" (tried once through the
+engine: `docs/engineering/m2/PERFORMANCE.md`, section 2). Not tried: Resume
+after space was made, and the same through the window.
 
 ### B-TOR-002 — A finished torrent that could not be moved to the library is not moved later · open · SMALL
 If the move out of staging fails (disk full, permissions), the task fails

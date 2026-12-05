@@ -586,4 +586,43 @@ mod tests {
         let knocked = tokio::time::timeout(Duration::from_millis(200), other.accept()).await;
         assert!(knocked.is_err(), "a request reached the other port");
     }
+
+    proptest::proptest! {
+        /// Whatever is pasted, dropped or sent by the extension, reading it
+        /// as a magnet link, as a tracker's address or as a dictionary
+        /// never panics.
+        #[test]
+        fn reading_arbitrary_text_never_panics(
+            text in "(?s).{0,300}",
+            bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..300),
+        ) {
+            let _ = parse_magnet(&text);
+            let _ = parse_magnet(&format!("magnet:?{text}"));
+            let _ = is_tracker(&text);
+            let _ = dict_value(&bytes, b"info");
+            // Few arbitrary bytes begin as a dictionary does: these do, with
+            // the bytes where a key is read, and where a value is.
+            let _ = dict_value(&[b"d", bytes.as_slice()].concat(), b"info");
+            let _ = dict_value(&[b"d4:info", bytes.as_slice()].concat(), b"info");
+        }
+
+        /// The same for a magnet link that is cut short or has one
+        /// character changed.
+        #[test]
+        fn reading_a_cut_or_mangled_magnet_never_panics(
+            cut in 0usize..120,
+            at in 0usize..120,
+            with in proptest::char::any(),
+        ) {
+            let whole = format!(
+                "magnet:?xt=urn:btih:{HEX}&dn=A+name&tr=udp%3A%2F%2Ft.test%3A80&so=0,2-4"
+            );
+            let mut link: Vec<char> = whole.chars().collect();
+            if let Some(c) = link.get_mut(at) {
+                *c = with;
+            }
+            link.truncate(link.len().saturating_sub(cut));
+            let _ = parse_magnet(&link.into_iter().collect::<String>());
+        }
+    }
 }

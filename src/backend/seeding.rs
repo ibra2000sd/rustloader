@@ -435,6 +435,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        not(unix),
+        ignore = "a finished torrent's files are read on Unix only (B-TOR-007)"
+    )]
     async fn a_finished_torrent_is_shared_by_the_rules_and_again_after_a_restart() {
         let seed = Seed::new(None).await;
         let root = tempfile::tempdir().expect("tempdir");

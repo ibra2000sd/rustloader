@@ -2603,7 +2603,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let watching = watching.expect("an address for the small file");
-        let library = chosen.join("Rustloader/Torrents/swarm");
+        let library = chosen.join("Rustloader").join("Torrents").join("swarm");
         let saved = next(&mut events, "completion", |event| match event {
             BackendEvent::DownloadCompleted {
                 task_id: id,
