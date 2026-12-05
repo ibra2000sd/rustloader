@@ -7,6 +7,7 @@ pub mod clipboard_monitor;
 pub mod components;
 pub mod icon;
 pub mod icons;
+pub mod player;
 pub mod theme;
 pub mod thumbnail;
 pub mod views;

@@ -46,7 +46,7 @@ See [ROADMAP.md](ROADMAP.md) for detailed feature breakdown and implementation s
 
 - 🧲 **Torrents**: paste a magnet link or open a `.torrent` file, see its files, size and trackers, and tick what you want before anything is downloaded. BitTorrent v1; a hybrid torrent is read by its v1 part
 - ✅ **Every piece is verified** before a file counts as downloaded, and again after a pause or a restart. Finished files land in the `Torrents` folder of your library
-- ▶️ **Watch while it downloads**: a video or audio file of a running torrent opens in QuickTime Player, IINA or VLC, from verified pieces only
+- ▶️ **Watch while it downloads**: a video or audio file of a running torrent plays in Rustloader's own player window (IINA or VLC for containers macOS does not read), from verified pieces only
 - 🔎 **Search**: the Internet Archive, Academic Torrents and the release lists of Arch Linux, Debian, Fedora and Ubuntu, with each result's size, date and licence
 - 🌱 **Sharing is your choice**: a finished torrent is shared only when you ask, with a ratio and an upload limit in Settings
 - 🖱️ **Opens from the browser and Finder**: a clicked magnet link or a `.torrent` file opens on New Download and downloads nothing until you press Download; the browser extension (0.4.0) sends magnet links too, which Rustloader looks up as they arrive
@@ -81,7 +81,7 @@ See the [CHANGELOG](CHANGELOG.md) for the full list.
 | **1000+ Site Support** | Powered by yt-dlp for broad compatibility |
 | **Pause/Resume Control** | Byte-level resume for segmented direct downloads (identity-guarded, works across app restarts); other paths restart the transfer — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#issue-001-resume-scope-is-limited-to-segmented-direct-media-downloads) |
 | **Torrents and Magnet Links** | BitTorrent v1 (a hybrid torrent is read by its v1 part): the file list before anything downloads, a choice of files, every piece verified, Pause and Resume across restarts. Not supported: v2-only torrents, protocol encryption, uTP, web seeds — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md#issue-020-what-torrent-support-does-not-do) |
-| **Watch While Downloading** | A torrent's video or audio opens in QuickTime Player, IINA or VLC while the rest arrives |
+| **Watch While Downloading** | A torrent's video or audio plays in Rustloader's player window (or IINA or VLC) while the rest arrives |
 | **Torrent Search** | The Internet Archive, Academic Torrents and four Linux distributions' release lists |
 | **Queue Management** | Handle multiple downloads concurrently (up to 5) |
 | **Quality Organization** | Auto-organize files into High/Standard/Low quality folders |
@@ -138,10 +138,10 @@ Later releases don't include them, and they receive no fixes.
 To verify a download, compare `shasum -a 256 <file>` against
 `SHA256SUMS.txt` from the same release.
 
-### First run on macOS (unsigned app)
+### First run on macOS (no Developer ID)
 
-Release builds are **not code-signed or notarized**, so macOS warns on first
-launch:
+Release builds are **not signed with an Apple Developer ID and not
+notarized**, so macOS warns on first launch:
 
 - **Gatekeeper** refuses the first launch ("Apple could not verify…" or
   "…from an unidentified developer"). Try to open the app once, then open
@@ -422,7 +422,7 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for current limitations.
 
 **Quick summary:**
 - Resume is byte-level only for segmented direct downloads; small files and the yt-dlp/HLS path restart on interruption
-- Release builds are unsigned (see "First run on macOS" above)
+- Release builds have no Developer ID signature and are not notarized (see "First run on macOS" above)
 - Torrents: v2-only torrents, protocol encryption, uTP and web seeds are not supported; tested on a local swarm on an Intel Mac and in one run on the public network
 
 ---
@@ -448,7 +448,7 @@ programs from other projects, under their own licences. The yt-dlp and ffmpeg
 builds it contains are GPLv3+. `THIRD-PARTY-NOTICES.txt` inside the app
 (`Contents/Resources`) lists each one, and `RUST-CRATES-LICENSES.txt` beside it
 lists the Rust crates compiled into Rustloader, the torrent engine librqbit
-(Apache-2.0) among them; two of its crates are built from the patched copies
+(Apache-2.0) among them; three of its crates are built from the patched copies
 in `patches/`. The source code of the yt-dlp
 and ffmpeg builds is on each release page from v0.13.0, as
 `yt-dlp-<version>-source.tar` and `ffmpeg-<version>-source.tar`.

@@ -28,8 +28,8 @@ non-blocking jobs.
 M1's record: `docs/engineering/next-generation/M1_LEDGER.md`.
 **Release candidate (2026-12-05, not published): v0.14.0, which is M2,
 torrents.** Proposed to `main` as one pull request; it is not a release
-until the maintainer says so (BLK-3: the mission's text arrived cut off
-before its release gates). This paragraph is replaced by the release's
+until its gates pass (BLK-3: the owner's complete text of 2026-12-05 allows
+one release then). This paragraph is replaced by the release's
 record once it is published. Built and
 tested on a loopback swarm (one Intel Mac, macOS 13): magnet links and
 `.torrent` files (picked, dropped on the window, or from an address) are
@@ -38,8 +38,11 @@ or folder,
 the download runs as a queue task with Pause, Resume, Cancel and a change of
 files while it runs, every piece is verified, and finished files land in
 `<library>/Torrents`. A video or audio file of a running torrent can be
-watched in QuickTime Player, IINA or VLC through a server on `127.0.0.1`
-that serves verified bytes only (I-19). A Search page finds torrents in the
+watched in Rustloader's own player window (IINA or VLC for containers macOS
+does not read) through a server on `127.0.0.1` that serves verified bytes
+only (I-19). For that window the app is signed ad hoc with the hardened
+runtime (DEC-34; no Developer ID and no notarization, BLK-2 stands): in an
+unsigned bundle macOS asked for the microphone and the film did not start. A Search page finds torrents in the
 Internet Archive, Academic Torrents and four Linux distributions' own lists
 and hands a result to New Download; it starts no download itself (I-20). A
 finished torrent can be rechecked, shared (off unless asked; with a ratio
@@ -50,8 +53,9 @@ Finder and a magnet link sent by the browser extension open on New
 Download and start nothing by themselves; a magnet link from macOS is not
 looked up until the user presses Download (I-22). Two reviews (correctness,
 security) were run on 2026-12-05 and their findings fixed or recorded
-(`docs/engineering/m2/ARCHITECTURE.md` section 11); four checks live in
-patched copies of two librqbit crates (`patches/`). One run by hand on the
+(`docs/engineering/m2/ARCHITECTURE.md` section 11), and a second pair
+before the release, whose findings were each run before they were fixed;
+six checks live in patched copies of three librqbit crates (`patches/`). One run by hand on the
 public network on 2026-12-05: search results of all three sources opened, a
 12 MB dataset downloaded from a public swarm and verified, a magnet link's
 file list fetched from a peer (`PROTOCOL_MATRIX.md`, last section). Not

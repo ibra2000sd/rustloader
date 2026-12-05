@@ -287,11 +287,13 @@ aws-lc-sys is C and is built with cmake **[V]**. The CI runners (Apple Silicon a
 
 Planned handling: a documented ignore in `.cargo/audit.toml` with this justification. That file already holds three such entries. **This is an open item, not a closed one.** The ignore stays until `librqbit-utp` releases with a fixed ringbuf, and it is re-examined if uTP is ever turned on or if the advisory text changes.
 
+Looked at again on 2026-12-05, before the release, by the second security review and by hand **[V]**: `cargo tree -i ringbuf` names one path (ringbuf 0.4.8 ← librqbit-utp 0.7.0 ← librqbit 9.1.0 ← rustloader); the advisory's two functions are `Consumer::skip` and `Consumer::clear`, and librqbit-utp calls `skip` on one buffer, `SharedRb<Heap<u8>>` (`stream_tx.rs`, lines 83 and 129); a `u8` has no `Drop` to panic. Every session Rustloader opens is `ListenerMode::TcpOnly` (`src/torrent/engine.rs`), and the engine dials over uTP only from a uTP socket of its listener, so none exists. The release build also aborts on a panic instead of unwinding, which is the only way the fault is reached. librqbit-utp 0.7.0 was still its newest release and still asks for ringbuf ^0.4.7; the advisory's text was unchanged.
+
 ### 6.4 Licences
 
 - 76 crates were checked on crates.io by the research agent: the direct dependencies of librqbit and its sub-crates, and the TLS candidates. No GPL, LGPL or MPL was found among them **[R]** (`https://crates.io/api/v1/crates/<name>`).
 - The full closure was listed on 2026-12-05 with the project's own `scripts/crate-licenses.py` (what cargo resolves for both macOS targets, ordinary dependencies only): 527 crates are compiled into the binary, 87 of them new since v0.13.0. All 87 are under MIT, Apache-2.0, Zlib, ISC, BSD-3-Clause or the Unlicense, alone or as a choice. The six MPL-2.0 crates and the one "Apache-2.0 OR GPL-2.0-only" crate in the list were already in v0.13.0 **[V]**. The script writes the same list into the app bundle.
-- Two librqbit crates are compiled from patched copies in `patches/` (section 11 of `ARCHITECTURE.md`). Each copy carries upstream's `LICENSE` notice, a `PATCHED.md` that states the change, and a comment at each changed line, as Apache-2.0 section 4 asks.
+- Three librqbit crates are compiled from patched copies in `patches/` (section 11 of `ARCHITECTURE.md`). Each copy carries upstream's `LICENSE` notice, a `PATCHED.md` that states the change, and a comment at each changed line, as Apache-2.0 section 4 asks.
 - aws-lc-sys carries a compound expression of ISC, Apache-2.0, MIT, MIT-0 and BSD-3-Clause terms **[R]**.
 - Apache-2.0 requires giving recipients a copy of the licence and keeping notices **[R]** (https://www.apache.org/licenses/LICENSE-2.0.txt). Invariant I-9 already requires the app bundle to carry the licences of the Rust crates compiled into Rustloader. The 108 newly compiled crates must appear there. To check when the bundle is next built.
 

@@ -106,6 +106,8 @@ tempfile = "3"
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.4"
 rand = "0.8"
+# A hybrid torrent's v1 piece hashes, in the torrent tests.
+sha1 = { version = "0.11", default-features = false }
 # Headless GUI test (tests/gui_headless.rs); keep in step with iced.
 iced_runtime = "0.12"
 iced_tiny_skia = "0.12"
@@ -129,10 +131,12 @@ sqlx-postgres = { path = "patches/sqlx-postgres-unused" }
 # iced_wgpu 0.12.1 with one upstream bug fixed (patches/iced_wgpu/PATCHED.md).
 # Remove this with the iced upgrade too.
 iced_wgpu = { path = "patches/iced_wgpu" }
-# librqbit 9.1.0's crates with four checks added: a torrent's piece length
+# librqbit 9.1.0's crates with six checks added: a torrent's piece length
 # and a magnet link's id (patches/librqbit-core/PATCHED.md), the size and
 # time of a tracker's reply and where an announce may go
-# (patches/librqbit-tracker-comms/PATCHED.md). Remove each when a librqbit
-# release has its check.
+# (patches/librqbit-tracker-comms/PATCHED.md), metadata a peer sends out of
+# turn and how many peers a peer may name (patches/librqbit/PATCHED.md).
+# Remove each when a librqbit release has its checks.
+librqbit = { path = "patches/librqbit" }
 librqbit-core = { path = "patches/librqbit-core" }
 librqbit-tracker-comms = { path = "patches/librqbit-tracker-comms" }

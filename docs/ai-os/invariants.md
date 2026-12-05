@@ -86,6 +86,12 @@ invariant. A new bundled tool, or a changed pin of one, gets its entry in the
 notices and, when it is GPL, its source archive. See
 [`adr/0002-external-subprocess-no-gpl-bundling.md`](adr/0002-external-subprocess-no-gpl-bundling.md).
 
+From 0.14.0 the build script signs the app ad hoc with the hardened runtime
+once the tools are in place (DEC-34), without `--deep`: the tools are left
+as they are. A step that changes the bundle after the signing breaks its
+seal; the script verifies the seal before it makes the `.dmg`, and
+`check-bundle.sh` verifies it on the app it is given.
+
 ## I-10 — CI is the gate, on macOS
 A change is not "done" until `cargo test --all`, `cargo clippy --all-targets
 --all-features -- -D warnings` and `cargo fmt --all -- --check` pass on
@@ -203,9 +209,9 @@ a magnet link rebuilt from the hash and those trackers. `so=` in a magnet link
 is read by Rustloader into a list no longer than the file limit, never by the
 engine.
 
-Four checks are in librqbit itself, in copies Rustloader patches
+Six checks are in librqbit itself, in copies Rustloader patches
 (`[patch.crates-io]`, each with a `PATCHED.md`), because a magnet link's id,
-a peer's metadata and a tracker's reply are read there before Rustloader
+a peer's messages and a tracker's reply are read there before Rustloader
 sees them, and the release build aborts on a panic:
 - `patches/librqbit-core`: a piece length of 0, or more pieces than `u32`
   counts, is an error. It was a division by zero: one torrent, or one peer
@@ -220,11 +226,20 @@ sees them, and the release build aborts on a panic:
   UDP, and a redirect is followed only to a public address; `is_tracker`
   above judges an address written as numbers. HTTP announces use no proxy
   and not the session's bind device, so `SessionOptions` sets neither.
-A librqbit upgrade keeps the four, from upstream or from the patches
+- `patches/librqbit`: a piece of metadata a peer sends without being asked
+  is an error. It was a panic: one peer answering a magnet link's search
+  closed the app.
+- `patches/librqbit`: the peers a peer names (peer exchange) are added
+  while a torrent knows fewer than 4096 (read once for each message, so
+  messages that arrive together can pass it by what they bring). They were
+  added without limit.
+A librqbit upgrade keeps the six, from upstream or from the patches
 (`a_torrent_whose_piece_length_cannot_be_right_is_refused`,
 `links_that_are_not_usable_magnets_are_refused`,
 `a_tracker_that_never_stops_answering_is_hung_up_on`,
-`a_tracker_cannot_send_an_announce_into_this_network`).
+`a_tracker_cannot_send_an_announce_into_this_network`,
+`metadata_a_peer_sends_out_of_turn_is_refused_without_a_panic`,
+`a_peers_lists_of_other_peers_are_taken_up_to_a_limit`).
 
 Known limits (the security review of 2026-12-05,
 `docs/engineering/m2/ARCHITECTURE.md` section 11):
@@ -424,7 +439,7 @@ Tests: the handed-over scenarios of `tests/gui_headless.rs`,
 `addresses_arrive_in_order_and_an_overlong_one_is_dropped`,
 `extension/chrome/target.test.js`, and `tools/local-ci/check-open-handler.sh`
 (real Apple Events to a throwaway bundle; it needs a desktop, so it runs in
-the bundle check and not in `cargo test`). The method is added to winit
+CI's macOS smoke jobs and in the bundle check, not in `cargo test`). The method is added to winit
 0.29's delegate class by name: a winit upgrade must run that script.
 
 ---

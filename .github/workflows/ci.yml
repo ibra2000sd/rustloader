@@ -185,3 +185,10 @@ jobs:
             exit 1
           fi
           echo "OK: $match ($size bytes, sha256 verified)"
+
+      # A magnet link and a .torrent file handed over by macOS reach the
+      # window, at launch and while the app runs, and the file is read. The
+      # release workflow repeats it on the packaged app (check-bundle.sh).
+      - name: 'Smoke: links and files from macOS'
+        if: runner.os == 'macOS'
+        run: tools/local-ci/check-open-handler.sh target/release/rustloader

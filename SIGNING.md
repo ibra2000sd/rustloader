@@ -1,6 +1,9 @@
 # Signing & notarizing Rustloader.app (macOS)
 
-The bundle produced by `scripts/build-macos-app.sh` is **unsigned**. This
+The bundle produced by `scripts/build-macos-app.sh` has **no Developer ID
+signature**: the script signs it ad hoc with the hardened runtime, which the
+player window needs and which Gatekeeper does not accept (`spctl` rejects
+the app, as it rejects an unsigned one). This
 documents the exact steps to code-sign and notarize it once a paid
 **Apple Developer** account and a **Developer ID Application** certificate
 are available. Do not run any of this without them.

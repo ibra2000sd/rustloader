@@ -200,9 +200,13 @@ checked metadata of torrents a task still names, under the data folder's
 - **Watching (I-19).** `TorrentEngine::stream(info_hash, file)` gives a
   reader of one selected file that returns verified bytes only and makes the
   engine fetch from where it reads. `stream::StreamServer` puts it behind a
-  token on `127.0.0.1`; the Queue row's Watch opens the address in QuickTime
-  Player (or IINA or VLC for containers macOS does not read). When the
-  torrent finishes, the session goes on from the library's file.
+  token on `127.0.0.1`; the Queue row's Watch plays the address in a player
+  window of Rustloader's own (`gui::player`: an AppKit window holding
+  AVKit's player view, beside the Iced window, followed twice a second by
+  `Message::PlayerTick`), or hands it on: to IINA or VLC for containers
+  macOS does not read, and a film the window can't start to IINA or VLC if
+  one is installed, otherwise to QuickTime Player.
+  When the torrent finishes, the session goes on from the library's file.
 - **Tests of the whole app** set `RUSTLOADER_TORRENT_PEERS` to give every
   torrent its peers and keep the session off the public network, and
   `RUSTLOADER_WATCH_WITH` to name a program that is handed the watch address
@@ -258,6 +262,9 @@ and Intel runners) is the gate; ubuntu and Windows run as a non-blocking
 portability check. The release workflow builds macOS files only (v0.12.0 was
 the last release with Windows and Linux archives): the two command-line
 binaries, and the universal `.app` and `.dmg`, which bundle yt-dlp, ffmpeg
-and deno, with `scripts/build-macos-app.sh`. `tools/local-ci/check-bundle.sh`
+and deno, with `scripts/build-macos-app.sh`. The script signs the app ad hoc
+with the hardened runtime (no Developer ID): without it macOS asks for the
+microphone when the player window starts a film. `tools/local-ci/check-bundle.sh`
 checks the app on an Apple Silicon and an Intel runner before the draft
-release is made (`RELEASING.md`).
+release is made (`RELEASING.md`); `tools/local-ci/check-player.sh` plays a
+film in a bundle signed the same way.

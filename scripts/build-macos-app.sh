@@ -31,10 +31,11 @@
 # $DIST instead (DIST=dist/preview builds beside an existing app, untouched).
 # A build of anything but the version's tag is a development build: its .dmg
 # is Rustloader-<version>-dev-<commit>.dmg, never a release's name.
-# The .app is NOT signed or notarized — macOS refuses the first launch until
-# it is allowed in System Settings > Privacy & Security > Open Anyway (or,
-# before macOS 15, Control-click > Open). For the signing + notarization
-# procedure (Developer ID required), see SIGNING.md.
+# The .app has no Developer ID signature and is not notarized — macOS refuses
+# the first launch until it is allowed in System Settings > Privacy &
+# Security > Open Anyway (or, before macOS 15, Control-click > Open). For the
+# signing + notarization procedure (Developer ID required), see SIGNING.md.
+# It is signed ad hoc with the hardened runtime; step [3/7] says why.
 #
 # Every bundled tool is a pinned, reviewed version checked against its
 # publisher's checksum (and Apple signature, where the publisher signs)
@@ -269,6 +270,14 @@ cat > "$APP/Contents/Info.plist" << EOF
     <true/>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
+    <!-- The player window (src/gui/player.rs) reads a film from the app's
+         own loopback address. From macOS 14 the system refuses plain
+         connections to an IP address unless the app says this. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <!-- What macOS may hand to the app (src/utils/opened.rs): magnet links,
          and .torrent files. The file type is another project's (its
          identifier is the one Transmission exports), so it is imported and
@@ -330,6 +339,17 @@ cat > "$APP/Contents/Info.plist" << EOF
 EOF
 echo "APPL????" > "$APP/Contents/PkgInfo"
 
+# Signed ad hoc, with the hardened runtime, for the player window
+# (src/gui/player.rs). AVKit starts the Mac's audio when it plays; for an
+# unsigned app on an Intel Mac (macOS 13.7.8, 2026-12-05) macOS then asked
+# for the microphone, and the film did not start while the question stood.
+# An app with the hardened runtime and no audio-input entitlement is refused
+# the microphone without a question, and the film plays
+# (tools/local-ci/check-player.sh). No --deep: the bundled tools keep their
+# publishers' signatures. This is not a Developer ID signature: Gatekeeper
+# treats the app as before.
+codesign --force --sign - --options runtime "$APP"
+
 echo "[4/7] asserting every bundled tool is universal"
 assert_universal "$APP/Contents/MacOS/Rustloader"
 assert_universal "$APP/Contents/Resources/bin/deno"
@@ -348,6 +368,8 @@ test -x "$APP/Contents/Resources/bin/yt-dlp"
 
 (cd "$APP/Contents/Resources/bin" \
     && shasum -a 256 yt-dlp_dir/yt-dlp_macos deno ffmpeg ffprobe) > "$DIST/bundled-tools-$VERSION.sha256"
+# The steps above ran the bundle's programs: its seal must still hold.
+codesign --verify --deep --strict "$APP"
 echo "[6/7] creating $DMG"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT

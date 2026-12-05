@@ -79,11 +79,8 @@ fn is_public(ip: IpAddr) -> bool {
                 let ip = Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
                 return is_public(IpAddr::V4(ip));
             }
-            // fec0::/10: the old site-local range.
-            !(ip.is_multicast()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || parts[0] & 0xffc0 == 0xfec0)
+            // Any other must be a global unicast address.
+            crate::utils::public_fetch::is_public(IpAddr::V6(ip))
         }
     }
 }
@@ -427,6 +424,11 @@ mod tests {
             "http://[2002:c0a8:101::1]/announce",
             "http://[fec0::1]/announce",
             "http://[ff02::1]/announce",
+            // Not global unicast: an IPv4 address in a form above's
+            // neighbour, a network's own NAT64 range, the discard range.
+            "http://[::ffff:0:7f00:1]/announce",
+            "udp://[64:ff9b:1::a00:1]:1",
+            "http://[100::1]/announce",
             "http://router/apply.cgi",
             "udp://nas.local:6969",
             "http://router.lan/apply.cgi?reboot=1",

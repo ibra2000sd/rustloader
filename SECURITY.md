@@ -39,7 +39,7 @@ as the maintainer can; there is no guaranteed response time.
 - Bundled tools are pinned versions checked against their publishers'
   SHA-256; video-engine updates are checked against yt-dlp's signed checksum
   list.
-- Release builds are not code-signed or notarized (see
+- Release builds have no Developer ID signature and are not notarized (see
   [SIGNING.md](SIGNING.md)); verify a download against `SHA256SUMS.txt`.
 
 ## Known issues

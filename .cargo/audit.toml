@@ -21,7 +21,7 @@
 # cannot run. Rustloader also keeps librqbit's TCP-only listener
 # (src/torrent/engine.rs), so no uTP stream is opened at run time. The fix
 # (ringbuf >=0.5.2) is blocked: librqbit-utp 0.7.0, its newest release
-# (checked 2026-12-04), requires ringbuf ^0.4. Remove this ignore when
+# (checked 2026-12-05), requires ringbuf ^0.4. Remove this ignore when
 # librqbit-utp releases on a fixed ringbuf, and look at it again before uTP is
 # ever turned on or if the advisory text changes.
 ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0194", "RUSTSEC-2026-0195", "RUSTSEC-2026-0293"]

@@ -3864,8 +3864,8 @@ rm -f "$base.webm"
 mod torrent_tests {
     use super::*;
     use crate::downloader::DownloadConfig;
-    use crate::torrent::engine::tests::{in_session, spec, Seed};
-    use crate::torrent::TorrentPhase;
+    use crate::torrent::engine::tests::{in_session, spec, Seed, FILES};
+    use crate::torrent::{EngineConfig, TorrentPhase};
     use crate::utils::OrganizationSettings;
 
     /// What one launch of the app has: a queue rebuilt from the log in
@@ -3879,8 +3879,11 @@ mod torrent_tests {
 
     impl Launch {
         async fn new(seed: &Seed, root: &Path) -> Self {
+            Self::with(seed.engine(root), root).await
+        }
+
+        async fn with(engine: Arc<TorrentEngine>, root: &Path) -> Self {
             let log = Arc::new(EventLog::new(root).await.expect("event log"));
-            let engine = seed.engine(root);
             let manager = QueueManager::new(
                 2,
                 DownloadEngine::new(DownloadConfig::default()),
@@ -4013,6 +4016,134 @@ mod torrent_tests {
         assert!(seed.same(&library, "notes.txt") && seed.same(&library, "sub/extra.bin"));
         app.quit().await;
         seed.session.stop().await;
+    }
+
+    /// Two torrents and a file from the web in a queue of two places: the
+    /// third waits its turn whatever it is, two torrents run side by side,
+    /// and all three arrive whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn torrents_and_a_file_from_the_web_share_the_queues_places() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A web server that sends half its file and waits for the test.
+        let body: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/clip.mp4", listener.local_addr().expect("addr"));
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let served = body.clone();
+        tokio::spawn(async move {
+            let mut go = Some(go_rx);
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let probe = String::from_utf8_lossy(&request[..n]).contains("bytes=0-0");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    served.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let half = served.len() / 2;
+                let _ = socket.write_all(&served[..half]).await;
+                if !probe {
+                    if let Some(go) = go.take() {
+                        let _ = go.await;
+                    }
+                }
+                let _ = socket.write_all(&served[half..]).await;
+            }
+        });
+
+        // Two torrents, each from its own seed, slow enough to overlap: the
+        // first takes 12 seconds, the second 3. (The second is not a whole
+        // number of pieces: the engine's torrent maker adds a hash too many
+        // to one that is, and such a torrent is refused.)
+        let first = Seed::new(Some(512 * 1024)).await;
+        let second = Seed::of(
+            &[("film.bin", 3_000_001)],
+            Some("film.bin"),
+            Some(1024 * 1024),
+        )
+        .await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let chosen = root.path().join("Downloads");
+        let engine = TorrentEngine::new(EngineConfig {
+            state_dir: root.path().join("state"),
+            discovery: false,
+            listen: None,
+            initial_peers: [&first, &second]
+                .map(|seed| seed.session.listen_addr().expect("the seed listens"))
+                .to_vec(),
+        });
+        let app = Launch::with(engine, root.path()).await;
+
+        let web = DownloadTask {
+            id: "web".to_string(),
+            video_info: VideoInfo {
+                title: "clip".to_string(),
+                url: url.clone(),
+                ..Default::default()
+            },
+            format: Format {
+                url,
+                ..Default::default()
+            },
+            output_path: crate::utils::staged_output_path(&chosen.join("clip.mp4"), "web")
+                .expect("staged"),
+            status: TaskStatus::Queued,
+            progress: None,
+            added_at: Utc::now(),
+            output_format: OutputFormat::Best,
+            insecure_tls: false,
+            torrent: None,
+        };
+        let in_flight = web.output_path.with_file_name("clip.mp4.part0");
+        app.manager.add_task(web).await.expect("add");
+        for _ in 0..400 {
+            if in_flight.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(in_flight.exists(), "the file from the web did not start");
+
+        let mut ids = Vec::new();
+        for seed in [&first, &second] {
+            let preview = app.engine.open_file(&seed.torrent).await.expect("open");
+            let task = DownloadTask::for_torrent(&preview, spec(&preview, None), &chosen);
+            ids.push(task.id.clone());
+            app.manager.add_task(task).await.expect("add");
+        }
+        app.until("the first torrent", &ids[0], receiving).await;
+        // Both places are taken, by a file from the web and a torrent.
+        assert_eq!(app.task("web").await.status, TaskStatus::Downloading);
+        assert_eq!(app.task(&ids[1]).await.status, TaskStatus::Queued);
+
+        let _ = go_tx.send(());
+        let web = app.until("the file from the web", "web", completed).await;
+        assert_eq!(std::fs::read(&web.output_path).expect("the file"), body);
+        // Its place goes to the second torrent, beside the first.
+        app.until("the second torrent", &ids[1], receiving).await;
+        assert_eq!(app.task(&ids[0]).await.status, TaskStatus::Downloading);
+
+        let one = app
+            .until("the first torrent's end", &ids[0], completed)
+            .await;
+        let two = app
+            .until("the second torrent's end", &ids[1], completed)
+            .await;
+        for (name, _) in FILES {
+            assert!(first.same(&one.output_path, name), "{name}");
+        }
+        assert_eq!(
+            std::fs::read(&two.output_path).ok(),
+            std::fs::read(second.path("film.bin")).ok()
+        );
+        assert_eq!(in_session(&app.engine), 0);
+        app.quit().await;
+        first.session.stop().await;
+        second.session.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

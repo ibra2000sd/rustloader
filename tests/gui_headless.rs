@@ -851,7 +851,10 @@ const SWARM_FILES: [(&str, usize); 4] = [
 
 /// A torrent seeded from this Mac, at `port`: the only peer the app's
 /// torrents get (`RUSTLOADER_TORRENT_PEERS`). It uploads slowly enough for
-/// the big file to be caught mid-download.
+/// the big file to be caught mid-download. At 150 kB/s the scenario reached
+/// the swap of its files with 20 seconds of the file left; at 400 kB/s it
+/// had 3 left in a run that passed, and in another the file finished first
+/// and the swap was refused.
 struct Swarm {
     _session: Arc<librqbit::Session>,
     files: PathBuf,
@@ -911,7 +914,7 @@ impl Swarm {
                     ..Default::default()
                 }),
                 ratelimits: LimitsConfig {
-                    upload_bps: std::num::NonZeroU32::new(400_000),
+                    upload_bps: std::num::NonZeroU32::new(150_000),
                     download_bps: None,
                 },
                 ..Default::default()

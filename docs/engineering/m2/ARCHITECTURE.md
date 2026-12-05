@@ -195,11 +195,23 @@ no separate "Stopped": a stopped torrent is `Paused` (section 3).
    starts the listener if none is running and returns
    `http://127.0.0.1:<port>/<token>/<file name>`. The name is there for the
    player's title bar and its guess at the container; the server ignores it.
-3. **Player.** The GUI runs `/usr/bin/open -a "QuickTime Player" <address>`
-   for what macOS reads itself (mp4, m4v, mov, m4a, mp3, aac, wav, aiff), or
-   `-a IINA` / `-a VLC` for other containers if one is in an Applications
-   folder. Nothing is converted: with neither installed, an mkv gets a
-   sentence saying so. The launcher is bounded like every other (I-1).
+3. **Player.** What macOS reads itself (mp4, m4v, mov, m4a, mp3, aac, wav,
+   aiff) plays in Rustloader's own player window (`gui::player::Player`): an
+   AppKit window holding AVKit's `AVPlayerView`, opened on the address, with
+   the system's controls. It is a second window, not a view inside the Iced
+   one. While it is open the app reads the player twice a second
+   (`Message::PlayerTick`): the window's title and the status line say when
+   the film waits for the download; the player is let go when its window is
+   closed, when the task's row is no longer `Downloading` or `Completed`
+   (a row that is gone counts as stopped unless the download was seen
+   finished: `film_can_be_read`), and when a finished torrent's files are
+   deleted; one film plays at a time. Everything else, and a film the
+   window could not open or start, goes to another app: the GUI runs
+   `/usr/bin/open -a "QuickTime Player" <address>`, or `-a IINA` / `-a VLC`
+   if one is in an Applications folder, for other containers and for a film
+   Rustloader's player could not start (`player_command`). Nothing is
+   converted: with neither installed, an mkv gets a sentence saying so. The launcher is
+   bounded like every other (I-1).
 4. **Bytes.** A request's `Range` is answered from `TorrentEngine::stream`.
    The engine's reader returns bytes of verified pieces only, waits for a
    piece that is not there, and moves the engine's attention to the pieces
@@ -308,8 +320,12 @@ page or app can hand one over.
 
 Checked with real Apple Events by `tools/local-ci/check-open-handler.sh`
 (a throwaway bundle around the program, its own identifier, a fresh HOME):
-a magnet link at launch, a `.torrent` file while running and at launch, and
-another file refused. Run on one Intel Mac, macOS 13.
+a magnet link at launch, a `.torrent` file while running and at a second
+launch that is shown to be a start, the file read into the app's data
+folder, and another file refused. A packaged program gets its app's own
+tools; any other needs yt-dlp on the Mac, without which the download
+service does not start (backlog B-APP-001). CI's macOS smoke jobs run it on
+every push, and the release workflow on the packaged app.
 
 ## 11. Security review (2026-12-05)
 
@@ -344,8 +360,55 @@ and needs the same user's write access to matter; the watch address is
 visible in `ps` for a moment and its four slots are counted before the
 token; previews that were never started stay in the data folder until the
 next launch; three `RUSTLOADER_*` test hooks are read by the release build
-(whoever sets the app's environment already runs as the user). The two
+(whoever sets the app's environment already runs as the user). The
 librqbit faults are not reported upstream yet (B-TOR-005).
+
+### Before the release: a second pair of reviews (2026-12-05)
+
+Two more independent reviews, one for correctness and one as an attacker,
+read the same work and the patched crates after the findings above were
+closed. Each test named beside a finding fails with its fix taken out
+again (run on 2026-12-05).
+
+| Finding | What was done |
+|---|---|
+| A peer could send a piece of a torrent's metadata that it was not asked for, and the app closed (an `unwrap()` in librqbit's metadata reader; the release build aborts on a panic). Any peer answering a magnet link's search could do it | Fixed in a patched copy of librqbit (`patches/librqbit/PATCHED.md`); test `metadata_a_peer_sends_out_of_turn_is_refused_without_a_panic` |
+| Every address a peer named in peer exchange was added to the torrent's peers, without limit (8001 known peers after four messages of 2000 in the test, with the fix taken out) | Peer exchange adds peers while a torrent knows fewer than 4096, in the same patched copy (messages that arrive together can pass it by what they bring); test `a_peers_lists_of_other_peers_are_taken_up_to_a_limit` |
+| A torrent of 64 TiB, or a little less in pieces that are not whole 16 KiB blocks, was accepted; the engine counts 16 KiB blocks in 32 bits, piece by piece, and panics on a block it then can't find | `TorrentEngine::read` counts the blocks the engine's way and refuses a torrent with more than 32 bits hold (`a_torrent_whose_piece_length_cannot_be_right_is_refused`). The first form of this check divided the bytes by 16 KiB; the cold check of that commit showed a torrent it let through, which is now a case of the test |
+| Three kinds of IPv6 address that are not on the public internet were accepted as a tracker's address written as numbers (`::ffff:0:0:0/96`, `64:ff9b:1::/48`, `100::/64`) | Any other IPv6 address must be global unicast, the rule thumbnail and `.torrent` fetches already use (`a_tracker_on_this_mac_or_its_own_network_is_not_one`) |
+| While a finished torrent of which only some files were downloaded was shared, a peer that asked for a piece beside a file that was left out was dropped: the engine reads zero bytes of the neighbouring file first, and a file that is not there could not be read | A read of nothing succeeds (`only_plain_files_of_the_right_length_are_read_and_nothing_is_written`) |
+
+The second security review also compared the two older patched crates with
+their `PATCHED.md` and found nothing else changed, and found the audit
+exception sound (`TORRENT_ENGINE_DECISION.md` section 6.3). Recorded and not
+changed: the limit on the number of a torrent's files is applied after the
+engine has parsed the whole `.torrent` file (at most 64 MiB), so a file of
+very many entries costs memory and time before it is refused; and five small
+faults of the window and the queue (backlog B-TOR-008). Not reviewed: the
+engine's DHT, local discovery and UDP tracker replies beyond where they may
+reach, and what a peer costs that holds a connection without sending.
+
+### The player window: one more review (2026-12-05)
+
+The player window (`gui::player`, the app's part in `gui::app`, the check
+in `examples/watch_window.rs` and its scripts) was written after the two
+reviews above and read by one more independent reviewer.
+
+| Finding | What was done |
+|---|---|
+| A film whose download had finished was closed when its row was cleared from the list: the app took a row that is gone for a download that stopped | The app remembers that the download was seen finished (`a_film_outlives_its_finished_row_and_no_other`) |
+| Delete Files on a finished torrent left its film in the player, reading the files being deleted | The player is let go before the files are (`Message::DeleteTorrentFiles`); no test of its own |
+| A film Rustloader's player could not start went to QuickTime Player, also when IINA or VLC was installed | It goes to IINA or VLC if one is installed, and to QuickTime Player if not (`watch_plays_the_largest_film_being_downloaded_in_a_player_that_reads_it`) |
+| The system's words for a failed film are shown and logged, and could carry the film's address, which holds its key | The address is taken out of the words first (`follow_player`); no test of its own |
+| The check took a jump for done wherever the player landed, and did not ask that the app say the film was waiting | The check fails unless the player lands no more than five seconds before the second asked for and the app called the film waiting after the jump; it also fails when the file went to another app and Rustloader's player never opened |
+| Does full screen look like a closed window to the app? | Run, not read: the window's own full screen keeps the film and the player (`WATCH_WHILE_DOWNLOADING.md`, section 3.1). The player view's own full-screen button is left off |
+
+Recorded and not changed, all three in section 4 of
+`WATCH_WHILE_DOWNLOADING.md`: the player's lines replace whatever the
+status line said; a finished download's address stops answering after ten
+minutes without a connection, and a film left paused that long was not
+tried; a player window closed in the half second before the app is hidden
+is noticed only when the app is shown again.
 
 ## 12. Not built yet
 

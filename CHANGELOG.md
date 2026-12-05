@@ -29,9 +29,9 @@ The first release with torrents. What torrent support does not do is in
   and each file's progress, and its file choice can be changed while it
   runs. Every piece is verified before a file counts as downloaded, and
   again after a pause or a restart. Finished files are saved in the
-  `Torrents` folder of your library. BitTorrent v1; a hybrid torrent is
-  read by its v1 part (no hybrid download has been run), and a v2-only
-  torrent is refused with a message that says so.
+  `Torrents` folder of your library. BitTorrent v1; a hybrid torrent (v1
+  and v2 in one) is downloaded by its v1 part, and a v2-only torrent is
+  refused with a message that says so.
 - While a torrent downloads, Rustloader uploads the pieces it already has to
   other peers, as the protocol expects. A finished torrent stops unless you
   choose to share it.
@@ -57,12 +57,20 @@ The first release with torrents. What torrent support does not do is in
   are.
 - **Watch while it downloads.** A torrent's row in the Queue shows Watch
   when one of the files it is downloading is video or audio; the files panel
-  shows it beside each such file. The film opens in QuickTime Player (mp4,
-  mov, m4a, mp3 and the other kinds macOS reads), or in IINA or VLC for
-  other containers such as mkv if one of them is installed. Nothing is
-  converted. The player is given only pieces that have been verified, and
-  Rustloader fetches from where the player is reading first; if the swarm is
-  slower than the film, playback waits. The film is served from this Mac to
+  shows it beside each such file. A film of a kind macOS reads (mp4, mov,
+  m4a, mp3 and the others) plays in a player window of Rustloader's own,
+  with the system's controls (play and pause, the timeline, volume) and
+  full screen by the window's green button. The window's title and
+  Rustloader's status line say when the film is waiting for the download.
+  Closing the window stops the film, and the window closes by itself when
+  the download is paused, cancelled or fails, when it is removed before it
+  has finished, and when a finished torrent's files are deleted. Other
+  containers such as mkv open in IINA or VLC if one of them is installed.
+  A film that Rustloader's player can't start is handed to IINA or VLC if
+  one is installed, and to QuickTime Player if not. Nothing is converted.
+  The player is given only pieces that have been verified, and Rustloader
+  fetches from where the player is reading first; if the swarm is slower
+  than the film, playback waits. The film is served from this Mac to
   this Mac only, at an address that holds a random key made for that file,
   and the address stops working when the download is paused, cancelled or
   removed.
@@ -105,6 +113,10 @@ The first release with torrents. What torrent support does not do is in
   URL".
 - A finished row in the Queue shows the size of what is on disk, also when
   the link gave no size.
+- The macOS app is signed ad hoc with macOS's hardened runtime. Without it,
+  macOS asked for the microphone when the player window started a film.
+  This is not a Developer ID signature and the app is not notarized: the
+  first launch is as before (README, "First run on macOS").
 
 ### Security
 - The server of a `.torrent` file's web address can't send Rustloader
@@ -119,8 +131,11 @@ The first release with torrents. What torrent support does not do is in
   its size. Trackers on this Mac or its own network are not contacted, also
   when a tracker's name resolves there or a tracker redirects there, and a
   tracker's reply is limited in size and time. A magnet link with a
-  malformed id is refused. Four of these checks are additions to the torrent
-  engine (librqbit 9.1.0) that Rustloader carries as patches (`patches/`).
+  malformed id is refused. A peer can't close the app by sending a part of
+  a torrent's file list that it was not asked for, and the number of other
+  peers one peer can name is limited. Six of these checks are additions to
+  the torrent engine (librqbit 9.1.0) that Rustloader carries as patches
+  (`patches/`).
 
 ---
 

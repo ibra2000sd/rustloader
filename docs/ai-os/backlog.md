@@ -67,8 +67,16 @@ Built (I-22): `Info.plist` entries for the `magnet` scheme and the
 and the bridge taking one. Everything lands on New Download; nothing
 starts by itself, and a magnet link from macOS is not looked up until the
 user presses Download. Checked with real Apple Events
-(`tools/local-ci/check-open-handler.sh`) on one Intel Mac. Open: the same
-check on Apple Silicon and on the release runners; the extension's part was
+(`tools/local-ci/check-open-handler.sh`) on one Intel Mac. The release dry
+run of 2026-12-05 failed this check on the Apple Silicon runner (macOS 26),
+and the fault was the check's: macOS had delivered every link and file, but
+the check ran the packaged program without the app's tools, so the download
+service did not start and the file was not read (B-APP-001); and it did not
+find the running app to quit it, so its last step was not the fresh start
+it claimed. The check now gives the program its app's tools, names the
+process in a way that holds there, shows that the last launch is a start,
+and runs in CI's macOS smoke jobs (a pull request to `main`, a push to
+`main`). The extension's part was
 tested by its unit tests and the bridge's, not in a running Chrome.
 
 ### F-TOR-012 — Torrents from the command line · open · MEDIUM
@@ -84,16 +92,20 @@ save a step. Not done: it changes a system setting.
 
 ### F-TOR-005 — Watch a file while it downloads · built, not released · LARGE
 Built: a server on `127.0.0.1` that serves only verified bytes of one
-selected file behind a per-session token (I-19), the Queue row's Watch, and
-QuickTime Player, IINA or VLC as the player. Measured with AVPlayer on a
-loopback swarm (`docs/engineering/m2/WATCH_WHILE_DOWNLOADING.md`). Open: a
-run against a public swarm, and the two items below.
+selected file behind a per-session token (I-19), the Queue row's Watch, a
+player window of Rustloader's own for what macOS reads, and IINA or VLC for
+the rest. Measured on a loopback swarm
+(`docs/engineering/m2/WATCH_WHILE_DOWNLOADING.md`). Open: a run against a
+public swarm, and the item below.
 
-### F-TOR-008 — A player in Rustloader's own window; a choice of player · open · LARGE
-Watch opens the system's player. An AVPlayer view inside an Iced 0.12 window
-needs a native child view the framework does not offer; it was not attempted.
-A setting for which player to use does not exist either: mp4/mov/m4a/mp3 go
-to QuickTime Player, everything else to IINA or VLC if one is installed.
+### F-TOR-008 — The player inside the main window; a choice of player · open · LARGE
+Watch plays in a window of Rustloader's own (`src/gui/player.rs`: AVKit's
+player view in an AppKit window). It is not a pane of the main window: an
+AVPlayer view inside an Iced 0.12 window needs a native child view the
+framework does not offer, and that was not attempted. A setting for which
+player to use does not exist either: what macOS reads plays in Rustloader's
+window, everything else goes to IINA or VLC if one is installed. Also open:
+several films at once, and remembering where a film was stopped.
 
 ### F-TOR-006 — Search of legal sources · built, not released · LARGE
 Built: `src/search/` (a provider interface, a coordinator that fetches only
@@ -118,15 +130,20 @@ Rustloader does not use the pause (I-17), so nothing here is affected. The
 faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4 and should be
 reported to librqbit.
 
-### B-TOR-005 — Four librqbit changes are patched here and not reported upstream · open · SMALL
+### B-TOR-005 — Six librqbit changes are patched here and not reported upstream · open · SMALL
 A piece length of 0 divides by zero in `Lengths::new`; a base32 id of the
 wrong decoded length panics in `Id::from_str`; an HTTP tracker's reply is
 read with no limit; an announce follows any redirect and any name into a
-private network (`patches/librqbit-core/PATCHED.md`,
-`patches/librqbit-tracker-comms/PATCHED.md`; all four still in upstream's
-`main` on 2026-12-05). Report them to librqbit (the maintainer's call: it
-is a public post, and the first two end a program that aborts on a panic);
-drop each patch when a release has its check.
+private network; a piece of metadata a peer sends without being asked
+panics in the metadata reader; the peers named in peer exchange are kept
+without limit (`patches/librqbit-core/PATCHED.md`,
+`patches/librqbit-tracker-comms/PATCHED.md`, `patches/librqbit/PATCHED.md`;
+all six still in upstream's `main`, `f23bacd`, on 2026-12-05). Report them
+to librqbit. Three of them end a program that aborts on a panic, so the
+report goes through the repository's private vulnerability reporting
+(Security → Report a vulnerability on `ikatson/rqbit`, open on 2026-12-05),
+not a public issue; it is the maintainer's to send. Drop each patch when a
+release has its check.
 
 ### B-TOR-006 — Limits the security review left · open · MEDIUM
 From `docs/engineering/m2/ARCHITECTURE.md` section 11. Each needs a change
@@ -134,7 +151,30 @@ in librqbit or a larger design: peers at private addresses; the metadata
 buffers of a magnet check (128 peers × 32 MiB); the staging-folder link
 check after the open; the watch address in `ps` and its slots counted
 before the token; previews kept until the next launch; the `RUSTLOADER_*`
-test hooks in the release build.
+test hooks in the release build; the file-count limit applied after the
+engine has parsed the whole `.torrent` file.
+
+### B-TOR-008 — Five small faults the second correctness review reported · open · SMALL
+Reported on 2026-12-05 by reading the code; none was reproduced or changed.
+(1) A move to the library that stops half-way leaves the files already
+moved in the library, untracked, beside the copy in staging
+(`torrent::library::into_library`, `QueueManager`'s completion path).
+(2) A single-file torrent whose move failed shows "changed" on Recheck and
+refuses Seed (with B-TOR-002). (3) Start Over on a torrent that came from a
+`.torrent` file checks a magnet link of the bare hash, without the file's
+trackers. (4) Several `.torrent` files opened at once from Finder keep only
+the last on New Download. (5) Clearing the link field does not stop a
+magnet link's search for peers, which runs on for up to two minutes.
+
+### B-APP-001 — Without yt-dlp the download service does not start · open · MEDIUM
+`BackendActor::new` fails when no yt-dlp is found
+(`YtDlpExtractor::new`), and then nothing downloads: torrents and direct
+files included, which need no yt-dlp. The window says the download service
+isn't running. The released app carries its own yt-dlp, so this is seen
+only in a build run outside the app bundle on a Mac without yt-dlp; it is
+how the release dry run of 2026-12-05 failed its open-handler check (the
+check ran the app's program without the app's tools). Start the service
+without yt-dlp and fail only the downloads that need it.
 
 ### B-TOR-007 — Windows: nine torrent tests fail in CI · open · SMALL
 CI's non-blocking Windows job (PR #116, 2026-12-05): 508 library tests

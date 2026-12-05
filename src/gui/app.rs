@@ -8,6 +8,7 @@ use crate::extractor::VideoInfo;
 use crate::gui::clipboard;
 use crate::gui::clipboard_monitor::ClipboardWatch;
 use crate::gui::icons::{self, Icon};
+use crate::gui::player::{Phase, Player};
 use std::time::{Duration, Instant};
 // DownloadProgressData defined below
 use crate::cli::sanitize_filename;
@@ -72,6 +73,8 @@ pub struct RustloaderApp {
     clipboard_monitoring: bool,
     /// When finished torrents are shared (Settings); the backend has a copy.
     seeding: SeedingRules,
+    /// The film playing in Rustloader's own window.
+    watching: Option<Watching>,
     clipboard_watch: ClipboardWatch,
     detected_url: Option<String>,
 
@@ -453,6 +456,57 @@ impl TorrentFiles {
     }
 }
 
+/// A film in Rustloader's own player window (`gui::player`), and the task
+/// whose torrent it is read from.
+struct Watching {
+    task_id: String,
+    title: String,
+    /// Where the film is read from: for another app, if this one can't.
+    address: String,
+    player: Player,
+    phase: Phase,
+    /// Where the film stood when the player was last read, in seconds.
+    position: f64,
+    /// Some of it has played here.
+    played: bool,
+    /// Its download was seen finished.
+    finished: bool,
+}
+
+/// Whether a film can still be read, by its download's status in the list
+/// (`None`: no row). The address answers while the download runs and after
+/// it finished, and a finished download's row can be cleared from the list
+/// under its film (`StreamServer::stopped`).
+fn film_can_be_read(status: Option<&str>, finished: bool) -> bool {
+    match status {
+        Some(status) => matches!(status, "Downloading" | "Completed"),
+        None => finished,
+    }
+}
+
+/// What the film is doing, given where it stood when the player was last
+/// read, half a second before. A player that says it is playing and has not
+/// moved is waiting: after a jump ahead of the download AVKit went on saying
+/// "playing" for 16 seconds at the point the film had stopped at.
+fn phase_seen(said: Phase, position: f64, before: f64) -> Phase {
+    if said == Phase::Playing && position == before {
+        Phase::Waiting
+    } else {
+        said
+    }
+}
+
+/// What the status line says about the film in the player.
+fn watching_line(title: &str, phase: &Phase) -> String {
+    match phase {
+        Phase::Loading => format!("Opening \"{title}\" in the player…"),
+        Phase::Playing => format!("Playing \"{title}\""),
+        Phase::Waiting => format!("\"{title}\" is waiting for the download"),
+        Phase::Paused => format!("\"{title}\" is paused in the player"),
+        Phase::Failed(why) => format!("The player stopped: {why}"),
+    }
+}
+
 /// For tests of the whole app: the program handed a watch address in place
 /// of a media player.
 const TEST_PLAYER: &str = "RUSTLOADER_WATCH_WITH";
@@ -462,6 +516,7 @@ const TEST_PLAYER: &str = "RUSTLOADER_WATCH_WITH";
 /// `installed` finds one. Nothing is converted, so there may be no player.
 fn player_command(
     address: &str,
+    tried_here: bool,
     installed: impl Fn(&str) -> bool,
 ) -> Result<std::process::Command, String> {
     if let Some(program) = std::env::var_os(TEST_PLAYER) {
@@ -469,17 +524,24 @@ fn player_command(
         player.arg(address);
         return Ok(player);
     }
-    let app = if crate::stream::plays_in_quicktime(address) {
-        "QuickTime Player"
+    let quicktime = crate::stream::plays_in_quicktime(address);
+    // What Rustloader's own player could not start goes to a different
+    // player if there is one.
+    let other = if quicktime && !tried_here {
+        None
     } else {
-        ["IINA", "VLC"]
-            .into_iter()
-            .find(|app| installed(app))
-            .ok_or_else(|| {
+        ["IINA", "VLC"].into_iter().find(|app| installed(app))
+    };
+    let app = match other {
+        Some(app) => app,
+        None if quicktime => "QuickTime Player",
+        None => {
+            return Err(
                 "QuickTime Player can't play this kind of file. Install IINA or VLC to watch \
                  it while it downloads"
-                    .to_string()
-            })?
+                    .to_string(),
+            )
+        }
     };
     let mut open = std::process::Command::new("/usr/bin/open");
     open.args(["-a", app, address]);
@@ -870,6 +932,8 @@ pub enum Message {
 
     // System
     Tick, // For periodic UI updates
+    /// Twice a second while a film is open in Rustloader's player.
+    PlayerTick,
 }
 
 impl RustloaderApp {
@@ -1109,6 +1173,123 @@ impl RustloaderApp {
         }
     }
 
+    /// Play `address`, a file of the torrent of `task_id`, in Rustloader's
+    /// own window. False when it is another app's to play: a kind macOS
+    /// does not read, or a window that won't open (as in a test, which is
+    /// not on the main thread).
+    fn watch_here(&mut self, task_id: &str, address: &str) -> bool {
+        if !crate::stream::plays_in_quicktime(address) {
+            return false;
+        }
+        let task = self.active_downloads.iter().find(|task| task.id == task_id);
+        let finished = task.is_some_and(|task| task.status == "Completed");
+        let title = task.map_or_else(|| "Rustloader".to_string(), |task| task.title.clone());
+        match Player::open(address, &title) {
+            Ok(player) => {
+                self.status_message = watching_line(&title, &Phase::Loading);
+                // One film at a time: the last one's window closes here.
+                self.watching = Some(Watching {
+                    task_id: task_id.to_string(),
+                    title,
+                    address: address.to_string(),
+                    player,
+                    phase: Phase::Loading,
+                    position: 0.0,
+                    played: false,
+                    finished,
+                });
+                true
+            }
+            Err(why) => {
+                tracing::warn!("{why}; opening another app instead");
+                false
+            }
+        }
+    }
+
+    /// Hand a film's address, or the reason there is none, to another app:
+    /// QuickTime Player, IINA or VLC (`player_command`). `tried_here`:
+    /// Rustloader's own player could not start it.
+    fn watch_elsewhere(
+        &mut self,
+        address: Result<String, String>,
+        tried_here: bool,
+    ) -> Command<Message> {
+        match address.and_then(|address| player_command(&address, tried_here, app_installed)) {
+            Ok(command) => {
+                self.status_message = "Opening the player…".to_string();
+                Command::perform(
+                    async move {
+                        run_launcher(vec![command], OPEN_TIMEOUT)
+                            .await
+                            .err()
+                            .map(|e| format!("Couldn't open the player: {e}"))
+                    },
+                    |failed| failed.map_or(Message::Tick, Message::OpenFailed),
+                )
+            }
+            Err(why) => {
+                self.status_message = why;
+                Command::none()
+            }
+        }
+    }
+
+    /// Follow the film in the player window: say when it waits for the
+    /// download, close it when its window was closed or its download
+    /// stopped (the address it reads stops answering then), and hand a film
+    /// it could not start to another app.
+    fn follow_player(&mut self) -> Command<Message> {
+        let Some(watching) = &mut self.watching else {
+            return Command::none();
+        };
+        let state = watching.player.state();
+        let said = match state.phase {
+            // The system's words are shown and logged: never with the
+            // film's address, which holds its key.
+            Phase::Failed(why) => Phase::Failed(why.replace(&watching.address, "its address")),
+            said => said,
+        };
+        let phase = phase_seen(said, state.position, watching.position);
+        watching.position = state.position;
+        let status = self
+            .active_downloads
+            .iter()
+            .find(|task| task.id == watching.task_id)
+            .map(|task| task.status.as_str());
+        watching.finished |= status == Some("Completed");
+        if !state.open {
+            self.status_message = "Ready".to_string();
+            self.watching = None;
+        } else if !film_can_be_read(status, watching.finished) {
+            self.status_message = "The player closed: the download is not running".to_string();
+            self.watching = None;
+        } else if let (Phase::Failed(why), false) = (&phase, watching.played) {
+            tracing::warn!("Rustloader's player can't play it ({why}); opening another app");
+            let address = watching.address.clone();
+            self.watching = None;
+            return self.watch_elsewhere(Ok(address), true);
+        } else if phase != watching.phase {
+            self.status_message = watching_line(&watching.title, &phase);
+            let title = match &phase {
+                Phase::Waiting => format!("{} — waiting for the download", watching.title),
+                Phase::Failed(_) => format!("{} — can't be played", watching.title),
+                _ => watching.title.clone(),
+            };
+            watching.player.set_title(&title);
+            watching.played |= phase == Phase::Playing;
+            watching.phase = phase;
+        }
+        Command::none()
+    }
+
+    /// How the film in Rustloader's player is doing, if one is open.
+    pub fn watching(&self) -> Option<(&Player, &Phase)> {
+        self.watching
+            .as_ref()
+            .map(|watching| (&watching.player, &watching.phase))
+    }
+
     /// Hand a command to the backend actor, reporting failure rather than
     /// swallowing it.
     ///
@@ -1327,6 +1508,7 @@ impl Application for RustloaderApp {
             cookie_browser_options: crate::utils::cookies::detect_browsers(),
             clipboard_monitoring: settings.clipboard_monitoring,
             seeding: settings.seeding,
+            watching: None,
             clipboard_watch: ClipboardWatch::new(),
             detected_url: None,
             browser_bridge: settings.browser_bridge,
@@ -1632,21 +1814,12 @@ impl Application for RustloaderApp {
                             }
                         }
                     },
-                    BackendEvent::WatchReady { result, .. } => {
-                        match result.and_then(|address| player_command(&address, app_installed)) {
-                            Ok(command) => {
-                                self.status_message = "Opening the player…".to_string();
-                                player = Command::perform(
-                                    async move {
-                                        run_launcher(vec![command], OPEN_TIMEOUT)
-                                            .await
-                                            .err()
-                                            .map(|e| format!("Couldn't open the player: {e}"))
-                                    },
-                                    |failed| failed.map_or(Message::Tick, Message::OpenFailed),
-                                );
-                            }
-                            Err(why) => self.status_message = why,
+                    BackendEvent::WatchReady { task_id, result } => {
+                        let here = result
+                            .as_deref()
+                            .is_ok_and(|address| self.watch_here(&task_id, address));
+                        if !here {
+                            player = self.watch_elsewhere(result, false);
                         }
                     }
                     BackendEvent::DownloadStarted {
@@ -1986,6 +2159,10 @@ impl Application for RustloaderApp {
             Message::DeleteTorrentFiles(task_id) => {
                 if let Some(row) = self.torrent_row(&task_id) {
                     row.confirm_delete = false;
+                }
+                // The film in the player is read from these files.
+                if self.watching.as_ref().is_some_and(|w| w.task_id == task_id) {
+                    self.watching = None;
                 }
                 self.send_command(BackendCommand::RemoveTorrentAndData(task_id));
                 Command::none()
@@ -2870,6 +3047,7 @@ impl Application for RustloaderApp {
             }
 
             Message::Tick => Command::none(), // No polling needed
+            Message::PlayerTick => self.follow_player(),
         }
     }
 
@@ -2949,6 +3127,13 @@ impl Application for RustloaderApp {
             subscriptions.push(
                 iced::time::every(std::time::Duration::from_secs(2))
                     .map(|_| Message::ClipboardTick),
+            );
+        }
+        // Only while a film is open in Rustloader's player.
+        if self.watching.is_some() {
+            subscriptions.push(
+                iced::time::every(std::time::Duration::from_millis(500))
+                    .map(|_| Message::PlayerTick),
             );
         }
         // Browser bridge (opt-in): while the toggle is ON, this subscription
@@ -4309,11 +4494,40 @@ mod search_tests {
 
 #[cfg(test)]
 mod torrent_tests {
-    use super::{player_command, tick_files, torrent_source, TorrentFiles};
+    use super::{
+        film_can_be_read, phase_seen, player_command, tick_files, torrent_source, TorrentFiles,
+    };
     use crate::backend::TorrentSource;
+    use crate::gui::player::Phase;
     use crate::torrent::{RawFile, TorrentPreview};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_player_that_says_it_plays_and_stands_still_is_waiting() {
+        assert_eq!(phase_seen(Phase::Playing, 40.0, 40.0), Phase::Waiting);
+        assert_eq!(phase_seen(Phase::Playing, 40.5, 40.0), Phase::Playing);
+        // Dragged back along the timeline: it moved.
+        assert_eq!(phase_seen(Phase::Playing, 12.0, 40.0), Phase::Playing);
+        // Standing still is what a paused film does.
+        assert_eq!(phase_seen(Phase::Paused, 40.0, 40.0), Phase::Paused);
+        assert_eq!(phase_seen(Phase::Loading, 0.0, 0.0), Phase::Loading);
+    }
+
+    #[test]
+    fn a_film_outlives_its_finished_row_and_no_other() {
+        assert!(film_can_be_read(Some("Downloading"), false));
+        assert!(film_can_be_read(Some("Completed"), true));
+        for stopped in ["Paused", "Failed", "Cancelled", "Queued"] {
+            assert!(!film_can_be_read(Some(stopped), false), "{stopped}");
+            // Finished once, then started again and paused: not read now.
+            assert!(!film_can_be_read(Some(stopped), true), "{stopped}");
+        }
+        // Clear completed took the row of a finished download.
+        assert!(film_can_be_read(None, true));
+        // Removed while it was downloading.
+        assert!(!film_can_be_read(None, false));
+    }
 
     #[test]
     fn a_torrent_is_a_magnet_link_or_a_torrent_file_and_nothing_else_is() {
@@ -4416,8 +4630,8 @@ mod torrent_tests {
         );
         assert_eq!(downloading(&["cover.jpg"]).watchable(), None);
 
-        let opened = |address: &str, apps: &[&str]| {
-            player_command(address, |app| apps.contains(&app)).map(|player| {
+        let chosen = |address: &str, tried_here: bool, apps: &[&str]| {
+            player_command(address, tried_here, |app| apps.contains(&app)).map(|player| {
                 let args = player
                     .get_args()
                     .map(|arg| arg.to_string_lossy().to_string());
@@ -4431,9 +4645,14 @@ mod torrent_tests {
             let args = ["-a", app, address].map(str::to_string).to_vec();
             Ok(("/usr/bin/open".to_string(), args))
         };
+        let opened = |address: &str, apps: &[&str]| chosen(address, false, apps);
         let mp4 = "http://127.0.0.1:5000/0123/trailer.MP4";
         let mkv = "http://127.0.0.1:5000/0123/film.mkv";
         assert_eq!(opened(mp4, &["IINA", "VLC"]), with("QuickTime Player", mp4));
+        // What Rustloader's player could not start: a different player
+        // first, QuickTime Player if there is no other.
+        assert_eq!(chosen(mp4, true, &["VLC"]), with("VLC", mp4));
+        assert_eq!(chosen(mp4, true, &[]), with("QuickTime Player", mp4));
         assert_eq!(opened(mkv, &["IINA", "VLC"]), with("IINA", mkv));
         assert_eq!(opened(mkv, &["VLC"]), with("VLC", mkv));
         let none = opened(mkv, &[]).expect_err("no player reads it");

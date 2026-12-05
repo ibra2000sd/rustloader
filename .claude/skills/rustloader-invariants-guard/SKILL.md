@@ -112,6 +112,10 @@ and ffmpeg builds are GPLv3+, so a changed pin of either also needs its source
 archive on the release (`scripts/bundled-tools-source.py`, `RELEASING.md`;
 `check-bundle.sh` fails when the notices don't name the archives) — see
 [`adr/0002-external-subprocess-no-gpl-bundling.md`](../../../docs/ai-os/adr/0002-external-subprocess-no-gpl-bundling.md).
+The build script signs the bundle ad hoc (hardened runtime, no `--deep`)
+after the tools are in place: a new step that changes the bundle goes before
+that one, or `codesign --verify --deep --strict` fails in the script and in
+`check-bundle.sh`.
 
 ### I-10 — CI is the gate, on macOS
 **Touches:** every change.
@@ -179,10 +183,12 @@ tracker to the session.
 `src/torrent/`; run `cargo test --lib torrent::` (the name, size and tracker
 refusals are `torrent::preview` and `torrent::input` tests, among them
 `a_tracker_on_this_mac_or_its_own_network_is_not_one`). A librqbit upgrade
-keeps the four checks of `patches/librqbit-core` and
-`patches/librqbit-tracker-comms` (their `PATCHED.md`), from upstream or from
-the patches: run `cargo test --lib -- a_torrent_whose_piece_length
-links_that_are_not_usable a_tracker_that_never_stops a_tracker_cannot_send`.
+keeps the six checks of `patches/librqbit-core`,
+`patches/librqbit-tracker-comms` and `patches/librqbit` (their
+`PATCHED.md`), from upstream or from the patches: run `cargo test --lib --
+a_torrent_whose_piece_length links_that_are_not_usable
+a_tracker_that_never_stops a_tracker_cannot_send
+metadata_a_peer_sends_out_of_turn a_peers_lists_of_other_peers`.
 `SessionOptions` sets no proxy and no bind device (the patched tracker
 client would not use them).
 

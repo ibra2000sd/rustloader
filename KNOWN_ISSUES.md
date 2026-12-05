@@ -73,15 +73,22 @@ longer hands a download to it (`src/cli.rs`).
 **Workaround**: None needed.
 **Target Fix**: Revisit when an aria2 release fixes the CVE.
 
-#### ISSUE-009: Release binaries are unsigned
+#### ISSUE-009: Release builds have no Developer ID signature
 **Status**: Known limitation
 **Impact**: First launch on macOS shows a security warning.
-**Description**: Release builds are not code-signed or notarized, v0.13.0
-included: the project has no Apple Developer ID. macOS
-Gatekeeper reports an app from an "unidentified developer". See the README's
-"First run on macOS" section for the steps (System Settings → Privacy &
-Security → Open Anyway; on macOS 12, System Preferences → Security & Privacy
-→ General; before macOS 15, Control-click → Open also works).
+**Description**: Release builds are not signed with an Apple Developer ID
+and not notarized, v0.14.0 included: the project has no Apple Developer ID.
+macOS Gatekeeper reports an app from an "unidentified developer". See the
+README's "First run on macOS" section for the steps (System Settings →
+Privacy & Security → Open Anyway; on macOS 12, System Preferences → Security
+& Privacy → General; before macOS 15, Control-click → Open also works).
+From 0.14.0 the app is signed ad hoc, a signature that names no developer,
+with macOS's hardened runtime: without it macOS asked for the microphone
+when the player window started a film (seen on an Intel Mac, macOS 13.7.8).
+That signature changes nothing about the first launch. To macOS an app
+signed this way is its exact build, so every update is a new app to it. Not
+checked: whether macOS then asks again for access it was given before, such
+as to the Downloads folder.
 **Workaround**: Follow the README first-run steps, and verify the download
 against the published `SHA256SUMS.txt` before running it.
 **Target Fix**: Not currently planned (signing requires paid developer
@@ -234,7 +241,9 @@ session.
 **Status**: Known limitations of 0.14.0, the first release with torrents
 **Impact**:
 - A BitTorrent v2-only torrent is refused, with a message that says so. A
-  hybrid torrent is read by its v1 part; no hybrid download has been run.
+  hybrid torrent is downloaded by its v1 part: Rustloader joins its v1
+  swarm only and does not use its v2 hashes.
+- A private torrent is announced to its first tracker only.
 - No protocol encryption: peers that require it do not connect.
   Connections are TCP only (no uTP).
 - No web seeds: a torrent that relies on them and has no peers does not
@@ -249,9 +258,17 @@ session.
 - A finished torrent that was not being shared can't be shared or rechecked
   after Rustloader is opened again.
 - Torrents are not downloaded from the command line.
-- Watch opens the film in another app (QuickTime Player, IINA or VLC);
-  Rustloader has no player of its own. If the swarm is slower than the
-  film, playback waits.
+- Watch plays what macOS reads itself in a player window of Rustloader's
+  own; other containers (mkv, webm, avi) open in IINA or VLC if one is
+  installed, and nothing is converted. The player is a separate window, not
+  part of the main one, and plays one film at a time. If the swarm is
+  slower than the film, playback waits. While a film is in the player, the
+  main window's status line is the player's. The player was checked in a
+  signed app bundle on one Intel Mac (macOS 13.7.8), and the release
+  workflow runs the same check on its Apple Silicon runner; nobody has used
+  it by hand on Apple Silicon. Not tried: a film of a finished download
+  left paused in the player for more than ten minutes
+  (`docs/engineering/m2/WATCH_WHILE_DOWNLOADING.md`, section 4).
 **Workaround**: None in Rustloader.
 **Details**: `docs/engineering/m2/PROTOCOL_MATRIX.md`, feature by feature.
 
@@ -282,9 +299,12 @@ not be seen, use the system's VPN; Rustloader does not check that one is on.
 (macOS 13); CI runs the same tests on GitHub's Apple Silicon and Intel
 runners. On the public network there was one run by hand: search results from all three
 sources opened, a 12 MB dataset downloaded and verified, and a magnet link's
-file list fetched from a peer. Not seen: an upload to a public peer, a large
-or interrupted download on a public swarm, a private tracker, a hybrid
-torrent's download, and the window used by a person on Apple Silicon. That
+file list fetched from a peer. A hybrid torrent was downloaded on the local
+swarm, and one 6.5 MB file of libtorrent's public hybrid test torrent was
+downloaded and its v2 hash worked out and found equal to the one the
+torrent names. Not seen: an upload to a public peer, a large
+or interrupted download on a public swarm, a private tracker, and the
+window used by a person on Apple Silicon. The first
 run does not tell whether its peers came from a tracker or from the DHT.
 DHT and peer exchange are the engine's
 own code (librqbit 9.1.0), and tracker announces go through Rustloader's
@@ -313,7 +333,7 @@ panics. It reaches this project only through `librqbit-utp` (uTP, a part of
 the torrent engine that can't be left out), whose one ring buffer holds
 bytes, which have no `Drop`; Rustloader also keeps the engine to TCP, so no
 uTP stream is opened. The fix needs a `librqbit-utp` release on ringbuf
-0.5.2 or later; there was none on 2026-12-04 (`.cargo/audit.toml`).
+0.5.2 or later; there was none on 2026-12-05 (`.cargo/audit.toml`).
 **Note**: These will be resolved when Iced (and its own dependencies) update;
 tracked via `cargo audit` in CI, which passes (exit 0) with allowed
 warnings and the documented ignores (19 warnings on 2026-12-05, as at

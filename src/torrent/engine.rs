@@ -252,6 +252,19 @@ impl TorrentEngine {
                 "its list of pieces doesn't match its size".into(),
             ));
         }
+        // The engine counts 16 KiB blocks in 32 bits, piece by piece
+        // (`Lengths::total_chunks`). From 64 TiB, or a little less in pieces
+        // that are not whole blocks, the count wraps, and the engine panics
+        // on a block it then can't find.
+        let lengths = info.lengths();
+        let blocks = u64::from(lengths.total_pieces() - 1)
+            * u64::from(lengths.default_chunks_per_piece())
+            + u64::from(lengths.chunks_per_piece(lengths.last_piece_id()));
+        if blocks > u64::from(u32::MAX) {
+            return Err(TorrentError::BadTorrentFile(
+                "it is larger than Rustloader can download".into(),
+            ));
+        }
         let raw: Vec<RawFile> = info
             .iter_file_details()
             .map(|file| RawFile {
@@ -1342,7 +1355,7 @@ pub(crate) mod tests {
     use std::num::NonZeroU32;
 
     pub(crate) const BIG: usize = 6 * 1024 * 1024;
-    const FILES: [(&str, usize); 3] = [
+    pub(crate) const FILES: [(&str, usize); 3] = [
         ("video.bin", BIG),
         ("notes.txt", 70_000),
         ("sub/extra.bin", 300_123),
@@ -1376,7 +1389,7 @@ pub(crate) mod tests {
         }
 
         /// `single`: the one of `files` to seed alone, as a single-file torrent.
-        async fn of(
+        pub(crate) async fn of(
             files: &[(&str, usize)],
             single: Option<&str>,
             upload_bps: Option<u32>,
@@ -1400,6 +1413,32 @@ pub(crate) mod tests {
             .expect("create torrent");
             let torrent = created.as_bytes().expect("bytes").to_vec();
             let magnet = input::parse_magnet(&created.as_magnet().to_string()).expect("magnet");
+            Self::sharing(dir, torrent, magnet, upload_bps).await
+        }
+
+        /// `HYBRID_FILES` as a hybrid torrent.
+        async fn hybrid() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let files: Vec<(&str, Vec<u8>)> = HYBRID_FILES
+                .iter()
+                .enumerate()
+                .map(|(seed, (name, len))| (*name, noise(*len, seed as u64 + 1)))
+                .collect();
+            for (name, bytes) in &files {
+                std::fs::write(dir.path().join(name), bytes).expect("write");
+            }
+            let (torrent, magnet) = hybrid_torrent(&files);
+            let magnet = input::parse_magnet(&magnet).expect("magnet");
+            Self::sharing(dir, torrent, magnet, None).await
+        }
+
+        /// A session that seeds the files in `dir` as `torrent` describes them.
+        async fn sharing(
+            dir: tempfile::TempDir,
+            torrent: Vec<u8>,
+            magnet: MagnetLink,
+            upload_bps: Option<u32>,
+        ) -> Self {
             let session = Session::new_with_opts(
                 dir.path().to_path_buf(),
                 SessionOptions {
@@ -1462,6 +1501,94 @@ pub(crate) mod tests {
         pub(crate) fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
+    }
+
+    // ---- A hybrid torrent: BitTorrent v1 and v2 in one (BEP 52). ----
+
+    const HYBRID_PIECE: usize = 32768;
+    /// In a v2 file tree's order, by name. None ends on a piece.
+    const HYBRID_FILES: [(&str, usize); 3] = [
+        ("film.bin", 300_123),
+        ("notes.txt", 70_000),
+        ("readme.txt", 5_000),
+    ];
+
+    /// The root of a file's BitTorrent v2 hash tree: the SHA-256 of each
+    /// 16 KiB block, zero for the leaves the file doesn't reach, and pairs
+    /// hashed together up to one.
+    fn pieces_root(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut layer: Vec<[u8; 32]> = bytes
+            .chunks(16384)
+            .map(|block| Sha256::digest(block).into())
+            .collect();
+        layer.resize(layer.len().next_power_of_two(), [0; 32]);
+        while layer.len() > 1 {
+            layer = layer
+                .chunks(2)
+                .map(|pair| Sha256::digest(pair.concat()).into())
+                .collect();
+        }
+        layer[0]
+    }
+
+    fn hex(hash: &[u8]) -> String {
+        hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// A hybrid torrent of `files` (sorted by name) named `hybrid`, and its
+    /// magnet link with both hashes. The info dictionary is laid out as
+    /// BEP 52 asks: the v2 file tree with each file's hash root, and for v1
+    /// the same files in the same order, a padding file after each but the
+    /// last so that every file begins on a piece. The `piece layers` are
+    /// left out: they lie outside the info dictionary, which is all
+    /// Rustloader keeps of a torrent.
+    fn hybrid_torrent(files: &[(&str, Vec<u8>)]) -> (Vec<u8>, String) {
+        use sha1::Sha1;
+        use sha2::{Digest, Sha256};
+        let (mut tree, mut list, mut stream) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, (name, bytes)) in files.iter().enumerate() {
+            let (len, named) = (bytes.len(), name.len());
+            tree.extend_from_slice(
+                format!("{named}:{name}d0:d6:lengthi{len}e11:pieces root32:").as_bytes(),
+            );
+            tree.extend_from_slice(&pieces_root(bytes));
+            tree.extend_from_slice(b"ee");
+            list.extend_from_slice(format!("d6:lengthi{len}e4:pathl{named}:{name}ee").as_bytes());
+            stream.extend_from_slice(bytes);
+            let pad = stream.len().next_multiple_of(HYBRID_PIECE) - stream.len();
+            if pad > 0 && at + 1 < files.len() {
+                let digits = pad.to_string().len();
+                list.extend_from_slice(
+                    format!("d4:attr1:p6:lengthi{pad}e4:pathl4:.pad{digits}:{pad}ee").as_bytes(),
+                );
+                stream.resize(stream.len() + pad, 0);
+            }
+        }
+        let mut info = b"d9:file treed".to_vec();
+        info.extend_from_slice(&tree);
+        info.extend_from_slice(b"e5:filesl");
+        info.extend_from_slice(&list);
+        let hashes = 20 * stream.len().div_ceil(HYBRID_PIECE);
+        info.extend_from_slice(
+            format!(
+                "e12:meta versioni2e4:name6:hybrid12:piece lengthi{HYBRID_PIECE}e6:pieces{hashes}:"
+            )
+            .as_bytes(),
+        );
+        for piece in stream.chunks(HYBRID_PIECE) {
+            info.extend_from_slice(&Sha1::digest(piece));
+        }
+        info.push(b'e');
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&xt=urn:btmh:1220{}",
+            hex(&Sha1::digest(&info)),
+            hex(&Sha256::digest(&info))
+        );
+        let mut torrent = b"d4:info".to_vec();
+        torrent.extend_from_slice(&info);
+        torrent.push(b'e');
+        (torrent, magnet)
     }
 
     /// How many torrents the engine's session holds.
@@ -1541,6 +1668,141 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root.path().join("Temp")).expect("remove");
         engine.shutdown().await;
         seed.session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hybrid_torrent_arrives_whole_by_its_v1_part_and_no_padding_is_written() {
+        let seed = Seed::hybrid().await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let engine = seed.engine(root.path());
+        // Its magnet link names both hashes; the peer is asked by the v1 one.
+        let preview = within("metadata", engine.resolve_magnet(&seed.magnet))
+            .await
+            .expect("resolve");
+        assert_eq!(
+            preview,
+            TorrentEngine::inspect(&seed.torrent).expect("inspect")
+        );
+        assert!(preview.hybrid);
+        let listed: Vec<(&str, usize)> = preview
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.length as usize))
+            .collect();
+        assert_eq!(listed, HYBRID_FILES);
+        let real: usize = HYBRID_FILES.iter().map(|(_, len)| len).sum();
+        assert_eq!(preview.total_bytes as usize, real);
+
+        let folder = root.path().join("Temp").join("task-1").join("hybrid");
+        let (tx, mut rx) = mpsc::channel(1000);
+        within(
+            "download",
+            engine.download(&spec(&preview, None), &folder, tx),
+        )
+        .await
+        .expect("download");
+        for (name, _) in HYBRID_FILES {
+            assert!(seed.same(&folder, name), "{name}");
+        }
+        let mut written: Vec<String> = std::fs::read_dir(&folder)
+            .expect("folder")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect();
+        written.sort();
+        assert_eq!(written, ["film.bin", "notes.txt", "readme.txt"]);
+        let reports = drain(&mut rx);
+        let last = reports.last().expect("a report");
+        assert_eq!(last.downloaded_bytes, last.total_bytes);
+        // The padding between the files is counted with their pieces: less
+        // than a piece for each file but the last.
+        let padding = last.total_bytes as usize - real;
+        assert!(padding < 2 * HYBRID_PIECE, "{padding}");
+        engine.shutdown().await;
+        seed.session.stop().await;
+    }
+
+    /// libtorrent's own hybrid test torrent, from its public swarm: its
+    /// smallest file of several pieces is downloaded by the v1 part, then its BitTorrent v2
+    /// hash root is worked out here and compared with the one the torrent
+    /// names. Prints what it saw. Run by hand:
+    /// `cargo test --lib torrent::engine::tests::a_public_hybrid -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the network and a public swarm"]
+    async fn a_public_hybrid_torrent_matches_its_v2_hashes() {
+        const ADDRESS: &str = "https://libtorrent.org/bittorrent-v2-hybrid-test.torrent";
+        let bytes = input::fetch_torrent_file(ADDRESS).await.expect("its file");
+        let root = tempfile::tempdir().expect("tempdir");
+        let engine = TorrentEngine::new(EngineConfig::new(root.path().join("state")));
+        let preview = engine.open_file(&bytes).await.expect("open");
+        assert!(preview.hybrid);
+        println!(
+            "\"{}\": {} files, {} bytes, {} trackers, pieces of {}",
+            preview.name,
+            preview.files.len(),
+            preview.total_bytes,
+            preview.trackers.len(),
+            preview.piece_length
+        );
+        // Of several pieces, so that its hash root is a tree and not one hash.
+        let small = preview
+            .files
+            .iter()
+            .filter(|file| file.length > 4 * u64::from(preview.piece_length))
+            .min_by_key(|file| file.length)
+            .expect("a file of several pieces");
+        println!(
+            "the smallest of several pieces: \"{}\", {} bytes",
+            small.path, small.length
+        );
+        assert!(!small.path.contains('/'), "it lies in a folder");
+        let tree = input::dict_value(&bytes, b"info")
+            .and_then(|info| input::dict_value(info, b"file tree"))
+            .and_then(|tree| input::dict_value(tree, small.path.as_bytes()))
+            .and_then(|file| input::dict_value(file, b""))
+            .and_then(|file| input::dict_value(file, b"pieces root"))
+            .expect("its v2 hash root");
+        let named = tree.strip_prefix(b"32:").expect("32 bytes");
+
+        let folder = root.path().join("Temp").join("task-1").join(&preview.name);
+        let wanted = spec(&preview, Some(&[small.path.as_str()]));
+        let (tx, mut rx) = mpsc::channel(1000);
+        let started = std::time::Instant::now();
+        let give_up = tokio::time::Instant::now() + Duration::from_secs(600);
+        {
+            let download = engine.download(&wanted, &folder, tx);
+            tokio::pin!(download);
+            let mut said = std::time::Instant::now();
+            loop {
+                tokio::select! {
+                    done = &mut download => { done.expect("the download"); break }
+                    Some(report) = rx.recv() => {
+                        if said.elapsed() > Duration::from_secs(5) {
+                            said = std::time::Instant::now();
+                            let torrent = report.torrent.expect("a torrent's report");
+                            println!(
+                                "  {:?}: {} of {} bytes, {:.0} B/s, {} of {} peers",
+                                torrent.phase, report.downloaded_bytes, report.total_bytes,
+                                report.speed, torrent.peers, torrent.known_peers
+                            );
+                        }
+                    }
+                    () = tokio::time::sleep_until(give_up) => panic!("not downloaded in 10 minutes"),
+                }
+            }
+        }
+        println!("downloaded and verified by v1 in {:.1?}", started.elapsed());
+        let file = std::fs::read(folder.join(&small.path)).expect("the file");
+        assert_eq!(file.len() as u64, small.length);
+        let found = pieces_root(&file);
+        println!("v2 hash root named {}, found {}", hex(named), hex(&found));
+        assert_eq!(named, found);
+        engine.shutdown().await;
     }
 
     #[test]
@@ -1935,6 +2197,64 @@ pub(crate) mod tests {
         }
     }
 
+    /// The upload limit of Settings holds a share to its rate: shared at
+    /// 1 MiB a second, the torrent's 6.4 MiB take a peer the seconds that
+    /// rate needs. (The engine's limiter lets the first second's worth go
+    /// at once.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_share_is_no_faster_than_its_upload_limit() {
+        const LIMIT: u32 = 1024 * 1024;
+        let seed = Seed::new(None).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let peer = |state: PathBuf, listen: bool, peers: SocketAddr| {
+            TorrentEngine::new(EngineConfig {
+                state_dir: state,
+                discovery: false,
+                listen: listen.then(|| (Ipv4Addr::LOCALHOST, 0).into()),
+                initial_peers: vec![peers],
+            })
+        };
+        let seeds = seed.session.listen_addr().expect("the seed listens");
+        let first = peer(root.path().join("state"), true, seeds);
+        let (whole, placed) = in_library(&seed, &first, root.path(), None).await;
+        seed.session.stop().await;
+
+        first.set_upload_limit(Some(LIMIT));
+        let (tx, mut rx) = mpsc::channel(1000);
+        let sharing = tokio::spawn({
+            let (first, whole, placed) = (Arc::clone(&first), whole.clone(), placed.clone());
+            async move { first.seed(&whole, &placed, tx).await }
+        });
+        within("the check before sharing", async {
+            while rx.recv().await.expect("a report").checked.is_none() {}
+        })
+        .await;
+
+        let shares = first.listen_addr().expect("the first peer listens");
+        let other = tempfile::tempdir().expect("tempdir");
+        let second = peer(other.path().join("state"), false, shares);
+        second.open_file(&seed.torrent).await.expect("open");
+        let (quiet, _rx) = mpsc::channel(1000);
+        let started = std::time::Instant::now();
+        within(
+            "the second peer's download",
+            second.download(&whole, &other.path().join("copy"), quiet),
+        )
+        .await
+        .expect("download");
+        let took = started.elapsed();
+        let total: usize = FILES.iter().map(|(_, size)| size).sum();
+        let least = Duration::from_secs_f64(total as f64 / f64::from(LIMIT) - 1.5);
+        assert!(
+            took >= least,
+            "{total} bytes at {LIMIT} bytes a second took {took:?}, less than {least:?}"
+        );
+        sharing.abort();
+        for engine in [first, second] {
+            engine.shutdown().await;
+        }
+    }
+
     #[test]
     fn a_piece_counts_for_a_file_only_if_every_file_it_touches_is_there() {
         // Four files of 10, 0, 25 and 5 bytes, then 4 of padding, pieces of 8:
@@ -1998,6 +2318,144 @@ pub(crate) mod tests {
         assert_eq!(phases.first(), Some(&TorrentPhase::ResolvingMetadata));
         engine.shutdown().await;
         seed.session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn metadata_a_peer_sends_out_of_turn_is_refused_without_a_panic() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A peer that answers the handshake, then sends a piece of the file
+        // list before it has said how long the list is.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let peer = listener.local_addr().expect("address");
+        let served = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut hello = [0u8; 68];
+            socket.read_exact(&mut hello).await.expect("handshake");
+            hello[25] |= 0x10;
+            hello[48..].copy_from_slice(&[b'x'; 20]);
+            socket.write_all(&hello).await.expect("answer");
+            let piece = b"d8:msg_typei1e5:piecei0e10:total_sizei1eex";
+            let mut message = (piece.len() as u32 + 2).to_be_bytes().to_vec();
+            message.extend_from_slice(&[20, 3]);
+            message.extend_from_slice(piece);
+            socket.write_all(&message).await.expect("send");
+            // Until the engine hangs up.
+            let _ = socket.read_to_end(&mut Vec::new()).await;
+        });
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let engine = TorrentEngine::new(EngineConfig {
+            state_dir: root.path().join("state"),
+            discovery: false,
+            listen: None,
+            initial_peers: vec![peer],
+        });
+        let link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let magnet = input::parse_magnet(&link).expect("magnet");
+        let answer =
+            tokio::time::timeout(Duration::from_secs(20), engine.resolve_magnet(&magnet)).await;
+        assert!(!matches!(answer, Ok(Ok(_))), "{answer:?}");
+        within("the peer", served).await.expect("the peer");
+        engine.shutdown().await;
+    }
+
+    /// How many peers `torrent` comes to know from one peer that answers
+    /// the handshake, then names 8000 others in four peer-exchange messages.
+    /// Their addresses are of a reserved range that nothing is sent to.
+    async fn peers_known_after_a_peer_names_8000(torrent: &[u8]) -> u32 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let peer = listener.local_addr().expect("address");
+        let (told, all_told) = tokio::sync::oneshot::channel();
+        let served = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut hello = [0u8; 68];
+            socket.read_exact(&mut hello).await.expect("handshake");
+            hello[25] |= 0x10;
+            hello[48..].copy_from_slice(&[b'x'; 20]);
+            socket.write_all(&hello).await.expect("answer");
+            for batch in 0..4u16 {
+                let mut list = b"d5:added12000:".to_vec();
+                for port in 1..=2000u16 {
+                    list.extend_from_slice(&[240, 0, 0, 1]);
+                    list.extend_from_slice(&(batch * 2000 + port).to_be_bytes());
+                }
+                list.push(b'e');
+                let mut message = (list.len() as u32 + 2).to_be_bytes().to_vec();
+                message.extend_from_slice(&[20, 1]);
+                message.extend_from_slice(&list);
+                socket.write_all(&message).await.expect("send");
+            }
+            let _ = told.send(());
+            // Until the engine hangs up.
+            let _ = socket.read_to_end(&mut Vec::new()).await;
+        });
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let engine = TorrentEngine::new(EngineConfig {
+            state_dir: root.path().join("state"),
+            discovery: false,
+            listen: None,
+            initial_peers: vec![peer],
+        });
+        let preview = engine.open_file(torrent).await.expect("open");
+        let folder = root.path().join("Temp").join("task-1").join("a.txt");
+        let (tx, mut rx) = mpsc::channel(1000);
+        let wanted = spec(&preview, None);
+        let mut known = 0;
+        {
+            let download = engine.download(&wanted, &folder, tx);
+            tokio::pin!(download);
+            within("the lists", async {
+                tokio::select! {
+                    ended = &mut download => panic!("the download ended: {ended:?}"),
+                    told = all_told => told.expect("the peer"),
+                }
+            })
+            .await;
+            // Time for the last list to be read and for a report of it.
+            let until = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                tokio::select! {
+                    ended = &mut download => panic!("the download ended: {ended:?}"),
+                    Some(report) = rx.recv() => {
+                        if let Some(torrent) = report.torrent {
+                            known = known.max(torrent.known_peers);
+                        }
+                    }
+                    () = tokio::time::sleep_until(until) => break,
+                }
+            }
+        }
+        engine.shutdown().await;
+        served.abort();
+        known
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peers_lists_of_other_peers_are_taken_up_to_a_limit() {
+        let known = peers_known_after_a_peer_names_8000(
+            b"d4:infod6:lengthi5e4:name5:a.txt12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee",
+        )
+        .await;
+        // The peer itself, and the lists up to the limit: not all 8000.
+        assert!((4096..=4097).contains(&known), "{known} peers known");
+    }
+
+    /// BEP 27: a private torrent's peers come from its tracker alone. The
+    /// engine drops what other peers name (and leaves the DHT and local
+    /// discovery out, which this test does not reach).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_private_torrent_takes_no_peers_from_other_peers() {
+        let known = peers_known_after_a_peer_names_8000(
+            b"d4:infod6:lengthi5e4:name5:a.txt12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaa7:privatei1eee",
+        )
+        .await;
+        assert_eq!(known, 1, "the peer it was given, and none of those named");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2320,6 +2778,18 @@ pub(crate) mod tests {
             (
                 "a large file in one-byte pieces",
                 torrent(700_000_000, 1, 1),
+            ),
+            // 64 TiB in pieces of 2 GiB: the engine counts 16 KiB blocks
+            // in 32 bits, and here there is one more than that holds.
+            (
+                "more blocks than a u32 counts",
+                torrent(1 << 46, 1 << 31, 1 << 15),
+            ),
+            // 16 KiB less than that, in pieces one byte short of 4 GiB: as
+            // bytes it fits, but each piece's last block counts as a whole.
+            (
+                "more blocks than a u32 counts, piece by piece",
+                torrent(((1 << 32) - 1) << 14, (1 << 32) - 1, 1 << 14),
             ),
             ("a hash too few", torrent(40_000, 16384, 2)),
             ("a hash too many", torrent(40_000, 16384, 4)),

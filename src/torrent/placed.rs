@@ -105,6 +105,10 @@ impl TorrentStorage for Placed {
     }
 
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        // The engine asks this of the file before the one a piece begins in.
+        if buf.is_empty() {
+            return Ok(());
+        }
         let Some(Some(opened)) = self.0.slots.get(file_id) else {
             bail!("the file is not in the library");
         };
@@ -182,6 +186,12 @@ mod tests {
         }
         // Past the end is an error, not zeros.
         assert!(placed.pread_exact(0, 8, &mut buf).is_err());
+        // The engine reads nothing of a file where a piece begins on the
+        // byte after its last, and of an empty one: no fault, whichever
+        // file it is. A peer that asked for that piece would be dropped.
+        for file in 0..=6 {
+            placed.pread_exact(file, 0, &mut []).unwrap();
+        }
 
         assert!(placed.pwrite_all(0, 0, b"XXXX").is_err());
         placed.remove_file(0, &whole).unwrap();

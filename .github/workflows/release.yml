@@ -104,6 +104,22 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      # Rustloader's own player, in a bundle with the app's Info.plist and
+      # tools: a film plays from the app's address while it downloads.
+      - name: Check the player (Apple Silicon)
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin --example watch_window
+          PLAYER_CHECK_KEEP="$RUNNER_TEMP/player-check" tools/local-ci/check-player.sh \
+            dist/Rustloader.app target/aarch64-apple-darwin/release/examples/watch_window
+
+      - name: Keep the player check's photographs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: player-check
+          path: ${{ runner.temp }}/player-check
+          if-no-files-found: ignore
+
   # The same .dmg, opened and run on an Intel Mac.
   app-intel:
     name: Check the .dmg (Intel)
