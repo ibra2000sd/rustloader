@@ -131,9 +131,10 @@ to it; if the feed's address changes, the source says it could not be read.
 ### B-TOR-001 — The engine's pause has two faults; they are not reported upstream · open · SMALL
 Rustloader does not use the pause (I-17), so nothing here is affected. The
 faults are written down in `TORRENT_ENGINE_DECISION.md` §3.4 and should be
-reported to librqbit.
+reported to librqbit. The report of B-TOR-005 names that section and says
+they can go in a public issue; no such issue is open yet.
 
-### B-TOR-005 — Six librqbit changes are patched here and not reported upstream · open · SMALL
+### B-TOR-005 — Six librqbit changes are patched here; reported upstream, no answer yet · open · SMALL
 A piece length of 0 divides by zero in `Lengths::new`; a base32 id of the
 wrong decoded length panics in `Id::from_str`; an HTTP tracker's reply is
 read with no limit; an announce follows any redirect and any name into a
@@ -141,12 +142,14 @@ private network; a piece of metadata a peer sends without being asked
 panics in the metadata reader; the peers named in peer exchange are kept
 without limit (`patches/librqbit-core/PATCHED.md`,
 `patches/librqbit-tracker-comms/PATCHED.md`, `patches/librqbit/PATCHED.md`;
-all six still in upstream's `main`, `f23bacd`, on 2026-12-05). Report them
-to librqbit. Three of them end a program that aborts on a panic, so the
-report goes through the repository's private vulnerability reporting
-(Security → Report a vulnerability on `ikatson/rqbit`, open on 2026-12-05),
-not a public issue; it is the maintainer's to send. Drop each patch when a
-release has its check.
+all six still in upstream's `main`, `f23bacd`, on 2026-12-05). Three of
+them end a program that aborts on a panic, so they were reported through
+the repository's private vulnerability reporting, not a public issue: sent
+on 2026-12-05 with the owner's approval, from the owner's GitHub account,
+as `GHSA-cjg7-47xh-p65r` on `ikatson/rqbit` (in triage that day, and not
+public: a request for it without a sign-in gets a 404). The report says
+that these patched copies are public. Still open: the maintainer's answer.
+Drop each patch when a release has its check.
 
 ### B-TOR-006 — Limits the security review left · open · MEDIUM
 From `docs/engineering/m2/ARCHITECTURE.md` section 11. Each needs a change
@@ -206,8 +209,9 @@ content that is a whole number of pieces the closing test adds the hash of
 no bytes. Rustloader makes no torrent itself (its tests and examples do,
 with sizes that avoid this) and refuses such a torrent: "its list of pieces
 doesn't match its size". Found on 2026-12-05 by `examples/torrent_bench.rs`.
-Report it upstream with B-TOR-005 (it is not a security fault), and decide
-whether one surplus hash of no bytes should be accepted.
+The report of B-TOR-005 describes it under "Not included" (it is not a
+security fault; the same lines are on upstream's `main`, `f23bacd`). Still
+to decide: whether one surplus hash of no bytes should be accepted.
 
 ### B-TOR-010 — No free-space check before a torrent starts · open · SMALL
 A direct download of a known size is compared with the free space first
