@@ -16,3 +16,7 @@
 **2026-12-04: v0.13.0 published**, the first macOS-only release.
 - M1, four corrections from the release's reviews and CI, the licences and the source of the bundled GPL tools (DEC-28), and a `.dmg` built and checked by the release workflow (DEC-29). `main` `62cb4fe` (#114).
 - Advisories GHSA-hmgv-28qg-whmp and GHSA-8fgx-29w9-5q5p published; the release installed on the maintainer's Mac. Record: `CURRENT_STATE.md`.
+
+**2026-12-05: M2, torrents and magnet links; v0.14.0 published.**
+- The torrent engine (librqbit 9.1.0 behind `src/torrent/`, three of its crates patched: DEC-30, DEC-31); torrents as queue tasks with a choice of files and every piece verified; sharing with limits, Recheck and removal with files (I-21); Search of the Internet Archive, Academic Torrents and four Linux distributions' lists (I-20); a player window for a file that is still downloading (I-19, DEC-33, DEC-34); magnet links and `.torrent` files from macOS and the browser extension (I-22).
+- Two pairs of reviews (correctness and security), a review of the player, and cold checks of the documents; 622 tests; three passing dry runs of the release workflow before the merge. Merged into `main` as pull request #116 (`ea98f50`), tagged `v0.14.0`, built and checked by the release workflow, published, and installed on the maintainer's Mac from the public `.dmg`. Record: `docs/engineering/m2/`, `CURRENT_STATE.md`.

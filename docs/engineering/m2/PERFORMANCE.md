@@ -87,10 +87,11 @@ Log: `app-at-rest-71f0559.log`.
 
 ## 5. On the public network
 
-The three tests that use the public network were run by hand twice: once
-earlier (`PROTOCOL_MATRIX.md`, last section) and once on this document's
-code, before its last corrections to texts and to one test
-(`real-net-final.log`). In the second run:
+The tests that use the public network were run by hand earlier (the
+download from a search result twice, the second of which is the run in
+`PROTOCOL_MATRIX.md`'s last section; the hybrid torrent once) and once
+more, all three together, on this document's code, before its last corrections to texts and to one test
+(`real-net-final.log`). In that last run:
 
 - All three search sources answered.
 - One 6.5 MB file of libtorrent's public hybrid test torrent was downloaded

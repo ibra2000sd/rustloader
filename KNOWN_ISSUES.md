@@ -99,14 +99,14 @@ certificates).
 **Impact**: Releases after v0.12.0 have no Windows or Linux files.
 **Description**: macOS, on Intel and Apple Silicon, is the only platform
 Rustloader is developed and released for. It is tested by hand on an Intel
-Mac; on Apple Silicon only CI's tests and CLI smoke run. v0.12.0's Windows and
+Mac; on Apple Silicon only CI's tests and smoke checks and the release
+workflow's checks of the packaged app run. v0.12.0's Windows and
 Linux files stay on its release page and are not updated. The shared Rust
 code is kept portable and CI still builds and tests it on Linux and Windows,
 as a check that does not block a change. A finished torrent's files are
 read with a Unix-only call, so Recheck and Seed do not work on Windows; the
-nine tests that need them are skipped there. Whether the rest of the
-Windows check passes was not known when this was written (backlog
-B-TOR-007). On Linux every test passes.
+nine tests that need them are skipped there, and the rest of the Windows
+check passes (backlog B-TOR-007). On Linux every test passes.
 **Workaround**: Use v0.12.0 on Windows or Linux, or build from source
 (unsupported).
 
@@ -307,11 +307,11 @@ not be seen, use the system's VPN; Rustloader does not check that one is on.
 **Status**: Known limitation
 **Impact**: Torrents were tested on a swarm inside one Intel Mac
 (macOS 13); CI runs the same tests on GitHub's Apple Silicon and Intel
-runners. On the public network there was one run by hand: search results from all three
+runners. On the public network one test was run by hand three times: search results from all three
 sources opened, a 12 MB dataset downloaded and verified, and a magnet link's
 file list fetched from a peer. A hybrid torrent was downloaded on the local
 swarm, and one 6.5 MB file of libtorrent's public hybrid test torrent was
-downloaded and its v2 hash worked out and found equal to the one the
+downloaded (twice, by hand) and its v2 hash worked out and found equal to the one the
 torrent names. Not seen: an upload to a public peer, a large
 or interrupted download on a public swarm, a private tracker, and the
 window used by a person on Apple Silicon. The first
