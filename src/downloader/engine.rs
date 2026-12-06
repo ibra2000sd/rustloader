@@ -4991,6 +4991,8 @@ exit 1\n",
         // Longer than every wait here together: nothing in this test ends
         // by itself, so what is gone at the end was stopped.
         const STUB_SECONDS: u64 = 600;
+        // The helper's exit code when no signal came for it.
+        const ENDED_BY_ITSELF: i32 = 3;
 
         if let Some(dir) = std::env::var_os(HELPER) {
             let dir = PathBuf::from(dir);
@@ -5030,7 +5032,7 @@ exit 1\n",
             // The test's SIGTERM ends this process; a test that died does
             // not leave it behind for good.
             std::thread::sleep(TEST_WAIT);
-            std::process::exit(1);
+            std::process::exit(ENDED_BY_ITSELF);
         }
 
         for how in ["exit", "sigterm"] {
@@ -5073,7 +5075,14 @@ exit 1\n",
             if how == "sigterm" {
                 unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGTERM) };
             }
-            helper.wait().expect("helper ended");
+            let status = helper.wait().expect("helper ended");
+            // An end nobody asked for stops the download as well: it says
+            // nothing about the signal.
+            assert_ne!(
+                status.code(),
+                Some(ENDED_BY_ITSELF),
+                "the helper ended by itself ({how})"
+            );
 
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             for (name, pid) in [("yt-dlp", ytdlp), ("ffmpeg", ffmpeg)] {
