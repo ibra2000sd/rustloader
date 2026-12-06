@@ -2393,7 +2393,8 @@ const START_WAIT_SECS: u32 = 5;
 /// between would not find it. An end therefore waits until none is left.
 ///
 /// A start counts itself and then looks at `ENDING`; an end sets `ENDING`
-/// and then looks at the count. Whichever comes second sees the first.
+/// and then looks at the count. Of a start and an end, whichever comes
+/// second sees the first.
 #[cfg(unix)]
 struct Starting;
 
@@ -2413,10 +2414,14 @@ impl Starting {
 impl Drop for Starting {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::SeqCst;
-        let last = STARTING.fetch_sub(1, SeqCst) == 1;
+        STARTING.fetch_sub(1, SeqCst);
+        #[cfg(test)]
+        tests::counted_out();
         let signal = ENDING.load(SeqCst);
-        // A signal that found a start under way left the end to it.
-        if last && signal > 0 {
+        // A signal that found starts under way left the end to them. The
+        // count is looked at after `ENDING`, as an end does: another start
+        // may have begun since this one counted itself out.
+        if signal > 0 && STARTING.load(SeqCst) == 0 {
             end_now(signal);
         }
     }
@@ -2458,11 +2463,12 @@ fn end_now(signal: libc::c_int) -> ! {
     unsafe { libc::_exit(128 + signal) }
 }
 
-/// SIGTERM, SIGINT or SIGHUP. With a download in `STARTING` the end is left
-/// to that download (`Starting`'s drop): a handler cannot wait for another
-/// thread, and the signal may have come to the very thread that is starting
-/// yt-dlp. The alarm bounds how long that takes. Only async-signal-safe
-/// calls; none on the way that returns sets `errno`.
+/// SIGTERM, SIGINT or SIGHUP. With downloads in `STARTING` the end is left
+/// to them, to the one that leaves none there (`Starting`'s drop): a
+/// handler cannot wait for another thread, and the signal may have come to
+/// the very thread that is starting yt-dlp. The alarm bounds how long that
+/// takes. Only async-signal-safe calls; none on the way that returns sets
+/// `errno`.
 #[cfg(unix)]
 extern "C" fn end_on_signal(signal: libc::c_int) {
     use std::sync::atomic::Ordering::SeqCst;
@@ -5311,7 +5317,9 @@ exit 1\n",
     fn no_ytdlp_is_started_once_the_app_is_ending() {
         use std::os::unix::fs::PermissionsExt;
         const HELPER: &str = "RUSTLOADER_TEST_LATE_START_HELPER";
-        // The helper's exit code when the download started or ended.
+        // The helper's exit codes. Not 0: that is also a test binary that
+        // found no test by the name it was given.
+        const HELD: i32 = 5;
         const NOT_HELD: i32 = 4;
 
         // `ENDING` is the whole process's, so a process of its own.
@@ -5339,7 +5347,7 @@ exit 1\n",
                     .await
                 });
             let held = ended.is_err() && !dir.join("pid").exists();
-            std::process::exit(if held { 0 } else { NOT_HELD });
+            std::process::exit(if held { HELD } else { NOT_HELD });
         }
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5367,8 +5375,81 @@ exit 1\n",
             .expect("helper");
         assert_eq!(
             status.code(),
-            Some(0),
+            Some(HELD),
             "a download started or ended while the app was ending"
+        );
+    }
+
+    thread_local! {
+        /// What `counted_out` runs, once, on this thread.
+        static AFTER_COUNTING_OUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs in `Starting`'s drop, between its count and its look at
+    /// `ENDING`. It does nothing but in the test below.
+    #[cfg(unix)]
+    pub(super) fn counted_out() {
+        let then = AFTER_COUNTING_OUT.try_with(|then| then.borrow_mut().take());
+        if let Ok(Some(then)) = then {
+            then();
+        }
+    }
+
+    /// Two downloads start at once and a signal comes. The one that is done
+    /// first must leave the end to the other, whose yt-dlp is not on the
+    /// list yet: that none was under way when it counted itself out is no
+    /// longer so.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_is_done_leaves_the_end_to_one_still_under_way() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const HELPER: &str = "RUSTLOADER_TEST_TWO_STARTS_HELPER";
+        // The helper's exit code when no start ended it.
+        const NOT_ENDED: i32 = 4;
+
+        // `STARTING` and `ENDING` are the whole process's, so a process of
+        // its own; and a start ends the process it is in.
+        if let Some(dir) = std::env::var_os(HELPER) {
+            static SECOND: std::sync::Mutex<Option<Starting>> = std::sync::Mutex::new(None);
+            let first = Starting::begin().expect("the first start");
+            // While the first is between its count and its look: a second
+            // start begins, and the signal comes, as its handler records it
+            // with a start under way.
+            AFTER_COUNTING_OUT.with(|then| {
+                *then.borrow_mut() = Some(Box::new(|| {
+                    *SECOND.lock().expect("second") =
+                        Some(Starting::begin().expect("the second start"));
+                    ENDING.store(libc::SIGTERM, SeqCst);
+                }));
+            });
+            drop(first);
+            std::fs::write(PathBuf::from(dir).join("first-done"), "").expect("tell the test");
+            // None is under way after this one: it ends the app.
+            let second = SECOND.lock().expect("second").take();
+            drop(second);
+            std::process::exit(NOT_ENDED);
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "--exact",
+                "downloader::engine::tests::a_start_that_is_done_leaves_the_end_to_one_still_under_way",
+            ])
+            .env(HELPER, tmp.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("helper");
+        assert!(
+            tmp.path().join("first-done").exists(),
+            "the first start ended the app with the second still under way ({status})"
+        );
+        assert_eq!(
+            status.code(),
+            Some(128 + libc::SIGTERM),
+            "the second start did not end the app"
         );
     }
 

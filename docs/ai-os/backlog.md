@@ -1031,9 +1031,11 @@ itself in before `spawn()` and out once its group is listed (`Starting`).
 - A normal exit waits until none is counted, 5 s at most, then stops the
   groups.
 - A signal handler cannot wait for another thread, and the signal may come
-  to the very thread that is starting yt-dlp. With a start under way the
-  handler returns, and that download ends the app as the signal asked once
-  its group is listed. An alarm ends it after 5 s if that has not happened.
+  to the very thread that is starting yt-dlp. With starts under way the
+  handler returns, and the start that leaves none under way ends the app as
+  the signal asked; each has listed its group by then. An alarm ends the app
+  after 5 s if that has not happened (during a normal exit, that exit's own
+  wait does).
 - Once an end has begun, a queue download that comes to start yt-dlp is
   held there. It does not fail: the queue would write a failure into its
   history, and a download the app was closed on belongs there as one to
@@ -1043,8 +1045,9 @@ No lock, and no blocked signals: yt-dlp would inherit a signal mask from the
 thread that starts it.
 
 Tests: the rounds "unlisted" and "stuck" of
-`ending_the_process_stops_its_download_process_groups`, and
-`no_ytdlp_is_started_once_the_app_is_ending`.
+`ending_the_process_stops_its_download_process_groups`,
+`no_ytdlp_is_started_once_the_app_is_ending` and
+`a_start_that_is_done_leaves_the_end_to_one_still_under_way`.
 
 What stays: a yt-dlp whose start takes longer than the 5 s is left running,
 as every one in this window was before. So is every download when the app

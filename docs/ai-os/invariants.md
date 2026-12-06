@@ -16,9 +16,9 @@ upper bound and a guaranteed kill. Current compliant sites:
   wait runs through `block_in_place`, so on the app's multi-thread runtime it
   doesn't keep a worker's other tasks waiting. The groups running now are also killed when the app
   ends (`stop_downloads_at_exit`: `atexit`, SIGTERM, SIGINT, SIGHUP). An end
-  that finds a download between its `spawn()` and its listing waits for the
-  listing, 5 s at most, and once an end has begun no yt-dlp is started
-  (`Starting`, B-DL-011). A crash or a forced quit of the app still leaves
+  that finds queue downloads between `spawn()` and their listing waits until
+  none is left there, 5 s at most, and once an end has begun no queue
+  download starts its yt-dlp (`Starting`, B-DL-011). A crash or a forced quit of the app still leaves
   them, and so does a start that takes longer than those 5 s.
 - Probe: ranged GET wrapped in `timeout(10s, …)`.
 - Opening a file, folder or page: the system's launcher (`/usr/bin/open` on

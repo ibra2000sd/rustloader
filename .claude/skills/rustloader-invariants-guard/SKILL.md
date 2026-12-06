@@ -46,7 +46,8 @@ and confirm every match is routed through a bounded helper (e.g.
 violation. A process that leads its own group (`process_group(0)`) is counted
 by `Starting` in `downloader/engine.rs` from before its `spawn()` until its
 group is listed, with no `.await` in between, or an app that ends in between
-leaves it running; run `cargo test ending_the_process`.
+leaves it running; run `cargo test ending_the_process`, `cargo test
+once_the_app_is_ending` and `cargo test a_start_that_is_done`.
 
 ### I-2 — The GUI never drives the engine directly
 **Touches:** any change under `gui/` that calls into `downloader/`, `queue/`,
