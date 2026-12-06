@@ -16,7 +16,8 @@ upper bound and a guaranteed kill. Current compliant sites:
   wait runs through `block_in_place`, so on the app's multi-thread runtime it
   doesn't keep a worker's other tasks waiting. The groups running now are also killed when the app
   ends (`stop_downloads_at_exit`: `atexit`, SIGTERM, SIGINT, SIGHUP). A crash
-  or a forced quit of the app still leaves them.
+  or a forced quit of the app still leaves them, and so does an end in the
+  instant between a download's `spawn()` and its listing (backlog B-DL-011).
 - Probe: ranged GET wrapped in `timeout(10s, …)`.
 - Opening a file, folder or page: the system's launcher (`/usr/bin/open` on
   macOS) runs under `run_launcher` in `gui/app.rs`, 5 minutes at most (it may

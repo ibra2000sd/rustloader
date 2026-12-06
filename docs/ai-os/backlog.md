@@ -1016,6 +1016,20 @@ extension zip, no dmg) — build it from the `v0.11.0` tag, and observation
 `download_via_ytdlp` is correctly bounded but 30 min is generous; consider
 lowering / making it configurable. NOT a bug (it is already bounded).
 
+### B-DL-011 — An app that ends in the instant between yt-dlp's start and its listing leaves it running · open · SMALL
+`stop_downloads_at_exit` stops the process groups listed in `RUNNING_GROUPS`.
+A queue download's group is listed right after `spawn()` returns
+(`download_via_ytdlp`): its id is the child's pid, which is not known before.
+An exit, or a SIGTERM, SIGINT or SIGHUP, that falls between the two leaves
+that yt-dlp running with no app. Seen only with a pause forced between the
+two (3 s, three runs out of three of
+`ending_the_process_stops_its_download_process_groups`, 2026-12-05); not
+once in 400 ordinary runs of that test. The test now ends the app only after
+the group is listed, so it does not cover this instant. A fix that was not
+tried: a lock held over the spawn and the listing, taken by the `atexit`
+handler, would close it for Quit and a closed window. A signal handler cannot
+take a lock, so the three signals would keep it.
+
 ### F-GUI-001 — Opt-in clipboard monitoring (detect copied URLs) · closed (PR open) · SMALL-MEDIUM
 The cheap, in-app half of "capture what you copy" (the browser extension +
 receiving endpoint is a separate track). A Settings toggle (**default OFF**,
