@@ -15,9 +15,11 @@ upper bound and a guaranteed kill. Current compliant sites:
   the group, then waits at most 2 s for it to exit (`YtDlpChild`, I-13). That
   wait runs through `block_in_place`, so on the app's multi-thread runtime it
   doesn't keep a worker's other tasks waiting. The groups running now are also killed when the app
-  ends (`stop_downloads_at_exit`: `atexit`, SIGTERM, SIGINT, SIGHUP). A crash
-  or a forced quit of the app still leaves them, and so does an end in the
-  instant between a download's `spawn()` and its listing (backlog B-DL-011).
+  ends (`stop_downloads_at_exit`: `atexit`, SIGTERM, SIGINT, SIGHUP). An end
+  that finds queue downloads between `spawn()` and their listing waits until
+  none is left there, 5 s at most, and once an end has begun no queue
+  download starts its yt-dlp (`Starting`, B-DL-011). A crash or a forced quit of the app still leaves
+  them, and so does a start that takes longer than those 5 s.
 - Probe: ranged GET wrapped in `timeout(10s, …)`.
 - Opening a file, folder or page: the system's launcher (`/usr/bin/open` on
   macOS) runs under `run_launcher` in `gui/app.rs`, 5 minutes at most (it may
