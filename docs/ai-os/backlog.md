@@ -1034,8 +1034,8 @@ itself in before `spawn()` and out once its group is listed (`Starting`).
   to the very thread that is starting yt-dlp. With starts under way the
   handler returns, and the start that leaves none under way ends the app as
   the signal asked; each has listed its group by then. An alarm ends the app
-  after 5 s if that has not happened (during a normal exit, that exit's own
-  wait does).
+  5 s after the signal if that has not happened, also when the signal comes
+  during a normal exit.
 - Once an end has begun, a queue download that comes to start yt-dlp is
   held there. It does not fail: the queue would write a failure into its
   history, and a download the app was closed on belongs there as one to
@@ -1052,6 +1052,11 @@ Tests: the rounds "unlisted" and "stuck" of
 What stays: a yt-dlp whose start takes longer than the 5 s is left running,
 as every one in this window was before. So is every download when the app
 crashes or is killed (SIGKILL).
+
+Seen on the way, older than this item and not changed by it: `RUNNING_GROUPS`
+has 64 places, and a group that finds none free is not listed; and a
+`spawn()` that returns an error after the child exists (tokio sets up the
+child's pipes afterwards) leaves that child running and not listed.
 
 ### F-GUI-001 — Opt-in clipboard monitoring (detect copied URLs) · closed (PR open) · SMALL-MEDIUM
 The cheap, in-app half of "capture what you copy" (the browser extension +

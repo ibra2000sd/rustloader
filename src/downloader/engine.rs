@@ -2416,8 +2416,10 @@ impl Drop for Starting {
         use std::sync::atomic::Ordering::SeqCst;
         STARTING.fetch_sub(1, SeqCst);
         #[cfg(test)]
-        tests::counted_out();
+        tests::in_drop(1);
         let signal = ENDING.load(SeqCst);
+        #[cfg(test)]
+        tests::in_drop(2);
         // A signal that found starts under way left the end to them. The
         // count is looked at after `ENDING`, as an end does: another start
         // may have begun since this one counted itself out.
@@ -2472,7 +2474,9 @@ fn end_now(signal: libc::c_int) -> ! {
 #[cfg(unix)]
 extern "C" fn end_on_signal(signal: libc::c_int) {
     use std::sync::atomic::Ordering::SeqCst;
-    let first = ENDING.swap(signal, SeqCst) == 0;
+    // The first signal. One that comes during a normal exit counts: that
+    // exit has armed no alarm, and may not get past what it waits for.
+    let first = ENDING.swap(signal, SeqCst) <= 0;
     if STARTING.load(SeqCst) == 0 {
         end_now(signal);
     }
@@ -5152,7 +5156,8 @@ exit 1\n",
     /// with no app to show or stop them. A helper process (this test binary
     /// again) starts a queue-style download and then ends as the app does:
     /// with the download running and listed, with its yt-dlp started and not
-    /// yet listed, and with a start that does not come back.
+    /// yet listed, and with a start that does not come back; the last also
+    /// with a signal that comes while a normal exit hangs.
     #[cfg(unix)]
     #[test]
     fn ending_the_process_stops_its_download_process_groups() {
@@ -5167,6 +5172,18 @@ exit 1\n",
             let dir = PathBuf::from(dir);
             let how = std::env::var(EXIT_HOW).expect("how");
             let when = std::env::var(EXIT_WHEN).expect("when");
+            // An exit that goes no further than this, like one that hangs
+            // in another handler. It runs after the engine's own handler:
+            // the one registered last runs first.
+            extern "C" fn hang() {
+                if let Some(dir) = std::env::var_os(EXIT_HELPER) {
+                    let _ = std::fs::write(PathBuf::from(dir).join("exiting"), "");
+                }
+                std::thread::sleep(EXIT_STUCK);
+            }
+            if how == "sigterm-in-exit" {
+                unsafe { libc::atexit(hang) };
+            }
             stop_downloads_at_exit();
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             let engine = DownloadEngine::default()
@@ -5208,7 +5225,7 @@ exit 1\n",
                 });
                 assert_eq!(listed(), None, "listed before the app ends");
             }
-            if how == "exit" {
+            if how == "exit" || how == "sigterm-in-exit" {
                 // What Quit and a closed window come to.
                 std::process::exit(0);
             }
@@ -5226,6 +5243,7 @@ exit 1\n",
             ("raise", "unlisted"),
             ("exit", "stuck"),
             ("sigterm", "stuck"),
+            ("sigterm-in-exit", "stuck"),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let stub = tmp.path().join("fake-yt-dlp.sh");
@@ -5267,7 +5285,14 @@ exit 1\n",
                 );
             };
             let asked = std::time::Instant::now();
-            if how == "sigterm" {
+            if how == "sigterm-in-exit" {
+                // The helper's exit has waited for the start and hangs.
+                let exiting = tmp.path().join("exiting");
+                wait_for("the helper's exit", EXIT_TEST_WAIT, || {
+                    (exiting.exists() || helper.try_wait().expect("helper").is_some()).then_some(())
+                });
+            }
+            if how.starts_with("sigterm") {
                 unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGTERM) };
             }
             let status = helper.wait().expect("helper ended");
@@ -5380,18 +5405,19 @@ exit 1\n",
         );
     }
 
+    /// What `in_drop` runs, once, and at which place.
+    type InDrop = Option<(u8, Box<dyn FnOnce()>)>;
     thread_local! {
-        /// What `counted_out` runs, once, on this thread.
-        static AFTER_COUNTING_OUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-            const { std::cell::RefCell::new(None) };
+        static IN_DROP: std::cell::RefCell<InDrop> = const { std::cell::RefCell::new(None) };
     }
 
-    /// Runs in `Starting`'s drop, between its count and its look at
-    /// `ENDING`. It does nothing but in the test below.
+    /// Runs in `Starting`'s drop at two places: after its count (1), and
+    /// after its look at `ENDING` (2). It does nothing but in the test
+    /// below.
     #[cfg(unix)]
-    pub(super) fn counted_out() {
-        let then = AFTER_COUNTING_OUT.try_with(|then| then.borrow_mut().take());
-        if let Ok(Some(then)) = then {
+    pub(super) fn in_drop(place: u8) {
+        let then = IN_DROP.try_with(|then| then.borrow_mut().take_if(|(at, _)| *at == place));
+        if let Ok(Some((_, then))) = then {
             then();
         }
     }
@@ -5399,12 +5425,14 @@ exit 1\n",
     /// Two downloads start at once and a signal comes. The one that is done
     /// first must leave the end to the other, whose yt-dlp is not on the
     /// list yet: that none was under way when it counted itself out is no
-    /// longer so.
+    /// longer so. Nor may it end the app on a count it took before it looked
+    /// at `ENDING`.
     #[cfg(unix)]
     #[test]
     fn a_start_that_is_done_leaves_the_end_to_one_still_under_way() {
         use std::sync::atomic::Ordering::SeqCst;
         const HELPER: &str = "RUSTLOADER_TEST_TWO_STARTS_HELPER";
+        const PLACE: &str = "RUSTLOADER_TEST_TWO_STARTS_PLACE";
         // The helper's exit code when no start ended it.
         const NOT_ENDED: i32 = 4;
 
@@ -5412,16 +5440,20 @@ exit 1\n",
         // its own; and a start ends the process it is in.
         if let Some(dir) = std::env::var_os(HELPER) {
             static SECOND: std::sync::Mutex<Option<Starting>> = std::sync::Mutex::new(None);
+            let place: u8 = std::env::var(PLACE).expect("place").parse().expect("place");
             let first = Starting::begin().expect("the first start");
-            // While the first is between its count and its look: a second
-            // start begins, and the signal comes, as its handler records it
-            // with a start under way.
-            AFTER_COUNTING_OUT.with(|then| {
-                *then.borrow_mut() = Some(Box::new(|| {
-                    *SECOND.lock().expect("second") =
-                        Some(Starting::begin().expect("the second start"));
-                    ENDING.store(libc::SIGTERM, SeqCst);
-                }));
+            // While the first is at that place of its drop: a second start
+            // begins, and `ENDING` is set as a signal's handler sets it when
+            // it finds a start under way.
+            IN_DROP.with(|then| {
+                *then.borrow_mut() = Some((
+                    place,
+                    Box::new(|| {
+                        *SECOND.lock().expect("second") =
+                            Some(Starting::begin().expect("the second start"));
+                        ENDING.store(libc::SIGTERM, SeqCst);
+                    }),
+                ));
             });
             drop(first);
             std::fs::write(PathBuf::from(dir).join("first-done"), "").expect("tell the test");
@@ -5431,26 +5463,31 @@ exit 1\n",
             std::process::exit(NOT_ENDED);
         }
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let status = std::process::Command::new(std::env::current_exe().expect("exe"))
-            .args([
-                "--exact",
-                "downloader::engine::tests::a_start_that_is_done_leaves_the_end_to_one_still_under_way",
-            ])
-            .env(HELPER, tmp.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("helper");
-        assert!(
-            tmp.path().join("first-done").exists(),
-            "the first start ended the app with the second still under way ({status})"
-        );
-        assert_eq!(
-            status.code(),
-            Some(128 + libc::SIGTERM),
-            "the second start did not end the app"
-        );
+        // The places of `in_drop`.
+        for place in ["1", "2"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args([
+                    "--exact",
+                    "downloader::engine::tests::a_start_that_is_done_leaves_the_end_to_one_still_under_way",
+                ])
+                .env(HELPER, tmp.path())
+                .env(PLACE, place)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("helper");
+            assert!(
+                tmp.path().join("first-done").exists(),
+                "the first start ended the app with the second still under way \
+                 (place {place}, {status})"
+            );
+            assert_eq!(
+                status.code(),
+                Some(128 + libc::SIGTERM),
+                "the second start did not end the app (place {place})"
+            );
+        }
     }
 
     /// The CLI's engine (the default) leaves yt-dlp in the caller's process
