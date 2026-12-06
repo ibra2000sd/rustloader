@@ -43,7 +43,10 @@ this file **in the same PR** (per `CLAUDE.md`'s operating rules).
 and confirm every match is routed through a bounded helper (e.g.
 `run_bounded`/`tokio::time::timeout`) with `kill_on_drop(true)` or an explicit
 `child.kill()`. A subprocess call with no timeout and no guaranteed kill is a
-violation.
+violation. A process that leads its own group (`process_group(0)`) is counted
+by `Starting` in `downloader/engine.rs` from before its `spawn()` until its
+group is listed, with no `.await` in between, or an app that ends in between
+leaves it running; run `cargo test ending_the_process`.
 
 ### I-2 — The GUI never drives the engine directly
 **Touches:** any change under `gui/` that calls into `downloader/`, `queue/`,

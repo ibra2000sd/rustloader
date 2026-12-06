@@ -1016,19 +1016,39 @@ extension zip, no dmg) — build it from the `v0.11.0` tag, and observation
 `download_via_ytdlp` is correctly bounded but 30 min is generous; consider
 lowering / making it configurable. NOT a bug (it is already bounded).
 
-### B-DL-011 — An app that ends in the instant between yt-dlp's start and its listing leaves it running · open · SMALL
+### B-DL-011 — An app that ends in the instant between yt-dlp's start and its listing leaves it running · closed (PR open) · SMALL
 `stop_downloads_at_exit` stops the process groups listed in `RUNNING_GROUPS`.
 A queue download's group is listed right after `spawn()` returns
 (`download_via_ytdlp`): its id is the child's pid, which is not known before.
-An exit, or a SIGTERM, SIGINT or SIGHUP, that falls between the two leaves
+An exit, or a SIGTERM, SIGINT or SIGHUP, that fell between the two left
 that yt-dlp running with no app. Seen only with a pause forced between the
 two (3 s, three runs out of three of
 `ending_the_process_stops_its_download_process_groups`, 2026-12-05); not
-once in 400 ordinary runs of that test. The test now ends the app only after
-the group is listed, so it does not cover this instant. A fix that was not
-tried: a lock held over the spawn and the listing, taken by the `atexit`
-handler, would close it for Quit and a closed window. A signal handler cannot
-take a lock, so the three signals would keep it.
+once in 400 ordinary runs of that test.
+
+Fixed (2026-12-06, `src/downloader/engine.rs`). A queue download counts
+itself in before `spawn()` and out once its group is listed (`Starting`).
+- A normal exit waits until none is counted, 5 s at most, then stops the
+  groups.
+- A signal handler cannot wait for another thread, and the signal may come
+  to the very thread that is starting yt-dlp. With a start under way the
+  handler returns, and that download ends the app as the signal asked once
+  its group is listed. An alarm ends it after 5 s if that has not happened.
+- Once an end has begun, a queue download that comes to start yt-dlp is
+  held there. It does not fail: the queue would write a failure into its
+  history, and a download the app was closed on belongs there as one to
+  resume (I-6).
+
+No lock, and no blocked signals: yt-dlp would inherit a signal mask from the
+thread that starts it.
+
+Tests: the rounds "unlisted" and "stuck" of
+`ending_the_process_stops_its_download_process_groups`, and
+`no_ytdlp_is_started_once_the_app_is_ending`.
+
+What stays: a yt-dlp whose start takes longer than the 5 s is left running,
+as every one in this window was before. So is every download when the app
+crashes or is killed (SIGKILL).
 
 ### F-GUI-001 — Opt-in clipboard monitoring (detect copied URLs) · closed (PR open) · SMALL-MEDIUM
 The cheap, in-app half of "capture what you copy" (the browser extension +
