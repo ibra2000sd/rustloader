@@ -1112,19 +1112,28 @@ Measured on the way (macOS 13.7.8, xnu-8796.141.3, 2026-12-06 and -07):
   tests had hidden the missed fork.
 - A test of the queue had a race of its own, and lost it in CI on this
   branch. In `two_downloads_with_one_name_never_share_files` each of two
-  stub yt-dlps waited until both had a `.part`, looking every 0.1 s. One
-  that saw two went on and took its `.part` away within milliseconds; the
-  other, between two looks, then waited its hundred rounds alone: about
-  11 s on CI's Linux runner, 12 s on the Intel Mac here, 15 to 21 s on
-  CI's macOS runners, where the test allows a task 20 s. Runs of `main`
-  show the long wait too (about 15 s on Apple Silicon for `0d78b90`): two
-  of the seven runs kept from that runner before this change. Since the
-  fourth commit here, which starts yt-dlp by fork and exec, it came in four
-  of that runner's five runs, and one of the four failed ("task task-a
-  never finished"); whether the change makes it come more often was not
-  measured. Here: 1 run in 20 before, none in 60 after. A stub now keeps
-  its `.part` until the other has seen two as well. With the queue set to
-  one download at a time the test still fails.
+  stub yt-dlps waited until both had a `.part`, looking every 0.1 s, a
+  hundred rounds at most. As the script and the times read: one that saw
+  two went on and took its `.part` away a few commands later; the other,
+  between two looks, then waited out its hundred rounds alone. The times
+  are those between two result lines of a CI log, the test's own and the
+  one before it: about 11 s on CI's Linux runner and 15 to 21 s on CI's
+  macOS runners (12 s on the Intel Mac here). The test looks for a
+  finished task 400 times, 50 ms apart; at 21 s it had given up. The long
+  wait is older than this change. Of the test jobs whose logs were kept
+  from before it, 2 of 13 on Apple Silicon show it (about 15 s for `main`
+  at `0d78b90`, about 19 s for the head of #115), 1 of 13 on the Intel
+  runner and 7 of 11 on Linux (`main` at `62cb4fe`, `0d78b90` and
+  `ea98f50` among them). In the five runs of this branch from the fourth
+  commit, which starts yt-dlp by fork and exec, to the eighth, it came in
+  4 on Apple Silicon, 3 on the Intel runner and all 5 on Linux, and in
+  one of the Apple Silicon four the test failed ("task task-a never
+  finished"). It came more often in these runs than in those before;
+  whether that is this change's doing was not measured. Here: 1 run in 20
+  before, none in 60 after. A stub now keeps its `.part` until the other
+  has seen two as well, or until its hundred rounds are used up. In the
+  first CI run with that, the result came within half a second on all
+  three runners.
 
 Tests: `ending_the_process_stops_its_download_process_groups` (a download
 running, forked and not executed, listed and not yet past its look at the
