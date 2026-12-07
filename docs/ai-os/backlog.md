@@ -1138,9 +1138,9 @@ app four ways: asked to quit as the Dock asks, SIGTERM, SIGINT, SIGHUP.
 yt-dlp's group must be empty afterwards. yt-dlp has a companion in its group
 for this, a `sleep` that ends only when it is killed. A yt-dlp left to
 itself ends within seconds of its app: after a forced quit, when nothing of
-the app runs, the check sees it gone within 3 to 4 s. A check that
-watched yt-dlp alone could not tell an end that stops it from one that
-does not.
+the app runs, the check saw it gone within 2 to 4 s in the runs kept when
+this was written. A check that watched yt-dlp alone could not tell an end
+that stops it from one that does not.
 With the companion (a debug build, macOS 13.7.8, 2026-12-07): all four
 pass; all four fail for a build whose end kills nothing; the quit alone
 fails for a build with no exit handler; the three signals fail for a build
