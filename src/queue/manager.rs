@@ -2424,7 +2424,9 @@ mod staging_tests {
     /// `.part` it continued from. The page URL steers it: `hold` waits to be
     /// killed (a resumed run finishes), `fail` exits with yt-dlp's error
     /// line (`failonce` only on a first run, so a Retry finishes), `pair`
-    /// waits until two downloads are in flight at once, `ffmpeg` leaves a
+    /// waits until two downloads are in flight at once and then until the
+    /// other has seen that too (one that went on at once took its `.part`
+    /// away before the other looked again), `ffmpeg` leaves a
     /// child (its pid in `logs/ffmpeg.<task id>`) re-creating the `.temp`
     /// file as fast as it can for as long as `logs` exists.
     fn stub_ytdlp(dir: &Path, chosen: &Path, logs: &Path) -> PathBuf {
@@ -2445,7 +2447,9 @@ printf 'frag' > "$base.mp4.part-Frag1.part"
 case $last in *pair*)
   i=0
   while [ $(( $(ls "$temp"/*/*.mp4.part 2>/dev/null | wc -l) )) -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
-  ls "$temp" > "$logs/temp-during.$$" ;;
+  ls "$temp" > "$logs/temp-during.$$"
+  : > "$logs/pair.$$"
+  while [ $(( $(ls "$logs"/pair.* 2>/dev/null | wc -l) )) -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done ;;
 esac
 ls -A '{chosen}' > "$logs/chosen-during.$$"
 ls -A "$(dirname "$out")" > "$logs/task-during.$$"

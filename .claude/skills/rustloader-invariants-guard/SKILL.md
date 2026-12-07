@@ -43,7 +43,32 @@ this file **in the same PR** (per `CLAUDE.md`'s operating rules).
 and confirm every match is routed through a bounded helper (e.g.
 `run_bounded`/`tokio::time::timeout`) with `kill_on_drop(true)` or an explicit
 `child.kill()`. A subprocess call with no timeout and no guaranteed kill is a
-violation.
+violation. A process that leads its own group (`process_group(0)`) takes a
+`GroupPlace` in `downloader/engine.rs` before its `spawn()`, and in `pre_exec`
+writes its group there before it looks at the mark of an ending app, in that
+order, or an app that ends in between leaves it running. The app's end sets
+the mark before it reads the list, goes through the list until no group has a
+process left, and a group stays on the list meanwhile; an end that left
+nobody does not go through the list again, and the exit of a forked copy of
+the app is no end. That end and the `pre_exec` call, apart from atomics, an
+`std::io::Error` made from an error number and a read of `errno` for it,
+only what `man 2 sigaction`
+lists as safe in a signal handler (no `poll`, no `killpg`, no lock, no
+allocation; the tests' own hooks in them do pause with `poll`). On macOS
+the `pre_exec` first marks the descriptors from 3 to 10 239 close-on-exec,
+or a yt-dlp forked while another start was making its pipe holds that
+start until it ends, where it now holds it until it is executed (`cargo
+test a_ytdlp_keeps_no_pipe`; B-DL-014). In a test build it leaves the one
+descriptor by which the tests tell what an end has left (`cargo test
+a_ytdlp_that_was_left_running`). A
+download returns no error for a yt-dlp that the end stopped (I-6). Run
+`cargo test ending_the_process`, `cargo test once_the_app_is_ending`, `cargo
+test a_signal_while_downloads_start`, `cargo test what_a_ytdlp_forks`, `cargo
+test a_full_group_list`, `cargo test a_download_the_end_has_stopped`, `cargo
+test a_group_stays_on_the_list`, `cargo test an_end_that_left_nobody` and
+`cargo test the_exit_of_a_forked_copy`; on the app itself,
+`tools/local-ci/check-quit.sh target/debug/rustloader` (needs a logged-in
+desktop and a yt-dlp on PATH).
 
 ### I-2 — The GUI never drives the engine directly
 **Touches:** any change under `gui/` that calls into `downloader/`, `queue/`,

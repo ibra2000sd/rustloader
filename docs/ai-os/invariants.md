@@ -15,9 +15,39 @@ upper bound and a guaranteed kill. Current compliant sites:
   the group, then waits at most 2 s for it to exit (`YtDlpChild`, I-13). That
   wait runs through `block_in_place`, so on the app's multi-thread runtime it
   doesn't keep a worker's other tasks waiting. The groups running now are also killed when the app
-  ends (`stop_downloads_at_exit`: `atexit`, SIGTERM, SIGINT, SIGHUP). A crash
-  or a forced quit of the app still leaves them, and so does an end in the
-  instant between a download's `spawn()` and its listing (backlog B-DL-011).
+  ends (`stop_downloads_at_exit`: `atexit`, SIGTERM, SIGINT, SIGHUP). A queue
+  download takes a place on a shared list before it starts yt-dlp, and the
+  forked yt-dlp writes its own group there before it is executed, then looks
+  whether the app is ending. The end sets that mark first and reads the list
+  afterwards, so one of the two sees the other: no wait for a start, and no
+  time limit on one (`GroupPlace`, B-DL-011). The end goes through the list
+  until no group has a process left, one to two seconds at most: on macOS
+  one kill of a group does not reach a process that is being forked just
+  then. The signal handler and the forked yt-dlp call, apart from atomics,
+  only what sigaction(2) lists as safe in a handler; the forked yt-dlp also
+  makes an `std::io::Error` from an error number, which allocates nothing,
+  and reads `errno` for it where `setpgid` failed. On macOS it first marks
+  the descriptors from 3 to 10 239 close-on-exec (`fcntl`, which is on that
+  list): std makes a pipe and marks it in a second call there, and a yt-dlp
+  forked in between would hold the `spawn()` that the pipe belongs to until
+  it ended, where it now holds it until it is executed (B-DL-014 for the
+  processes that still can). In a test build it leaves one descriptor as it
+  is: the one by which the tests tell what an end has left (`cargo test
+  a_ytdlp_that_was_left_running`). A
+  group stays on the list while the app is ending, and an end that has left
+  nobody on the list does not go through it a second time: its ids may be
+  other groups' later. In a process that is not the app (a forked copy has
+  both handlers, and the shared list) the exit handler does nothing and the
+  signal handler only ends that process: neither sets the mark or stops a
+  group. Once an end has begun no
+  queue download starts its yt-dlp, and none fails for a yt-dlp the end has
+  stopped (I-6: it would come back as failed, not as paused). With every
+  place taken a download is refused, not started where the end would not
+  find it. A yt-dlp that tokio could not take as its child is stopped and
+  waited for, 2 s at most. A crash or a forced
+  quit of the app still leaves them (B-DL-012), and Cancel, Remove, Pause
+  and the timeout kill the group once (B-DL-013). On the app itself this is
+  checked by `tools/local-ci/check-quit.sh`.
 - Probe: ranged GET wrapped in `timeout(10s, …)`.
 - Opening a file, folder or page: the system's launcher (`/usr/bin/open` on
   macOS) runs under `run_launcher` in `gui/app.rs`, 5 minutes at most (it may

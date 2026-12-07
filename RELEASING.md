@@ -37,7 +37,10 @@ licences are inside, that the bundled tools start, that the packaged program
 downloads a file intact, that the window starts, and that a magnet link and
 a `.torrent` file handed over by macOS reach it
 (`tools/local-ci/check-open-handler.sh`, which runs the program in a
-throwaway bundle of its own). A failed check means no draft.
+throwaway bundle of its own), and that the app, ended while a download
+through its own yt-dlp runs, leaves none of that download's processes
+running (`tools/local-ci/check-quit.sh`, in the same way). A failed check
+means no draft.
 
 Hyphenated tags (`v0.13.0-rc.1`) publish as pre-releases.
 

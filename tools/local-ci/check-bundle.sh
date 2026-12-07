@@ -98,6 +98,13 @@ opened=$?
 step "links and files from macOS" "$([ $opened = 0 ] && echo PASS || echo "FAIL (its output follows)")"
 # A CI runner's temporary folder goes with the job: the output is shown here.
 [ $opened = 0 ] || sed 's/^/    /' "$W/open.log"
+# Ended while a download through its own yt-dlp runs, the app leaves none of
+# that download's processes (check-quit.sh). Shown either way: it also says
+# what a forced quit leaves.
+"$ROOT/tools/local-ci/check-quit.sh" "$EXE" > "$W/quit.log" 2>&1
+quit=$?
+step "ending the app stops its downloads" "$([ $quit = 0 ] && echo PASS || echo "FAIL (its output follows)")"
+sed 's/^/    /' "$W/quit.log"
 
 if [ "${2:-}" = "--youtube" ]; then
   # A real site, through the bundled yt-dlp, deno and ffmpeg.

@@ -1427,22 +1427,45 @@ impl DownloadEngine {
         cmd.stderr(Stdio::piped());
         cmd.stdout(Stdio::piped());
 
-        debug!("🚀 [YT-DLP] About to spawn yt-dlp command...");
-        let mut child = YtDlpChild {
-            child: cmd
-                .spawn()
-                .map_err(|e| anyhow::anyhow!("could not start yt-dlp: {e}"))?,
-            group: self.ytdlp_process_group,
-        };
+        // The queue's yt-dlp puts its own group on the list that the app's
+        // end goes through, before it is executed (`GroupPlace`).
         #[cfg(unix)]
-        let tracked = child
-            .id()
-            .filter(|_| child.group)
-            .map(|pid| pid as libc::pid_t);
+        let mut place = None;
         #[cfg(unix)]
-        if let Some(pgid) = tracked {
-            track_group(pgid);
+        if self.ytdlp_process_group {
+            let Some(taken) = GroupPlace::take() else {
+                // Not started, rather than started where the app's end
+                // would not find it.
+                return Err(anyhow::anyhow!(
+                    "could not start yt-dlp: no place left on the list of running downloads"
+                ));
+            };
+            unsafe { cmd.pre_exec(taken.in_child()) };
+            place = Some(taken);
         }
+        debug!("🚀 [YT-DLP] About to spawn yt-dlp command...");
+        let spawned = cmd.spawn();
+        #[cfg(unix)]
+        if spawned.is_err() && place.is_some() && app_is_ending() {
+            // The forked yt-dlp found the app ending and went no further.
+            // Not an error: the queue would write one into its history as
+            // this download's end, and the download only never began.
+            drop(place);
+            info!("⏹️ [YT-DLP] The app is ending: yt-dlp is not started");
+            return std::future::pending().await;
+        }
+        // An error leaves `place` to its drop, which stops a yt-dlp that
+        // runs all the same.
+        let spawned = spawned.map_err(|e| anyhow::anyhow!("could not start yt-dlp: {e}"))?;
+        let mut child = YtDlpChild {
+            child: spawned,
+            group: self.ytdlp_process_group,
+            #[cfg(unix)]
+            place: place.map(|mut place| {
+                place.adopted = true;
+                place
+            }),
+        };
         debug!("✅ [YT-DLP] Command spawned successfully, checking stderr pipe...");
 
         // Read stderr for progress lines — spawn a task that holds a clone of the sender
@@ -1556,10 +1579,22 @@ impl DownloadEngine {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         let wait_result = timeout(TokioDuration::from_secs(1800), child.wait()).await;
+        #[cfg(unix)]
+        if child.group
+            && app_is_ending()
+            && !matches!(&wait_result, Ok(Ok(status)) if status.success())
+        {
+            // The app's end has stopped this yt-dlp, and goes on for some
+            // milliseconds. Not a failed download: the queue would write
+            // that into its history, and the download would come back as
+            // failed, not as paused (I-6). Its group stays on the list.
+            info!("⏹️ [YT-DLP] The app is ending: its end has stopped yt-dlp");
+            return std::future::pending().await;
+        }
         // Reaped: its pid may now belong to another process.
         #[cfg(unix)]
-        if let (Ok(Ok(_)), Some(pgid)) = (&wait_result, tracked) {
-            untrack_group(pgid);
+        if let Ok(Ok(_)) = &wait_result {
+            child.place = None;
         }
 
         let status = match wait_result {
@@ -2344,59 +2379,315 @@ pub fn ytdlp_output_template(output_path: &Path) -> String {
 #[cfg(unix)]
 const YTDLP_GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
-/// Process groups of the queue's yt-dlp downloads running now, for
-/// [`stop_downloads_at_exit`]. Lock-free, because a signal handler reads it.
-// shortcut: 64 slots; a 65th concurrent yt-dlp download isn't stopped at
-// exit. The concurrency setting stops far below that.
+/// What the app shares with the yt-dlp of each queue download, for
+/// [`stop_downloads_at_exit`]: a mark that the app is ending (the first
+/// `i32`), and then the list of those downloads' process groups, one place
+/// each. It is memory mapped once and shared, so that the app and a yt-dlp it
+/// has forked see what the other writes there; a `static` is copied by the
+/// fork. Lock-free: a signal handler and a forked yt-dlp read and write it.
 #[cfg(unix)]
-static RUNNING_GROUPS: [std::sync::atomic::AtomicI32; 64] =
-    [const { std::sync::atomic::AtomicI32::new(0) }; 64];
+static GROUPS: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicI32> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// The places on the list: what 4096 bytes hold after the mark. A download
+/// that finds none free is not started (`GroupPlace::take`).
+#[cfg(unix)]
+const GROUP_PLACES: usize = 1023;
+
+/// How far a forked yt-dlp looks for descriptors that are not its own
+/// (`GroupPlace::in_child`): the most the app asks macOS for
+/// (`torrent::engine`'s `open_file_budget`).
+#[cfg(target_os = "macos")]
+const DESCRIPTORS: libc::c_int = 10_240;
+
+/// In a place: a download has taken it, and its yt-dlp has not written its
+/// group there yet. No group has this id: 1 is the system's first process.
+#[cfg(unix)]
+const TAKEN: libc::pid_t = 1;
+
+/// In the mark: an end has been through the list and has left nobody on it.
+/// Any other value but 0: an end has begun.
+#[cfg(unix)]
+const ENDED: i32 = 2;
+
+/// For how long the app's end goes through its list again at most
+/// (`stop_groups`): until the clock's seconds have moved on by this many,
+/// so for one to two seconds.
+#[cfg(unix)]
+const GROUP_SECONDS: libc::time_t = 2;
+
+/// Whether an end that began at `begun` gives up at `now`, both by the
+/// clock's seconds: after `GROUP_SECONDS`, and when the clock was set back
+/// meanwhile.
+#[cfg(unix)]
+fn end_gives_up(begun: libc::time_t, now: libc::time_t) -> bool {
+    !(0..GROUP_SECONDS).contains(&(now - begun))
+}
+
+/// The app's pid, by which a signal handler tells the app from a yt-dlp
+/// that is forked and not yet executed.
+#[cfg(unix)]
+static APP_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The mark and the list, if they are mapped. An atomic load and nothing
+/// else: a signal handler and a forked yt-dlp call it.
+#[cfg(unix)]
+fn mapped_groups() -> Option<&'static [std::sync::atomic::AtomicI32]> {
+    let groups = GROUPS.load(std::sync::atomic::Ordering::SeqCst);
+    // Mapped once, zeroed by the system, never unmapped.
+    (!groups.is_null()).then(|| unsafe { std::slice::from_raw_parts(groups, 1 + GROUP_PLACES) })
+}
+
+/// The mark and the list, mapped on first use. `None` if the system has no
+/// memory for them.
+#[cfg(unix)]
+fn groups() -> Option<&'static [std::sync::atomic::AtomicI32]> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if GROUPS.load(SeqCst).is_null() {
+        let len = (1 + GROUP_PLACES) * std::mem::size_of::<std::sync::atomic::AtomicI32>();
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return None;
+        }
+        // Two threads may come here at once: the first one's mapping stays.
+        let first = GROUPS.compare_exchange(std::ptr::null_mut(), mapped.cast(), SeqCst, SeqCst);
+        if first.is_err() {
+            unsafe { libc::munmap(mapped, len) };
+        }
+    }
+    mapped_groups()
+}
+
+/// Whether an end of the app has begun.
+#[cfg(unix)]
+fn app_is_ending() -> bool {
+    mapped_groups().is_some_and(|groups| groups[0].load(std::sync::atomic::Ordering::SeqCst) != 0)
+}
+
+/// A queue download's place on the list, from before its yt-dlp is started
+/// until that yt-dlp is gone.
+///
+/// The app learns a yt-dlp's pid, which is its group's id, when `spawn()`
+/// returns, and may end before that. So the yt-dlp writes its group into its
+/// place by itself, forked and not yet executed (`in_child`), and then looks
+/// at the mark; an end sets the mark and then goes through the list
+/// (`stop_groups`). Of the two, whichever comes second sees the first: the
+/// end stops that yt-dlp, or that yt-dlp goes no further. Neither waits for
+/// the other, so it does not matter how long a yt-dlp takes to start.
+#[cfg(unix)]
+struct GroupPlace {
+    place: &'static std::sync::atomic::AtomicI32,
+    ending: &'static std::sync::atomic::AtomicI32,
+    /// Whether tokio has the yt-dlp of this place as its child. Until it
+    /// has, nobody but this place stops that yt-dlp or waits for it.
+    adopted: bool,
+}
 
 #[cfg(unix)]
-fn track_group(pgid: libc::pid_t) {
-    use std::sync::atomic::Ordering::SeqCst;
-    for slot in &RUNNING_GROUPS {
-        if slot.compare_exchange(0, pgid, SeqCst, SeqCst).is_ok() {
-            return;
+impl GroupPlace {
+    /// `None` when every place is taken, or the list could not be mapped.
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (ending, places) = groups()?.split_first()?;
+        let place = places
+            .iter()
+            .find(|place| place.compare_exchange(0, TAKEN, SeqCst, SeqCst).is_ok())?;
+        Some(Self {
+            place,
+            ending,
+            adopted: false,
+        })
+    }
+
+    /// What the yt-dlp of this place runs once it is forked, before it is
+    /// executed: it makes itself the leader of its own group, so that its
+    /// pid is the group's id, writes that into its place, and looks at the
+    /// mark. On macOS it first marks the descriptors from 3 up to
+    /// `DESCRIPTORS` close-on-exec. Only async-signal-safe calls.
+    fn in_child(&self) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (place, ending) = (self.place, self.ending);
+        #[cfg(test)]
+        let nth = (std::ptr::from_ref(place) as usize - std::ptr::from_ref(ending) as usize)
+            / std::mem::size_of_val(place)
+            - 1;
+        move || {
+            // On macOS std makes a pipe and marks its ends close-on-exec in
+            // a call after that. Forked in between, this yt-dlp has such a
+            // pipe of another start, and that `spawn()` waits for its last
+            // write end to be closed: for as long as this yt-dlp runs.
+            #[cfg(target_os = "macos")]
+            for fd in 3..DESCRIPTORS {
+                // The tests tell by this one what an end has left.
+                #[cfg(test)]
+                {
+                    if fd == tests::ALIVE_LOCK.load(SeqCst) {
+                        continue;
+                    }
+                }
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+            // std does this as well (`process_group(0)`), and nothing says
+            // that it has by now. The list must hold no group that does not
+            // exist yet: an end would stop nothing by that id.
+            if unsafe { libc::setpgid(0, 0) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(test)]
+            tests::in_child(1, nth);
+            place.store(unsafe { libc::getpid() }, SeqCst);
+            #[cfg(test)]
+            tests::in_child(2, nth);
+            if ending.load(SeqCst) != 0 {
+                // The end may have been through the list already.
+                place.store(TAKEN, SeqCst);
+                return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
+            }
+            #[cfg(test)]
+            tests::in_child(3, nth);
+            Ok(())
         }
     }
 }
 
 #[cfg(unix)]
-fn untrack_group(pgid: libc::pid_t) {
-    use std::sync::atomic::Ordering::SeqCst;
-    for slot in &RUNNING_GROUPS {
-        let _ = slot.compare_exchange(pgid, 0, SeqCst, SeqCst);
-    }
-}
-
-/// `SIGKILL` every tracked group. Only async-signal-safe calls.
-#[cfg(unix)]
-extern "C" fn kill_running_groups() {
-    for slot in &RUNNING_GROUPS {
-        let pgid = slot.load(std::sync::atomic::Ordering::SeqCst);
-        if pgid > 1 {
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+impl Drop for GroupPlace {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let pid = self.place.load(SeqCst);
+        let mut gone = true;
+        if !self.adopted && pid > TAKEN {
+            // `spawn()` gave no child, and a yt-dlp may run all the same:
+            // tokio starts it and then sets up its pipes, and that can
+            // fail. Only a child of this process that nobody has waited for
+            // is stopped. std has waited for one that could not be
+            // executed, and its pid may be another process's by now.
+            let mut status = 0;
+            if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                // A killed process is gone within milliseconds. One that is
+                // not is not waited for (I-1).
+                let deadline = std::time::Instant::now() + YTDLP_GROUP_EXIT_WAIT;
+                while unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == 0 {
+                    if std::time::Instant::now() >= deadline {
+                        gone = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        // A group stays on the list of an app that is ending. The end goes
+        // through the list more than once, and a download whose yt-dlp it
+        // has stopped comes here in between. And one whose yt-dlp could not
+        // be stopped here stays for the app's end.
+        if pid <= TAKEN || (gone && self.ending.load(SeqCst) == 0) {
+            self.place.store(0, SeqCst);
         }
     }
 }
 
+/// Mark the app as ending, then `SIGKILL` every group on the list, until
+/// none has a process left, and mark that (`ENDED`). In that order, for a
+/// yt-dlp that is writing itself onto the list meanwhile (`GroupPlace`).
+/// Besides atomic loads and stores, only calls that macOS lists as safe in
+/// a signal handler (sigaction(2)): `kill` and `time`. `killpg` is not on
+/// that list, and no call that pauses for less than a second is.
+#[cfg(unix)]
+fn stop_groups() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some((ending, places)) = mapped_groups().and_then(<[_]>::split_first) else {
+        return;
+    };
+    // No second time for an end that left nobody. A signal can come long
+    // after it, while the exit hangs somewhere else, and an id on the list
+    // may be another group's by then.
+    if ending.load(SeqCst) == ENDED {
+        return;
+    }
+    ending.store(1, SeqCst);
+    #[cfg(test)]
+    tests::in_end();
+    // Once is not enough on macOS. Its kernel notes a group's processes and
+    // then signals each one it can still get hold of: a process that one of
+    // them is forking just then is passed over, and lives on (ffmpeg, with
+    // its yt-dlp gone). So again, with no pause in between, until no group
+    // has a process left to stop: a process that is forking is not gone
+    // before what it forks is in its group. And for `GROUP_SECONDS` at most:
+    // an end does not wait for a process that cannot die. Once on Linux,
+    // whose fork makes a signal for a group that comes meanwhile reach the
+    // new process as well.
+    let begun = unsafe { libc::time(std::ptr::null_mut()) };
+    #[cfg(test)]
+    let mut first = true;
+    loop {
+        let mut found = false;
+        for place in places {
+            let pgid = place.load(SeqCst);
+            if pgid > TAKEN && unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                found = true;
+            }
+        }
+        if !found || cfg!(target_os = "linux") {
+            ending.store(ENDED, SeqCst);
+            break;
+        }
+        if end_gives_up(begun, unsafe { libc::time(std::ptr::null_mut()) }) {
+            break;
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut first) {
+            tests::after_first_pass();
+        }
+    }
+}
+
+/// SIGTERM, SIGINT or SIGHUP: stop the groups and end the process as the
+/// signal asked, at once. Only async-signal-safe calls.
 #[cfg(unix)]
 extern "C" fn end_on_signal(signal: libc::c_int) {
-    kill_running_groups();
+    // A yt-dlp that is forked and not yet executed still has this handler,
+    // and the app's list. A signal that comes to it is for it alone.
+    if unsafe { libc::getpid() } == APP_PID.load(std::sync::atomic::Ordering::SeqCst) {
+        stop_groups();
+    }
     unsafe { libc::_exit(128 + signal) }
+}
+
+/// A normal exit of the app. A copy of it that something has forked has
+/// this handler too, and the app's list: its exit is not the app's.
+#[cfg(unix)]
+extern "C" fn end_at_exit() {
+    if unsafe { libc::getpid() } == APP_PID.load(std::sync::atomic::Ordering::SeqCst) {
+        stop_groups();
+    }
 }
 
 /// Stop the queue's yt-dlp process groups when this process ends: on a
 /// normal exit (Quit, the window closing) and on SIGTERM, SIGINT and SIGHUP.
 /// They lead their own groups, so nothing else would stop them, and they
-/// would keep downloading with no app to show it. A crash or a forced quit
-/// (SIGKILL) still leaves them, and so does an end that falls between a
-/// download's `spawn()` and its `track_group` (backlog B-DL-011).
+/// would keep downloading with no app to show it. That holds for a yt-dlp at
+/// any point of its start, however long the start takes, and once an end has
+/// begun none is started (`GroupPlace`). An end that runs neither the exit
+/// handlers nor these three signal handlers still leaves them: a crash, a
+/// forced quit (SIGKILL), any other signal that ends the process.
 pub fn stop_downloads_at_exit() {
     #[cfg(unix)]
     unsafe {
-        libc::atexit(kill_running_groups);
+        // Mapped before a handler can run: an end that found no list would
+        // set no mark for a yt-dlp that is being started just then.
+        let _ = groups();
+        APP_PID.store(libc::getpid(), std::sync::atomic::Ordering::SeqCst);
+        libc::atexit(end_at_exit);
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             libc::signal(signal, end_on_signal as *const () as libc::sighandler_t);
         }
@@ -2410,6 +2701,10 @@ pub fn stop_downloads_at_exit() {
 struct YtDlpChild {
     child: tokio::process::Child,
     group: bool,
+    /// The group's place on the list of [`stop_downloads_at_exit`], until
+    /// yt-dlp is reaped: its pid may be another process's after that.
+    #[cfg(unix)]
+    place: Option<GroupPlace>,
 }
 
 impl YtDlpChild {
@@ -2452,7 +2747,7 @@ impl YtDlpChild {
             } else {
                 wait_for_exit();
             }
-            untrack_group(pgid);
+            self.place = None;
         }
         // shortcut: on Windows a Job Object would do this; until then an
         // ffmpeg outlives Cancel there (not verified anyway, BLK-4).
@@ -4975,126 +5270,1316 @@ exit 1\n",
         }
     }
 
+    // What the tests of the app's end tell their helper processes (this test
+    // binary again): where the stub is, how the app ends, and when.
+    const EXIT_HELPER: &str = "RUSTLOADER_TEST_EXIT_HELPER";
+    const EXIT_HOW: &str = "RUSTLOADER_TEST_EXIT_HOW";
+    const EXIT_WHEN: &str = "RUSTLOADER_TEST_EXIT_WHEN";
+    // The helper's wait is the shorter: when it gives up, the test is most
+    // often still there to say what the helper left.
+    const EXIT_HELPER_WAIT: Duration = Duration::from_secs(60);
+    const EXIT_TEST_WAIT: Duration = Duration::from_secs(90);
+    // How long a yt-dlp that is held before it is executed stays there, and
+    // an exit that hangs: far longer than an end may take.
+    const EXIT_STUCK: Duration = Duration::from_secs(60);
+    // How long what an ended app had started may take to be gone. Nothing in
+    // these tests ends by itself that soon: what is gone by then was stopped.
+    const GONE_WAIT: Duration = Duration::from_secs(15);
+    // A helper's exit codes for "it held" and "it did not". Not 0: that is
+    // also a test binary that found no test by the name it was given.
+    const HELD: i32 = 5;
+    const NOT_HELD: i32 = 4;
+    // Set for a stub's first run, which does nothing (`stub`).
+    const STUB_ONCE: &str = "RUSTLOADER_TEST_STUB_ONCE";
+    // yt-dlp with an ffmpeg under it, for ten minutes. It writes its pid
+    // files into the folder of the name it is started by. `child-pid` is
+    // there, and empty, for a while before its number: a helper that took
+    // the file for the number ended the app before the shell wrote it.
+    const LONG_STUB: &str = "#!/bin/sh\n[ -n \"$RUSTLOADER_TEST_STUB_ONCE\" ] && exit 0\n\
+                             cd \"${0%/*}\" || exit 9\necho $$ > pid\nsleep 600 &\n\
+                             { sleep 0.3; echo $!; } > child-pid\nwait\n";
+    // A yt-dlp that fails at once: started, it ends the download.
+    const FAILING_STUB: &str = "#!/bin/sh\n[ -n \"$RUSTLOADER_TEST_STUB_ONCE\" ] && exit 0\n\
+                                echo $$ > \"${0%/*}/pid\"\nexit 1\n";
+    // A yt-dlp that starts forty processes one after the other, once `go` is
+    // there. It writes its pid when it waits for that, and a line into
+    // `forking` when it has started three. It does not wait for good: it
+    // gives up when the test that would write `go` has long given up.
+    const FORKING_STUB: &str = "#!/bin/sh\n[ -n \"$RUSTLOADER_TEST_STUB_ONCE\" ] && exit 0\n\
+                                cd \"${0%/*}\" || exit 9\necho $$ >> pids\n\
+                                n=0\nlate=$(($(date +%s) + 150))\nuntil [ -e go ]; do\nn=$((n+1))\n\
+                                [ $((n % 100000)) -eq 0 ] && [ $(date +%s) -gt $late ] && exit 8\ndone\n\
+                                i=0\nwhile [ $i -lt 40 ]; do\nsleep 600 &\ni=$((i+1))\n\
+                                [ $i -eq 3 ] && echo >> forking\ndone\nwait\n";
+
+    /// Where the forked yt-dlp of each of the list's first places is held
+    /// before it is executed, by the names below; 0 is nowhere. A helper
+    /// sets it before it starts a download; the fork copies it.
+    #[cfg(unix)]
+    static HOLD: [std::sync::atomic::AtomicU8; 4] =
+        [const { std::sync::atomic::AtomicU8::new(0) }; 4];
+    // Before it puts itself on the list, until the app is gone.
+    const UNLISTED: u8 = 1;
+    // On the list and past its look at the mark, for `EXIT_STUCK`.
+    const UNEXECUTED: u8 = 2;
+    // Before it puts itself on the list, until the app's end has begun.
+    const UNLISTED_TILL_THE_END_BEGINS: u8 = 3;
+    // On the list and before its look at the mark, until the app is gone.
+    const LISTED_UNSEEN: u8 = 4;
+    // Before it puts itself on the list, until the app's end is between its
+    // two steps (`in_end`).
+    const UNLISTED_TILL_MID_END: u8 = 5;
+    /// The pipe a held yt-dlp writes its place's number into, and the one
+    /// `in_end` writes into.
+    #[cfg(unix)]
+    static HOLD_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    #[cfg(unix)]
+    static MID_END_PIPE: [std::sync::atomic::AtomicI32; 2] =
+        [const { std::sync::atomic::AtomicI32::new(-1) }; 2];
+    #[cfg(unix)]
+    static HELPER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    /// Runs in the forked yt-dlp at the three places of
+    /// `GroupPlace::in_child`: before it puts itself on the list (1),
+    /// between that and its look at the mark (2), and after (3). It does
+    /// nothing but where a helper below has set `HOLD`. No lock and no
+    /// allocation, as everything between a fork and an exec; it pauses with
+    /// `poll`, which sigaction(2) does not list as safe in a handler, and
+    /// which the app itself does not call there.
+    #[cfg(unix)]
+    pub(super) fn in_child(at: u8, nth: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let hold = HOLD.get(nth).map_or(0, |hold| hold.load(SeqCst));
+        let held_at = match hold {
+            0 => return,
+            UNEXECUTED => 3,
+            LISTED_UNSEEN => 2,
+            _ => 1,
+        };
+        if at != held_at {
+            return;
+        }
+        let told = [nth as u8];
+        unsafe {
+            libc::write(HOLD_PIPE.load(SeqCst), told.as_ptr().cast(), 1);
+            match hold {
+                UNEXECUTED => {
+                    libc::sleep(EXIT_STUCK.as_secs() as libc::c_uint);
+                }
+                UNLISTED_TILL_MID_END => {
+                    let mut end = libc::pollfd {
+                        fd: MID_END_PIPE[0].load(SeqCst),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    libc::poll(&mut end, 1, EXIT_STUCK.as_millis() as libc::c_int);
+                }
+                _ => {
+                    // Once the app is gone, its end has been through the
+                    // list.
+                    let mut waited = 0;
+                    while waited < EXIT_STUCK.as_millis()
+                        && if hold == UNLISTED_TILL_THE_END_BEGINS {
+                            !app_is_ending()
+                        } else {
+                            libc::getppid() == HELPER_PID.load(SeqCst)
+                        }
+                    {
+                        libc::poll(std::ptr::null_mut(), 0, 2);
+                        waited += 2;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs in the app's end between its two steps: the mark is set, and the
+    /// list not gone through yet. It does nothing but in a helper that holds
+    /// a yt-dlp for this (`UNLISTED_TILL_MID_END`): that yt-dlp goes on now,
+    /// and the end waits until it has put itself on the list, and a moment
+    /// more for its look at the mark. No lock and no allocation: a signal's
+    /// handler comes here. It pauses with `poll`, as `in_child` does.
+    #[cfg(unix)]
+    pub(super) fn in_end() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let pipe = MID_END_PIPE[1].load(SeqCst);
+        let Some(place) = mapped_groups().and_then(|groups| groups.get(1)) else {
+            return;
+        };
+        if pipe < 0 {
+            return;
+        }
+        unsafe {
+            libc::write(pipe, [0u8].as_ptr().cast(), 1);
+            // The place is `TAKEN` until that yt-dlp has written its group
+            // there; it is free once the download has given it back.
+            let mut waited = 0;
+            while place.load(SeqCst) == TAKEN && waited < 2000 {
+                libc::poll(std::ptr::null_mut(), 0, 2);
+                waited += 2;
+            }
+            libc::poll(std::ptr::null_mut(), 0, 100);
+        }
+    }
+
+    /// Set in a helper whose end is to wait after its first pass.
+    #[cfg(unix)]
+    static SLOW_END: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Runs in the app's end after its first pass through the list, when
+    /// that found processes to stop. It does nothing but in a helper that
+    /// has set `SLOW_END`: there the end waits until no place holds a group
+    /// any more, or for 300 ms. The app is still running meanwhile: it sees
+    /// that its yt-dlps have ended, and an app that gave their places back
+    /// then took their groups from the passes that follow. No lock and no
+    /// allocation: a signal's handler comes here. It pauses with `poll`, as
+    /// `in_child` does.
+    #[cfg(unix)]
+    pub(super) fn after_first_pass() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(places) = mapped_groups().filter(|_| SLOW_END.load(SeqCst)) else {
+            return;
+        };
+        let mut waited = 0;
+        while waited < 300 && places[1..].iter().any(|place| place.load(SeqCst) > TAKEN) {
+            unsafe { libc::poll(std::ptr::null_mut(), 0, 2) };
+            waited += 2;
+        }
+    }
+
+    /// In a helper: make `HOLD_PIPE`, and write `held-N` into `dir` when the
+    /// yt-dlp of place N says that it is held.
+    #[cfg(unix)]
+    fn tell_when_held(dir: &Path) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0, "pipe");
+        HOLD_PIPE.store(ends[1], SeqCst);
+        HELPER_PID.store(unsafe { libc::getpid() }, SeqCst);
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let mut nth = 0u8;
+            while unsafe { libc::read(ends[0], std::ptr::from_mut(&mut nth).cast(), 1) } == 1 {
+                std::fs::write(dir.join(format!("held-{nth}")), "").expect("tell the test");
+            }
+        });
+    }
+
+    /// The descriptor of `hold_alive_lock`: the one that a forked yt-dlp
+    /// does not mark close-on-exec (`GroupPlace::in_child`).
+    #[cfg(target_os = "macos")]
+    pub(super) static ALIVE_LOCK: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(-1);
+
+    /// In a helper: take a lock on `dir/alive` that everything the helper
+    /// starts inherits, so that the test can tell when all of it is gone.
+    #[cfg(unix)]
+    fn hold_alive_lock(dir: &Path) {
+        use std::os::fd::IntoRawFd;
+        let alive = std::fs::File::create(dir.join("alive"))
+            .expect("alive")
+            .into_raw_fd();
+        assert_eq!(unsafe { libc::flock(alive, libc::LOCK_EX) }, 0, "lock");
+        // Rust opens files close-on-exec; this one is for the children.
+        assert_eq!(unsafe { libc::fcntl(alive, libc::F_SETFD, 0) }, 0, "keep");
+        #[cfg(target_os = "macos")]
+        ALIVE_LOCK.store(alive, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// In a test: whether the helper and everything it started are gone.
+    /// They all held the helper's lock: flock(2) locks the open file, which
+    /// a fork shares and an exec keeps.
+    #[cfg(unix)]
+    fn all_gone(dir: &Path) -> bool {
+        gone_within(dir, GONE_WAIT)
+    }
+
+    /// `all_gone`, with the time it waits for that.
+    #[cfg(unix)]
+    fn gone_within(dir: &Path, limit: Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        let alive = std::fs::File::open(dir.join("alive")).expect("alive");
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            if unsafe { libc::flock(alive.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The groups on the list.
+    #[cfg(unix)]
+    fn listed() -> Vec<libc::pid_t> {
+        let places = groups().expect("the list")[1..].iter();
+        places
+            .map(|place| place.load(std::sync::atomic::Ordering::SeqCst))
+            .filter(|&pgid| pgid > 1)
+            .collect()
+    }
+
+    /// How many of the list's places are taken, by a group or for one.
+    #[cfg(unix)]
+    fn places_taken() -> usize {
+        let places = groups().expect("the list")[1..].iter();
+        places
+            .filter(|place| place.load(std::sync::atomic::Ordering::SeqCst) != 0)
+            .count()
+    }
+
+    /// The stub yt-dlp with this script: one file next to the test binary,
+    /// written once and left there, and run once to its end before a test
+    /// uses it.
+    ///
+    /// macOS assesses a script when it is first executed (Gatekeeper), for
+    /// about a second, and holds the new process meanwhile. These tests stop
+    /// a yt-dlp sooner than that. With a new stub in every round, each run
+    /// of them left the system dozens of assessments whose process was gone
+    /// and whose file was deleted; once its assessing stopped answering, for
+    /// every program, until the Mac was restarted.
+    #[cfg(unix)]
+    fn stub(script: &str) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        static READY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        script.hash(&mut hasher);
+        let name = format!("rustloader-test-yt-dlp-{:016x}.sh", hasher.finish());
+        let stub = std::env::current_exe().expect("exe").with_file_name(name);
+        // One test at a time: no two first runs at once.
+        let mut ready = READY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ready.contains(&stub) {
+            return stub;
+        }
+        if !stub.exists() {
+            // Whole or not there, for another process of these tests.
+            let new = stub.with_extension(format!("{}.new", std::process::id()));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o755)
+                .open(&new)
+                .and_then(|mut new| new.write_all(script.as_bytes()))
+                .expect("write stub");
+            let _ = std::fs::hard_link(&new, &stub);
+            std::fs::remove_file(&new).expect("stub");
+        }
+        if cfg!(target_os = "macos") {
+            let first = std::process::Command::new(&stub)
+                .env(STUB_ONCE, "1")
+                .status();
+            assert!(
+                first.as_ref().is_ok_and(|status| status.success()),
+                "the stub's first run: {first:?}"
+            );
+        }
+        ready.push(stub.clone());
+        stub
+    }
+
+    /// Put the stub yt-dlp with this script into `dir`, as a link. Started
+    /// by that name, it writes its pid files there.
+    #[cfg(unix)]
+    fn write_stub(dir: &Path, script: &str) {
+        std::os::unix::fs::symlink(stub(script), dir.join("fake-yt-dlp.sh")).expect("link stub");
+    }
+
+    /// A queue's download of the stub in `dir`.
+    #[cfg(unix)]
+    async fn stub_download(dir: PathBuf) -> Result<PathBuf> {
+        let engine = DownloadEngine::default()
+            .with_ytdlp_process_group()
+            .with_ytdlp_program(dir.join("fake-yt-dlp.sh").to_str().expect("utf-8"));
+        let (tx, _rx) = mpsc::channel::<DownloadProgress>(64);
+        engine
+            .download_via_ytdlp(
+                "https://example.com/watch?v=test123",
+                None,
+                &OutputFormat::Best,
+                &dir.join("out.mp4"),
+                tx,
+            )
+            .await
+    }
+
+    /// In a helper: start a download whose yt-dlp is held as `hold` says.
+    /// The list's places are taken in order, so it gets the first free one.
+    #[cfg(unix)]
+    fn start_held(runtime: &tokio::runtime::Runtime, dir: &Path, hold: u8) {
+        HOLD[places_taken()].store(hold, std::sync::atomic::Ordering::SeqCst);
+        runtime.spawn(stub_download(dir.to_path_buf()));
+    }
+
+    /// A runtime for a helper. A held yt-dlp keeps the thread that started
+    /// it, so there are threads for several.
+    #[cfg(unix)]
+    fn helper_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(8)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// This test binary again, to run `test` as a helper that finds `dir`
+    /// in the variable `var`.
+    #[cfg(unix)]
+    fn helper(test: &str, var: &str, dir: &Path) -> std::process::Command {
+        let mut helper = std::process::Command::new(std::env::current_exe().expect("exe"));
+        helper
+            .args(["--exact", &format!("downloader::engine::tests::{test}")])
+            .env(var, dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        helper
+    }
+
     /// The app ending must not leave a download's yt-dlp and ffmpeg running
-    /// with no app to show or stop them. A helper process (this test binary
-    /// again) starts a queue-style download and then ends as the app does.
+    /// with no app to show or stop them. A helper process starts queue-style
+    /// downloads and then ends as the app does (Quit, SIGTERM, SIGINT,
+    /// SIGHUP), with a download in each state an end can find one in:
+    /// running; its yt-dlp forked, on the list, and not executed for a
+    /// minute ("unexecuted"); on the list and not yet past its look at the
+    /// mark ("unseen"); forked and not on the list until the app is gone
+    /// ("unlisted"), or until the end is between its two steps ("mid-end");
+    /// and three of these at once. Then a signal that comes while a normal
+    /// exit hangs.
     #[cfg(unix)]
     #[test]
     fn ending_the_process_stops_its_download_process_groups() {
-        use std::os::unix::fs::PermissionsExt;
-        const HELPER: &str = "RUSTLOADER_TEST_EXIT_HELPER";
-        const HOW: &str = "RUSTLOADER_TEST_EXIT_HOW";
-        // The helper's wait is the shorter: when it gives up, the test is
-        // most often still there to say what the helper left.
-        const HELPER_WAIT: Duration = Duration::from_secs(60);
-        const TEST_WAIT: Duration = Duration::from_secs(90);
-        // Longer than every wait here together: nothing in this test ends
-        // by itself, so what is gone at the end was stopped.
-        const STUB_SECONDS: u64 = 600;
         // The helper's exit code when no signal came for it.
         const ENDED_BY_ITSELF: i32 = 3;
+
+        if let Some(dir) = std::env::var_os(EXIT_HELPER) {
+            let dir = PathBuf::from(dir);
+            let how = std::env::var(EXIT_HOW).expect("how");
+            let when = std::env::var(EXIT_WHEN).expect("when");
+            // An exit that goes no further than this, like one that hangs
+            // in another handler. It runs after the engine's own handler:
+            // the one registered last runs first.
+            extern "C" fn hang() {
+                if let Some(dir) = std::env::var_os(EXIT_HELPER) {
+                    let _ = std::fs::write(PathBuf::from(dir).join("exiting"), "");
+                }
+                std::thread::sleep(EXIT_STUCK);
+            }
+            if how == "sigterm-in-exit" {
+                unsafe { libc::atexit(hang) };
+            }
+            stop_downloads_at_exit();
+            hold_alive_lock(&dir);
+            tell_when_held(&dir);
+            let runtime = helper_runtime();
+            // yt-dlp and its ffmpeg run, and the group is on the list.
+            let running = || {
+                pid_in(&dir.join("child-pid"))?;
+                listed().contains(&pid_in(&dir.join("pid"))?).then_some(())
+            };
+            let held = |nth: usize| dir.join(format!("held-{nth}")).exists().then_some(());
+            match when.as_str() {
+                "running" => {
+                    start_held(&runtime, &dir, 0);
+                    wait_for("a running download", EXIT_HELPER_WAIT, running);
+                }
+                "unexecuted" => {
+                    start_held(&runtime, &dir, UNEXECUTED);
+                    wait_for("a yt-dlp not executed", EXIT_HELPER_WAIT, || held(0));
+                }
+                "unseen" => {
+                    start_held(&runtime, &dir, LISTED_UNSEEN);
+                    wait_for("a yt-dlp listed", EXIT_HELPER_WAIT, || held(0));
+                }
+                "unlisted" => {
+                    start_held(&runtime, &dir, UNLISTED);
+                    wait_for("a yt-dlp not listed", EXIT_HELPER_WAIT, || held(0));
+                }
+                "mid-end" => {
+                    let mut ends = [0; 2];
+                    assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0, "pipe");
+                    for (end, fd) in MID_END_PIPE.iter().zip(ends) {
+                        end.store(fd, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    start_held(&runtime, &dir, UNLISTED_TILL_MID_END);
+                    wait_for("a yt-dlp not listed", EXIT_HELPER_WAIT, || held(0));
+                }
+                "several" => {
+                    start_held(&runtime, &dir, 0);
+                    wait_for("a running download", EXIT_HELPER_WAIT, running);
+                    start_held(&runtime, &dir, UNEXECUTED);
+                    wait_for("a yt-dlp not executed", EXIT_HELPER_WAIT, || held(1));
+                    start_held(&runtime, &dir, UNLISTED);
+                    wait_for("a yt-dlp not listed", EXIT_HELPER_WAIT, || held(2));
+                }
+                other => panic!("when: {other}"),
+            }
+            // With how many groups the list has: the test checks that each
+            // yt-dlp was held where this round wants it.
+            std::fs::write(dir.join("ready"), listed().len().to_string()).expect("tell the test");
+            if how == "exit" || how == "sigterm-in-exit" {
+                // What Quit and a closed window come to.
+                std::process::exit(0);
+            }
+            // A signal ends this process; a test that died does not leave
+            // it behind for good.
+            std::thread::sleep(EXIT_TEST_WAIT);
+            std::process::exit(ENDED_BY_ITSELF);
+        }
+
+        let round = |how: &str, when: &str| -> Result<(), String> {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_stub(tmp.path(), LONG_STUB);
+            let mut helper = helper(
+                "ending_the_process_stops_its_download_process_groups",
+                EXIT_HELPER,
+                tmp.path(),
+            )
+            .env(EXIT_HOW, how)
+            .env(EXIT_WHEN, when)
+            .spawn()
+            .expect("helper");
+            let ready = tmp.path().join("ready");
+            wait_for("the helper's downloads", EXIT_TEST_WAIT, || {
+                (ready.exists() || helper.try_wait().expect("helper").is_some()).then_some(())
+            });
+            if !ready.exists() {
+                let status = helper.wait().expect("helper ended");
+                return Err(format!(
+                    "the helper ended before its downloads were there ({status})"
+                ));
+            }
+            let asked = std::time::Instant::now();
+            if how == "sigterm-in-exit" {
+                // The helper's exit has stopped the groups and hangs.
+                let exiting = tmp.path().join("exiting");
+                wait_for("the helper's exit", EXIT_TEST_WAIT, || {
+                    (exiting.exists() || helper.try_wait().expect("helper").is_some()).then_some(())
+                });
+            }
+            let signal = match how {
+                "sigterm" | "sigterm-in-exit" => Some(libc::SIGTERM),
+                "sigint" => Some(libc::SIGINT),
+                "sighup" => Some(libc::SIGHUP),
+                _ => None,
+            };
+            // Not for a helper that has been waited for: its pid may be
+            // another process's.
+            if let (Some(signal), None) = (signal, helper.try_wait().expect("helper")) {
+                unsafe { libc::kill(helper.id() as libc::pid_t, signal) };
+            }
+            let status = helper.wait().expect("helper ended");
+            // The end that was asked for, and no other: one the helper came
+            // to by itself stops the downloads as well, and says nothing
+            // about the signal.
+            let asked_for = signal.map_or(0, |signal| 128 + signal);
+            if status.code() != Some(asked_for) {
+                return Err(format!(
+                    "the helper ended with {status}, not with {asked_for}"
+                ));
+            }
+            // No end waits for a download: not for one whose yt-dlp is not
+            // executed for a minute, nor behind an exit that hangs.
+            if asked.elapsed() >= EXIT_STUCK / 2 {
+                return Err(format!("the end took {:?}", asked.elapsed()));
+            }
+            if !all_gone(tmp.path()) {
+                return Err(format!(
+                    "something a download had started outlived the app; \
+                     the pids of yt-dlp and its ffmpeg: {:?}",
+                    ["pid", "child-pid"].map(|file| pid_in(&tmp.path().join(file)))
+                ));
+            }
+            // A yt-dlp that was held is never executed: the end stops it
+            // where it is, or it ends itself when it goes on. Executed, the
+            // stub would have written its pid.
+            if !matches!(when, "running" | "several") && tmp.path().join("pid").exists() {
+                return Err(
+                    "yt-dlp was executed: it was not held, or it went on after the end had begun"
+                        .into(),
+                );
+            }
+            // A yt-dlp that is forked and not executed is on the list in
+            // some of these states and not yet in the others.
+            let on_list = std::fs::read_to_string(&ready).expect("ready");
+            let expected = match when {
+                "unlisted" | "mid-end" => "0",
+                "several" => "2",
+                _ => "1",
+            };
+            if on_list != expected {
+                return Err(format!(
+                    "{on_list} groups were on the list when the end came, not {expected}"
+                ));
+            }
+            Ok(())
+        };
+        let mut rounds = Vec::new();
+        for when in [
+            "running",
+            "unexecuted",
+            "unseen",
+            "unlisted",
+            "mid-end",
+            "several",
+        ] {
+            for how in ["exit", "sigterm", "sigint", "sighup"] {
+                rounds.push((how, when));
+            }
+        }
+        rounds.extend([
+            ("sigterm-in-exit", "unexecuted"),
+            ("sigterm-in-exit", "unlisted"),
+        ]);
+        let failed: Vec<String> = rounds
+            .into_iter()
+            .filter_map(|(how, when)| Some(format!("{how}, {when}: {}", round(how, when).err()?)))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// Several downloads start at once and a signal comes while they do:
+    /// whatever each had got to, none is left. No yt-dlp is held anywhere
+    /// here; from one run to the next the signal comes a little later.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_while_downloads_start_leaves_none_running() {
+        const HELPER: &str = "RUSTLOADER_TEST_BURST_HELPER";
 
         if let Some(dir) = std::env::var_os(HELPER) {
             let dir = PathBuf::from(dir);
             stop_downloads_at_exit();
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            let engine = DownloadEngine::default()
-                .with_ytdlp_process_group()
-                .with_ytdlp_program(dir.join("fake-yt-dlp.sh").to_str().expect("utf-8"));
-            let output = dir.join("out.mp4");
-            let (tx, _rx) = mpsc::channel::<DownloadProgress>(64);
-            runtime.spawn(async move {
-                let _ = engine
-                    .download_via_ytdlp(
-                        "https://example.com/watch?v=test123",
-                        None,
-                        &OutputFormat::Best,
-                        &output,
-                        tx,
-                    )
-                    .await;
-            });
-            // The download an ending app has to stop: yt-dlp and its ffmpeg
-            // run, and the engine has the group on its list.
-            wait_for("a running download", HELPER_WAIT, || {
-                let ytdlp = pid_in(&dir.join("pid"))?;
-                pid_in(&dir.join("child-pid"))?;
-                RUNNING_GROUPS
-                    .iter()
-                    .any(|slot| slot.load(std::sync::atomic::Ordering::SeqCst) == ytdlp)
-                    .then_some(())
-            });
-            std::fs::write(dir.join("running"), "").expect("tell the test");
-            if std::env::var(HOW).as_deref() == Ok("exit") {
-                // What Quit and a closed window come to.
-                std::process::exit(0);
+            hold_alive_lock(&dir);
+            let runtime = helper_runtime();
+            std::fs::write(dir.join("ready"), "").expect("tell the test");
+            for _ in 0..8 {
+                runtime.spawn(stub_download(dir.clone()));
             }
-            // The test's SIGTERM ends this process; a test that died does
-            // not leave it behind for good.
-            std::thread::sleep(TEST_WAIT);
-            std::process::exit(ENDED_BY_ITSELF);
+            std::thread::sleep(EXIT_TEST_WAIT);
+            std::process::exit(NOT_HELD);
         }
 
-        for how in ["exit", "sigterm"] {
+        let mut failed = Vec::new();
+        for late_ms in [0, 1, 2, 5, 10, 20, 50, 100, 200] {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let stub = tmp.path().join("fake-yt-dlp.sh");
-            // yt-dlp with an ffmpeg under it. `child-pid` is there, and
-            // empty, for a while before its number: a helper that took the
-            // file for the number ended the app before the shell wrote it.
-            std::fs::write(
-                &stub,
-                format!(
-                    "#!/bin/sh\necho $$ > {dir}/pid\nsleep {STUB_SECONDS} &\n\
-                     {{ sleep 0.3; echo $!; }} > {dir}/child-pid\nwait\n",
-                    dir = tmp.path().display()
-                ),
+            write_stub(tmp.path(), LONG_STUB);
+            let mut helper = helper(
+                "a_signal_while_downloads_start_leaves_none_running",
+                HELPER,
+                tmp.path(),
             )
-            .expect("write stub");
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod stub");
-
-            let mut helper = std::process::Command::new(std::env::current_exe().expect("exe"))
-                .args([
-                    "--exact",
-                    "downloader::engine::tests::ending_the_process_stops_its_download_process_groups",
-                ])
-                .env(HELPER, tmp.path())
-                .env(HOW, how)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("helper");
-            let running = tmp.path().join("running");
-            wait_for("the helper's download", TEST_WAIT, || {
-                (running.exists() || helper.try_wait().expect("helper").is_some()).then_some(())
+            .spawn()
+            .expect("helper");
+            let ready = tmp.path().join("ready");
+            wait_for("the helper", EXIT_TEST_WAIT, || {
+                (ready.exists() || helper.try_wait().expect("helper").is_some()).then_some(())
             });
-            let pids = ["pid", "child-pid"].map(|file| pid_in(&tmp.path().join(file)));
-            let (true, [Some(ytdlp), Some(ffmpeg)]) = (running.exists(), pids) else {
-                panic!("the helper ended before its download ran ({how}); its pids: {pids:?}");
-            };
-            if how == "sigterm" {
+            // Not a wait for anything: where in the eight starts the signal
+            // falls.
+            std::thread::sleep(Duration::from_millis(late_ms));
+            // Not for a helper that has been waited for: its pid may be
+            // another process's.
+            if helper.try_wait().expect("helper").is_none() {
                 unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGTERM) };
             }
             let status = helper.wait().expect("helper ended");
-            // An end nobody asked for stops the download as well: it says
-            // nothing about the signal.
-            assert_ne!(
-                status.code(),
-                Some(ENDED_BY_ITSELF),
-                "the helper ended by itself ({how})"
-            );
+            if status.code() != Some(128 + libc::SIGTERM) {
+                failed.push(format!("{late_ms} ms: the helper ended with {status}"));
+            } else if !all_gone(tmp.path()) {
+                failed.push(format!("{late_ms} ms: something outlived the app"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
 
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            for (name, pid) in [("yt-dlp", ytdlp), ("ffmpeg", ffmpeg)] {
-                while unsafe { libc::kill(pid, 0) } == 0 {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "{name} ({pid}) outlived the app ({how})"
-                    );
-                    std::thread::sleep(Duration::from_millis(20));
+    /// yt-dlp starts processes of its own, ffmpeg for one, and the app may
+    /// end just as it does. Four yt-dlps here are each in the middle of
+    /// forty forks when the app ends, in each of its ways. One kill of a
+    /// group does not reach a process that is being forked at that instant
+    /// (macOS): it lived on, with the yt-dlp that forked it gone. Each end
+    /// comes twice. Once as the app has it, its passes one after the other
+    /// with no pause, while the yt-dlps it has stopped are still coming out
+    /// of their forks. And once slowly: it waits after its first pass, for
+    /// the app to see that its yt-dlps have ended, and their groups must
+    /// still be on the list then.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_ytdlp_forks_as_the_app_ends_is_stopped_too() {
+        const HELPER: &str = "RUSTLOADER_TEST_FORKING_HELPER";
+        const SLOWLY: &str = "RUSTLOADER_TEST_FORKING_SLOWLY";
+        const STUBS: usize = 4;
+        fn lines(file: &Path) -> usize {
+            std::fs::read(file).map_or(0, |said| said.iter().filter(|&&b| b == b'\n').count())
+        }
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            stop_downloads_at_exit();
+            hold_alive_lock(&dir);
+            SLOW_END.store(
+                std::env::var_os(SLOWLY).is_some(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            let runtime = helper_runtime();
+            for _ in 0..STUBS {
+                runtime.spawn(stub_download(dir.clone()));
+            }
+            wait_for("the yt-dlps", EXIT_HELPER_WAIT, || {
+                (lines(&dir.join("pids")) == STUBS).then_some(())
+            });
+            std::fs::write(dir.join("go"), "").expect("go");
+            if std::env::var(EXIT_HOW).expect("how") == "exit" {
+                // No pause between two looks: the forking is over sooner
+                // than `wait_for` looks again.
+                let deadline = std::time::Instant::now() + EXIT_HELPER_WAIT;
+                while lines(&dir.join("forking")) < STUBS {
+                    assert!(std::time::Instant::now() < deadline, "no yt-dlp forks");
+                }
+                std::process::exit(0);
+            }
+            std::thread::sleep(EXIT_TEST_WAIT);
+            std::process::exit(NOT_HELD);
+        }
+
+        let mut failed = Vec::new();
+        let ends = [
+            ("exit", None),
+            ("sigterm", Some(libc::SIGTERM)),
+            ("sigint", Some(libc::SIGINT)),
+            ("sighup", Some(libc::SIGHUP)),
+        ];
+        for (slowly, (how, signal)) in [false, true]
+            .into_iter()
+            .flat_map(|slowly| ends.map(|end| (slowly, end)))
+        {
+            let name = if slowly {
+                format!("{how}, slowly")
+            } else {
+                how.to_string()
+            };
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_stub(tmp.path(), FORKING_STUB);
+            let mut helper = helper(
+                "what_a_ytdlp_forks_as_the_app_ends_is_stopped_too",
+                HELPER,
+                tmp.path(),
+            );
+            helper.env(EXIT_HOW, how);
+            if slowly {
+                helper.env(SLOWLY, "1");
+            }
+            let mut helper = helper.spawn().expect("helper");
+            // An exit's helper looks by itself, and does not exit otherwise.
+            let mut forking = true;
+            if let Some(signal) = signal {
+                // No pause here either.
+                let deadline = std::time::Instant::now() + EXIT_TEST_WAIT;
+                let mut ended = false;
+                while lines(&tmp.path().join("forking")) < STUBS
+                    && !ended
+                    && std::time::Instant::now() < deadline
+                {
+                    ended = helper.try_wait().expect("helper").is_some();
+                }
+                forking = lines(&tmp.path().join("forking")) >= STUBS;
+                // Not for a helper that has been waited for: its pid may be
+                // another process's.
+                if helper.try_wait().expect("helper").is_none() {
+                    unsafe { libc::kill(helper.id() as libc::pid_t, signal) };
+                }
+            }
+            let status = helper.wait().expect("helper ended");
+            let asked_for = signal.map_or(0, |signal| 128 + signal);
+            let failed_before = failed.len();
+            if status.code() != Some(asked_for) {
+                failed.push(format!(
+                    "{name}: the helper ended with {status}, not with {asked_for}"
+                ));
+            } else if !forking {
+                // An end that came to yt-dlps at rest says nothing here.
+                failed.push(format!(
+                    "{name}: the yt-dlps were not forking when the end came"
+                ));
+            } else if !all_gone(tmp.path()) {
+                failed.push(format!(
+                    "{name}: something a yt-dlp had forked outlived the app"
+                ));
+            }
+            if failed.len() > failed_before {
+                // Not left there for ten minutes.
+                let pids = std::fs::read_to_string(tmp.path().join("pids")).unwrap_or_default();
+                for group in pids
+                    .lines()
+                    .filter_map(|pid| pid.parse::<libc::pid_t>().ok())
+                {
+                    for _ in 0..1000 {
+                        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
             }
         }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// Once the app is ending, no yt-dlp is started: the end has been
+    /// through its list and would not find it. That holds for an end that
+    /// began before the download came to start its yt-dlp, and for one that
+    /// began while the yt-dlp was forked and not yet on the list. The
+    /// download does not fail either time. A failure would go into the
+    /// queue's history, where a download the app was closed on belongs as
+    /// one to resume.
+    #[cfg(unix)]
+    #[test]
+    fn no_ytdlp_is_started_once_the_app_is_ending() {
+        const HELPER: &str = "RUSTLOADER_TEST_LATE_START_HELPER";
+        const WHEN: &str = "RUSTLOADER_TEST_LATE_START_WHEN";
+
+        // The list and its mark are the whole process's, so a process of
+        // its own.
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            stop_downloads_at_exit();
+            hold_alive_lock(&dir);
+            tell_when_held(&dir);
+            let runtime = helper_runtime();
+            let download = if std::env::var(WHEN).expect("when") == "before" {
+                // What a normal exit does first.
+                end_at_exit();
+                runtime.spawn(stub_download(dir.clone()))
+            } else {
+                HOLD[0].store(
+                    UNLISTED_TILL_THE_END_BEGINS,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                let download = runtime.spawn(stub_download(dir.clone()));
+                wait_for("a yt-dlp not listed", EXIT_HELPER_WAIT, || {
+                    dir.join("held-0").exists().then_some(())
+                });
+                end_at_exit();
+                download
+            };
+            // The start has come to its end when its place is free again.
+            wait_for("the place given back", EXIT_HELPER_WAIT, || {
+                (places_taken() == 0).then_some(())
+            });
+            let ended = runtime.block_on(async { timeout(Duration::from_secs(3), download).await });
+            let held = ended.is_err() && !dir.join("pid").exists();
+            // Not `exit`: its handler would stop what this left running.
+            unsafe { libc::_exit(if held { HELD } else { NOT_HELD }) };
+        }
+
+        for when in ["before", "during"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_stub(tmp.path(), FAILING_STUB);
+            let status = helper(
+                "no_ytdlp_is_started_once_the_app_is_ending",
+                HELPER,
+                tmp.path(),
+            )
+            .env(WHEN, when)
+            .status()
+            .expect("helper");
+            assert_eq!(
+                status.code(),
+                Some(HELD),
+                "a download started or ended while the app was ending ({when} the start)"
+            );
+            assert!(
+                all_gone(tmp.path()) && !tmp.path().join("pid").exists(),
+                "a yt-dlp was started, or still being started, after the end ({when} the start)"
+            );
+        }
+    }
+
+    /// The end stops a download's yt-dlp while the app is still running, for
+    /// some milliseconds at least. The download does not fail meanwhile: a
+    /// failure would go into the queue's history, as in
+    /// `no_ytdlp_is_started_once_the_app_is_ending`.
+    #[cfg(unix)]
+    #[test]
+    fn a_download_the_end_has_stopped_does_not_fail() {
+        const HELPER: &str = "RUSTLOADER_TEST_STOPPED_HELPER";
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            stop_downloads_at_exit();
+            hold_alive_lock(&dir);
+            let runtime = helper_runtime();
+            let download = runtime.spawn(stub_download(dir.clone()));
+            wait_for("a running download", EXIT_HELPER_WAIT, || {
+                pid_in(&dir.join("child-pid"))?;
+                listed().contains(&pid_in(&dir.join("pid"))?).then_some(())
+            });
+            // What a normal exit does first.
+            end_at_exit();
+            let ended = runtime.block_on(async { timeout(Duration::from_secs(3), download).await });
+            // Not `exit`: this says what the download did, not the end.
+            unsafe { libc::_exit(if ended.is_err() { HELD } else { NOT_HELD }) };
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), LONG_STUB);
+        let status = helper(
+            "a_download_the_end_has_stopped_does_not_fail",
+            HELPER,
+            tmp.path(),
+        )
+        .status()
+        .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "a download whose yt-dlp the app's end had stopped came to an end, as a failed one does"
+        );
+        assert!(all_gone(tmp.path()), "the end left the yt-dlp running");
+    }
+
+    /// A place that holds a group is given back when its download is done
+    /// with it, and not while the app is ending: the end goes through the
+    /// list more than once, and what that group's yt-dlp was forking when
+    /// the end stopped it is still to stop.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_stays_on_the_list_of_an_app_that_is_ending() {
+        const HELPER: &str = "RUSTLOADER_TEST_KEPT_PLACE_HELPER";
+        // No process has this pid, so no group this id: nothing is stopped.
+        const NOBODY: libc::pid_t = libc::pid_t::MAX;
+
+        // The list and its mark are the whole process's, so a process of
+        // its own.
+        if std::env::var_os(HELPER).is_some() {
+            let on_the_list_after = |ending: bool| {
+                let mut place = GroupPlace::take().expect("a place");
+                place.adopted = true;
+                place
+                    .place
+                    .store(NOBODY, std::sync::atomic::Ordering::SeqCst);
+                if ending {
+                    stop_groups();
+                }
+                drop(place);
+                listed()
+            };
+            let given_back = on_the_list_after(false).is_empty();
+            let kept = on_the_list_after(true) == [NOBODY];
+            unsafe { libc::_exit(if given_back && kept { HELD } else { NOT_HELD }) };
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let status = helper(
+            "a_group_stays_on_the_list_of_an_app_that_is_ending",
+            HELPER,
+            tmp.path(),
+        )
+        .status()
+        .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "a place was not given back by a running app, or was by an ending one"
+        );
+    }
+
+    /// An end that has found nobody left on its list goes through it no
+    /// second time. A signal may come long after that end, while the exit
+    /// hangs somewhere else, and an id the list still holds may be another
+    /// group's by then: here it is the group of a process that is no
+    /// download's.
+    #[cfg(unix)]
+    #[test]
+    fn an_end_that_left_nobody_goes_through_its_list_once() {
+        const HELPER: &str = "RUSTLOADER_TEST_ENDED_HELPER";
+
+        // The list and its mark are the whole process's, so a process of
+        // its own.
+        if std::env::var_os(HELPER).is_some() {
+            use std::os::unix::process::CommandExt;
+            stop_downloads_at_exit();
+            let mut other = std::process::Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .expect("sleep");
+            let mut place = GroupPlace::take().expect("a place");
+            place.adopted = true;
+            // What a normal exit does first: nobody is on the list.
+            end_at_exit();
+            place.place.store(
+                other.id() as libc::pid_t,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            // What a signal's handler does, after that exit.
+            stop_groups();
+            // A killed process is gone within milliseconds.
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            let mut spared = true;
+            while spared && std::time::Instant::now() < deadline {
+                spared = other.try_wait().expect("sleep").is_none();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = other.kill();
+            let _ = other.wait();
+            unsafe { libc::_exit(if spared { HELD } else { NOT_HELD }) };
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let status = helper(
+            "an_end_that_left_nobody_goes_through_its_list_once",
+            HELPER,
+            tmp.path(),
+        )
+        .status()
+        .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "a second end stopped a group by an id the first one had left on the list"
+        );
+    }
+
+    /// Something in the app may fork a copy of it that comes to a normal
+    /// exit. The copy has the app's exit handler, and the app's list and
+    /// mark, which are shared memory: its exit is not an end of the app, and
+    /// stops none of the app's downloads.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_of_a_forked_copy_is_no_end_of_the_app() {
+        const HELPER: &str = "RUSTLOADER_TEST_FORKED_COPY_HELPER";
+
+        if std::env::var_os(HELPER).is_some() {
+            stop_downloads_at_exit();
+            let copy = unsafe { libc::fork() };
+            if copy == 0 {
+                // What a normal exit does first, and nothing else of it:
+                // the copy has one thread of the helper's.
+                end_at_exit();
+                unsafe { libc::_exit(0) };
+            }
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(copy, &mut status, 0) } == copy;
+            unsafe {
+                libc::_exit(if waited && !app_is_ending() {
+                    HELD
+                } else {
+                    NOT_HELD
+                })
+            };
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let status = helper(
+            "the_exit_of_a_forked_copy_is_no_end_of_the_app",
+            HELPER,
+            tmp.path(),
+        )
+        .status()
+        .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "the exit of a forked copy marked the app as ending"
+        );
+    }
+
+    /// The end goes through its list with no pause for as long as a group
+    /// has a process left, so it has to give up by itself: a process that
+    /// cannot die would keep the app from ending.
+    #[cfg(unix)]
+    #[test]
+    fn an_end_gives_up_after_its_seconds() {
+        assert!(!end_gives_up(100, 100));
+        assert!(!end_gives_up(100, 100 + GROUP_SECONDS - 1));
+        assert!(end_gives_up(100, 100 + GROUP_SECONDS));
+        // The clock was set back meanwhile.
+        assert!(end_gives_up(100, 99));
+    }
+
+    /// With every place on the list taken, a download is refused before its
+    /// yt-dlp is started: the app's end would not find that yt-dlp. With the
+    /// places free again, the same download starts its yt-dlp.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_group_list_refuses_a_download() {
+        const HELPER: &str = "RUSTLOADER_TEST_FULL_LIST_HELPER";
+
+        // The list is the whole process's, so a process of its own.
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            let runtime = helper_runtime();
+            let all: Vec<GroupPlace> = std::iter::from_fn(GroupPlace::take).collect();
+            assert_eq!(all.len(), GROUP_PLACES, "every place");
+            let refused = runtime
+                .block_on(stub_download(dir.clone()))
+                .is_err_and(|error| error.to_string().contains("no place left"))
+                && !dir.join("pid").exists();
+            drop(all);
+            let _ = runtime.block_on(stub_download(dir.clone()));
+            let started = dir.join("pid").exists();
+            std::process::exit(if refused && started { HELD } else { NOT_HELD });
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), FAILING_STUB);
+        let status = helper("a_full_group_list_refuses_a_download", HELPER, tmp.path())
+            .status()
+            .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "a yt-dlp was started with no place on the list, or none with every place free"
+        );
+    }
+
+    /// A yt-dlp that could not be executed leaves its place free. It was
+    /// forked, and had put itself on the list, before that was known.
+    #[cfg(unix)]
+    #[test]
+    fn a_ytdlp_that_cannot_be_executed_frees_its_place() {
+        const HELPER: &str = "RUSTLOADER_TEST_NO_PROGRAM_HELPER";
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            // No stub in `dir`: there is nothing to execute.
+            let failed = helper_runtime()
+                .block_on(stub_download(PathBuf::from(dir)))
+                .is_err();
+            std::process::exit(if failed && places_taken() == 0 {
+                HELD
+            } else {
+                NOT_HELD
+            });
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let status = helper(
+            "a_ytdlp_that_cannot_be_executed_frees_its_place",
+            HELPER,
+            tmp.path(),
+        )
+        .status()
+        .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "the download ran, or its place stayed taken"
+        );
+    }
+
+    /// On macOS std makes a pipe and marks its ends close-on-exec in a call
+    /// after that. A yt-dlp forked in between has the ends, and would keep
+    /// them for as long as it runs. The start they belong to waits for the
+    /// last write end to be closed: with a `pre_exec`, `spawn()` reads such
+    /// a pipe to learn whether the new process was executed. So a forked
+    /// yt-dlp marks what it was left with. Here the pipe is the helper's
+    /// own, made as std's is between its two calls, and the helper waits
+    /// for its end, for which `spawn()` reads.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ytdlp_keeps_no_pipe_of_another_start() {
+        const HELPER: &str = "RUSTLOADER_TEST_STRAY_PIPE_HELPER";
+
+        // A process of its own: no other test starts a process in it, which
+        // would have the pipe as well.
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            // The helper's exit stops the stub.
+            stop_downloads_at_exit();
+            let runtime = helper_runtime();
+            let mut ends = [0; 2];
+            assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0, "pipe");
+            runtime.spawn(stub_download(dir.clone()));
+            // Forked with the pipe there, and executed.
+            wait_for("a running download", EXIT_HELPER_WAIT, || {
+                pid_in(&dir.join("pid"))
+            });
+            unsafe { libc::close(ends[1]) };
+            let mut read_end = libc::pollfd {
+                fd: ends[0],
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let closed = unsafe { libc::poll(&mut read_end, 1, 5_000) } == 1;
+            std::process::exit(if closed { HELD } else { NOT_HELD });
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), LONG_STUB);
+        let status = helper("a_ytdlp_keeps_no_pipe_of_another_start", HELPER, tmp.path())
+            .status()
+            .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "a running yt-dlp kept the write end of a pipe that was not its own"
+        );
+    }
+
+    /// The tests here tell by `all_gone` that an app that ended left
+    /// nothing. It must see a yt-dlp that runs, and what that has started: on
+    /// macOS a forked yt-dlp marks its descriptors close-on-exec, and would
+    /// give up the helper's lock with them. Here a helper leaves with no end
+    /// of the app, and its download stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_ytdlp_that_was_left_running_is_seen() {
+        const HELPER: &str = "RUSTLOADER_TEST_LEFT_RUNNING_HELPER";
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            hold_alive_lock(&dir);
+            let runtime = helper_runtime();
+            runtime.spawn(stub_download(dir.clone()));
+            // The stub forks nothing more once this is written.
+            wait_for("a running download", EXIT_HELPER_WAIT, || {
+                pid_in(&dir.join("child-pid"))
+            });
+            // Not an exit: nothing stops the download.
+            unsafe { libc::_exit(HELD) };
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), LONG_STUB);
+        let status = helper("a_ytdlp_that_was_left_running_is_seen", HELPER, tmp.path())
+            .status()
+            .expect("helper");
+        let stub = pid_in(&tmp.path().join("pid"));
+        let seen = stub.is_some() && !gone_within(tmp.path(), Duration::ZERO);
+        // The stub leads its group.
+        if let Some(stub) = stub {
+            unsafe { libc::kill(-stub, libc::SIGKILL) };
+        }
+        assert_eq!(status.code(), Some(HELD), "the helper started no download");
+        assert!(seen, "a yt-dlp that runs was taken for gone");
+        assert!(all_gone(tmp.path()), "the stub was not stopped");
+    }
+
+    /// tokio starts yt-dlp and then sets up its pipes, and that second step
+    /// can fail with yt-dlp running. Such a yt-dlp is stopped, with what it
+    /// started, and its place is free. Here the runtime has no I/O driver,
+    /// and tokio panics at that step.
+    #[cfg(unix)]
+    #[test]
+    fn a_ytdlp_that_tokio_could_not_take_is_stopped() {
+        const HELPER: &str = "RUSTLOADER_TEST_NOT_TAKEN_HELPER";
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            // The size of the largest child this process has waited for: 0
+            // until it has waited for one.
+            fn waited_for() -> libc::c_long {
+                let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+                unsafe {
+                    libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr());
+                    usage.assume_init().ru_maxrss
+                }
+            }
+            let dir = PathBuf::from(dir);
+            hold_alive_lock(&dir);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            let none_before = waited_for() == 0;
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(stub_download(dir.clone()))
+            }));
+            // A yt-dlp was there to stop, and was waited for: a tokio that
+            // failed before it started one would leave nothing to check.
+            let stopped_one = none_before && waited_for() > 0;
+            // tokio's own words: it is its step that failed, after the start.
+            let after_the_start = ended.is_err_and(|panic| {
+                let said = panic.downcast_ref::<&str>().copied();
+                said.or(panic.downcast_ref::<String>().map(String::as_str))
+                    .is_some_and(|said| said.contains("IO is disabled"))
+            });
+            std::process::exit(if after_the_start && stopped_one && places_taken() == 0 {
+                HELD
+            } else {
+                NOT_HELD
+            });
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), LONG_STUB);
+        let status = helper(
+            "a_ytdlp_that_tokio_could_not_take_is_stopped",
+            HELPER,
+            tmp.path(),
+        )
+        .status()
+        .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "the start did not fail in tokio's second step, or no yt-dlp was there to stop, \
+             or the place stayed taken"
+        );
+        assert!(
+            all_gone(tmp.path()),
+            "the yt-dlp tokio could not take was left running"
+        );
+    }
+
+    /// A yt-dlp that is forked and not yet executed still has the app's
+    /// signal handlers. A signal that comes to it ends it alone: the app's
+    /// other downloads run on, and the app does not take itself for ending.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_for_a_ytdlp_not_yet_executed_ends_only_it() {
+        const HELPER: &str = "RUSTLOADER_TEST_CHILD_SIGNAL_HELPER";
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            stop_downloads_at_exit();
+            hold_alive_lock(&dir);
+            tell_when_held(&dir);
+            let runtime = helper_runtime();
+            start_held(&runtime, &dir, 0);
+            let first = wait_for("a running download", EXIT_HELPER_WAIT, || {
+                pid_in(&dir.join("child-pid"))?;
+                pid_in(&dir.join("pid")).filter(|first| listed().contains(first))
+            });
+            start_held(&runtime, &dir, UNEXECUTED);
+            wait_for("a yt-dlp not executed", EXIT_HELPER_WAIT, || {
+                dir.join("held-1").exists().then_some(())
+            });
+            let listed_now = listed();
+            let second = *listed_now
+                .iter()
+                .find(|&&pgid| pgid != first)
+                .expect("the second, on the list");
+            unsafe { libc::kill(second, libc::SIGTERM) };
+            wait_for("the second's end", EXIT_HELPER_WAIT, || {
+                (!listed().contains(&second)).then_some(())
+            });
+            let only_it =
+                !app_is_ending() && listed() == [first] && unsafe { libc::kill(first, 0) } == 0;
+            // The exit stops the first.
+            std::process::exit(if only_it { HELD } else { NOT_HELD });
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), LONG_STUB);
+        let status = helper(
+            "a_signal_for_a_ytdlp_not_yet_executed_ends_only_it",
+            HELPER,
+            tmp.path(),
+        )
+        .status()
+        .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "the signal ended more than the yt-dlp it came to"
+        );
+        assert!(all_gone(tmp.path()), "something outlived the helper");
     }
 
     /// The CLI's engine (the default) leaves yt-dlp in the caller's process

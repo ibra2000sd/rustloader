@@ -192,3 +192,11 @@ jobs:
       - name: 'Smoke: links and files from macOS'
         if: runner.os == 'macOS'
         run: tools/local-ci/check-open-handler.sh target/release/rustloader
+
+      # Ended while a download through yt-dlp runs (asked to quit, SIGTERM,
+      # SIGINT, SIGHUP), the app leaves none of that download's processes
+      # running (B-DL-011). The release workflow repeats it on the packaged
+      # app (check-bundle.sh).
+      - name: 'Smoke: ending the app stops its downloads'
+        if: runner.os == 'macOS'
+        run: tools/local-ci/check-quit.sh target/release/rustloader
