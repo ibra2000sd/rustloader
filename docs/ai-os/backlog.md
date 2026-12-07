@@ -1110,6 +1110,21 @@ Measured on the way (macOS 13.7.8, xnu-8796.141.3, 2026-12-06 and -07):
   binary, run once to their end before use: 3 assessments on the first run,
   none failed. Held that long, no stub ever came to fork, which is how the
   tests had hidden the missed fork.
+- A test of the queue had a race of its own, and lost it in CI on this
+  branch. In `two_downloads_with_one_name_never_share_files` each of two
+  stub yt-dlps waited until both had a `.part`, looking every 0.1 s. One
+  that saw two went on and took its `.part` away within milliseconds; the
+  other, between two looks, then waited its hundred rounds alone: about
+  11 s on CI's Linux runner, 12 s on the Intel Mac here, 15 to 21 s on
+  CI's macOS runners, where the test allows a task 20 s. Runs of `main`
+  show the long wait too (about 15 s on Apple Silicon for `0d78b90`): two
+  of the seven runs kept from that runner before this change. Since the
+  fourth commit here, which starts yt-dlp by fork and exec, it came in four
+  of that runner's five runs, and one of the four failed ("task task-a
+  never finished"); whether the change makes it come more often was not
+  measured. Here: 1 run in 20 before, none in 60 after. A stub now keeps
+  its `.part` until the other has seen two as well. With the queue set to
+  one download at a time the test still fails.
 
 Tests: `ending_the_process_stops_its_download_process_groups` (a download
 running, forked and not executed, listed and not yet past its look at the
