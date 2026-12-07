@@ -1032,19 +1032,23 @@ Fixed (2026-12-07, `src/downloader/engine.rs`). The yt-dlp lists itself.
   (`GroupPlace`).
 - The forked yt-dlp, before it is executed (`pre_exec`), makes its group,
   writes it into its place, and then looks at the mark. With the mark set it
-  gives the place back and is never executed.
+  takes its group out of its place again and is never executed; the download
+  then frees the place.
 - The app's end (`stop_groups`, the same for `atexit` and for the handler of
   the three signals) sets the mark and then kills every group on the list.
   Each side writes before it reads, so whichever comes second sees the
   first: a yt-dlp is on the list when the end reads it, or it sees the mark.
-  Nothing waits for another thread and nothing has a time limit; the
-  handler ends the process and never returns into it.
+  Nothing waits for another thread, and it does not matter how long a start
+  takes; the handler ends the process and never returns into it.
 - What the handler and the forked yt-dlp call is, besides atomic loads and
   stores, on the list of calls that sigaction(2) of macOS 13 allows in a
   signal handler: `getpid`, `setpgid`, `kill`, `time`, `_exit`. `killpg` and
-  `poll` are not on that list. No alarm is used. Nothing else in `src/` or
-  in `patches/` installs a signal handler; tokio's process module has one
-  for SIGCHLD.
+  `poll` are not on that list. To return an error the forked yt-dlp also
+  makes an `std::io::Error` from an error number; on a 64-bit target that
+  keeps the number in the value itself and allocates nothing (Rust 1.96.0,
+  `library/std/src/io/error/repr_bitpacked.rs`). No alarm is used. Nothing
+  else in `src/` or in `patches/` installs a signal handler; tokio's process
+  module has one for SIGCHLD.
 - The end goes through the list again and again, with no pause, until no
   group has a process left, for one to two seconds at most (once on Linux).
   One kill of a group does not reach a process that one of the group is
@@ -1059,44 +1063,47 @@ Fixed (2026-12-07, `src/downloader/engine.rs`). The yt-dlp lists itself.
   the groups, while that exit hangs somewhere else, and the ids on the list
   may be other groups' by then. An end that gave up after its seconds
   leaves no such mark, and a later one tries again.
-- The exit handler, like the signal handler, does nothing in a process that
-  is not the app. A copy of the app that something forks has both handlers
-  and the shared list. Its exit would have marked the app as ending for
-  good, and every queue download after that would wait and never start.
-  Nothing in `src/` or in `patches/` forks today.
+- In a process that is not the app the exit handler does nothing, and the
+  signal handler only ends that process: neither sets the mark or stops a
+  group. A copy of the app that something forks has both handlers and the
+  shared list. Its exit would have marked the app as ending for good, and
+  every queue download after that would wait and never start. Outside the
+  tests nothing in `src/` or in `patches/` calls `fork` today.
 - With every place taken, or no list, a download is refused before a yt-dlp
   exists ("no place left on the list of running downloads").
 - A `spawn()` that fails after the child exists (tokio sets up the child's
   pipes afterwards) leaves the child to the place's drop, which stops it
   and waits for it, 2 s at most (I-1). A child that is not gone by then
   keeps its place, for the app's end.
-- Once an end has begun, a queue download does not fail: not one that
-  comes to start yt-dlp, and not one whose yt-dlp the end has stopped. The
+- Once an end has begun, a queue download whose yt-dlp was not started, or
+  did not end well, returns nothing: it waits until the app is gone. The
   app's other threads run on while the end goes through its list, and they
-  see that yt-dlp gone. The queue would write a failure into its history, and a
-  download the app was closed on belongs there as one to resume (I-6). Seen
-  as a failure three runs out of three before this
-  (`a_download_the_end_has_stopped_does_not_fail`).
+  see that yt-dlp gone. An error from a download goes into the queue's
+  history as a failure (`TaskFailed` in `queue/manager.rs`; read there, not
+  run for this), and a download the app was closed on belongs there as one
+  to resume (I-6). Before this the download returned an error there, three
+  runs out of three of `a_download_the_end_has_stopped_does_not_fail`.
 
 This replaces the first fix on the same branch, a count of the starts under
 way (`Starting`) with a wait of 5 s and an alarm: a start that took longer
 was left running, the signal handler returned into the app, and the list
 had 64 places.
 
-Measured on the way (macOS 13.7.8, xnu-8796.141.3, 2026-12-06):
+Measured on the way (macOS 13.7.8, xnu-8796.141.3, 2026-12-06 and -07):
 - A script that only forks: a leader in its own group forks 40 children,
-  and the group is killed once meanwhile. Of 300 such groups 144 had a
-  process left. Killed until the kill found none: 0 of 300, two passes at
-  most. The kill of a group with nothing but an unwaited leader fails with
-  EPERM there, not ESRCH.
+  and the group is killed once meanwhile. Of 300 such groups 143 had a
+  process left (144 in a first run, whose output was not kept as a file).
+  Killed until the kill found none: 0 of 300, two passes at most. The kill
+  of a group with nothing but an unwaited leader fails with EPERM there,
+  not ESRCH.
 - The tests used to write a new stub script for every round and stop it
   within the second that Gatekeeper takes to assess a script on its first
   run, with the new process held meanwhile: 56 to 65 failed assessments per
   run of the tests, and once the system's assessing stopped answering for
-  every program until the Mac was restarted. The stubs are now one file per
-  script, next to the test binary, run once to their end before use: 3
-  assessments on the first run, none failed. Held that long, no stub ever
-  came to fork, which is how the tests had hidden the missed fork.
+  every program. The stubs are now one file per script, next to the test
+  binary, run once to their end before use: 3 assessments on the first run,
+  none failed. Held that long, no stub ever came to fork, which is how the
+  tests had hidden the missed fork.
 
 Tests: `ending_the_process_stops_its_download_process_groups` (a download
 running, forked and not executed, listed and not yet past its look at the
@@ -1123,13 +1130,15 @@ The app itself: `tools/local-ci/check-quit.sh` starts a download through
 yt-dlp in the app, in a throwaway bundle with a fresh HOME, and ends the
 app four ways: asked to quit as the Dock asks, SIGTERM, SIGINT, SIGHUP.
 yt-dlp's group must be empty afterwards. yt-dlp has a companion in its group
-for this, a `sleep` that ends only when it is killed: a yt-dlp left to
-itself ends within seconds of its app, and a stopped one is ended by macOS
-when its app goes, so without the companion the check passed for a build
-whose end killed nothing. With it (a debug build, macOS 13.7.8, 2026-12-07):
-all four pass; all four fail for a build whose end kills nothing; the quit
-alone fails for a build with no exit handler; the three signals fail for a
-build whose handler kills nothing. A round that could not be made fails the
+for this, a `sleep` that ends only when it is killed. A yt-dlp left to
+itself ends within seconds of its app: after a forced quit, when nothing of
+the app runs, the check sees it gone within 3 to 4 s. A check that
+watched yt-dlp alone could not tell an end that stops it from one that
+does not.
+With the companion (a debug build, macOS 13.7.8, 2026-12-07): all four
+pass; all four fail for a build whose end kills nothing; the quit alone
+fails for a build with no exit handler; the three signals fail for a build
+whose handler kills nothing. A round that could not be made fails the
 check as well: a request to quit that macOS did not take, an app still
 running 10 s after its end was asked for. The four also pass with the debug
 build put where the installed 0.14.0 app has its program, with that app's
@@ -1148,7 +1157,15 @@ What stays:
   it. An end in between kills the group of that id, which is no process's
   unless the pid has been given out again by then.
 - The drop of a place whose child tokio could not take kills that child's
-  group once, and takes a child that can be waited for to be that child.
+  group once, and takes a child that can be waited for to be that child. A
+  child that has ended already gets no kill of its group. The wait, 2 s at
+  most, is on one of the runtime's threads, and that thread's other tasks
+  wait with it (`kill_group` moves them away first; this drop does not).
+- A group leaves the list when its yt-dlp has been waited for, whatever is
+  left in the group: after a yt-dlp that ended by itself, and after the kill
+  of Cancel, Remove, Pause or the timeout also when its 2 s ran out. The
+  app's end does not stop what such a yt-dlp left. As before this change
+  (B-DL-013 is about that kill).
 - The queue's yt-dlp is now started by fork and exec: std does not use
   `posix_spawn` for a command with a `pre_exec`.
 - SIGHUP ends the app also when it was started to ignore it (`nohup`), as
@@ -1176,7 +1193,9 @@ What stays:
 - No test covers the 2 s limit in the drop of a place whose child tokio
   could not take (a killed process cannot be kept from dying), a yt-dlp
   that ends well while the app is ending, or a second signal inside the
-  handler.
+  handler. None at the level of the queue shows that a download the app was
+  closed on comes back as paused: the engine's side is tested, the queue's
+  is read from its code.
 
 ### B-DL-012 — A crash or a forced quit of the app leaves its downloads' yt-dlp and ffmpeg running · open · MEDIUM
 `stop_downloads_at_exit` runs at a normal exit and on SIGTERM, SIGINT and

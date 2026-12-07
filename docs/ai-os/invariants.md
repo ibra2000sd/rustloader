@@ -23,13 +23,15 @@ upper bound and a guaranteed kill. Current compliant sites:
   time limit on one (`GroupPlace`, B-DL-011). The end goes through the list
   until no group has a process left, one to two seconds at most: on macOS
   one kill of a group does not reach a process that is being forked just
-  then. The signal handler and the forked yt-dlp call only what sigaction(2)
-  lists as safe in a handler. A
+  then. The signal handler and the forked yt-dlp call, apart from atomics,
+  only what sigaction(2) lists as safe in a handler; the forked yt-dlp also
+  makes an `std::io::Error` from an error number, which allocates nothing. A
   group stays on the list while the app is ending, and an end that has left
   nobody on the list does not go through it a second time: its ids may be
-  other groups' later. Neither handler does anything in a process that is
-  not the app (a forked copy has them, and the shared list). Once an end has
-  begun no
+  other groups' later. In a process that is not the app (a forked copy has
+  both handlers, and the shared list) the exit handler does nothing and the
+  signal handler only ends that process: neither sets the mark or stops a
+  group. Once an end has begun no
   queue download starts its yt-dlp, and none fails for a yt-dlp the end has
   stopped (I-6: it would come back as failed, not as paused). With every
   place taken a download is refused, not started where the end would not

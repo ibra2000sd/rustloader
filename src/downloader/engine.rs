@@ -5847,7 +5847,11 @@ exit 1\n",
             // Not a wait for anything: where in the eight starts the signal
             // falls.
             std::thread::sleep(Duration::from_millis(late_ms));
-            unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGTERM) };
+            // Not for a helper that has been waited for: its pid may be
+            // another process's.
+            if helper.try_wait().expect("helper").is_none() {
+                unsafe { libc::kill(helper.id() as libc::pid_t, libc::SIGTERM) };
+            }
             let status = helper.wait().expect("helper ended");
             if status.code() != Some(128 + libc::SIGTERM) {
                 failed.push(format!("{late_ms} ms: the helper ended with {status}"));

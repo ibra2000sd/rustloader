@@ -50,9 +50,10 @@ order, or an app that ends in between leaves it running. The app's end sets
 the mark before it reads the list, goes through the list until no group has a
 process left, and a group stays on the list meanwhile; an end that left
 nobody does not go through the list again, and the exit of a forked copy of
-the app is no end. That end and the `pre_exec` call only what `man 2
-sigaction` lists as safe in a signal handler (no `poll`, no `killpg`, no
-lock, no allocation; the tests' own hooks in them do pause with `poll`). A
+the app is no end. That end and the `pre_exec` call, apart from atomics and
+an `std::io::Error` made from an error number, only what `man 2 sigaction`
+lists as safe in a signal handler (no `poll`, no `killpg`, no lock, no
+allocation; the tests' own hooks in them do pause with `poll`). A
 download returns no error for a yt-dlp that the end stopped (I-6). Run
 `cargo test ending_the_process`, `cargo test once_the_app_is_ending`, `cargo
 test a_signal_while_downloads_start`, `cargo test what_a_ytdlp_forks`, `cargo
