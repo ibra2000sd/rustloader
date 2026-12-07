@@ -1046,9 +1046,10 @@ Fixed (2026-12-07, `src/downloader/engine.rs`). The yt-dlp lists itself.
   `poll` are not on that list. To return an error the forked yt-dlp also
   makes an `std::io::Error` from an error number; on a 64-bit target that
   keeps the number in the value itself and allocates nothing (Rust 1.96.0,
-  `library/std/src/io/error/repr_bitpacked.rs`). No alarm is used. Nothing
-  else in `src/` or in `patches/` installs a signal handler; tokio's process
-  module has one for SIGCHLD.
+  `library/std/src/io/error/repr_bitpacked.rs`). Where `setpgid` failed it
+  reads that number from `errno` (`__error`, which the list does not name).
+  No alarm is used. Nothing else in `src/` or in `patches/` installs a
+  signal handler; tokio's process module has one for SIGCHLD.
 - The end goes through the list again and again, with no pause, until no
   group has a process left, for one to two seconds at most (once on Linux).
   One kill of a group does not reach a process that one of the group is
@@ -1075,14 +1076,16 @@ Fixed (2026-12-07, `src/downloader/engine.rs`). The yt-dlp lists itself.
   pipes afterwards) leaves the child to the place's drop, which stops it
   and waits for it, 2 s at most (I-1). A child that is not gone by then
   keeps its place, for the app's end.
-- Once an end has begun, a queue download whose yt-dlp was not started, or
-  did not end well, returns nothing: it waits until the app is gone. The
+- Once an end has begun, a queue download whose `spawn()` failed, or whose
+  yt-dlp did not end well, returns nothing: it waits until the app is gone.
+  (One refused for a full list still gets its error.) The
   app's other threads run on while the end goes through its list, and they
   see that yt-dlp gone. An error from a download goes into the queue's
   history as a failure (`TaskFailed` in `queue/manager.rs`; read there, not
   run for this), and a download the app was closed on belongs there as one
-  to resume (I-6). Before this the download returned an error there, three
-  runs out of three of `a_download_the_end_has_stopped_does_not_fail`.
+  to resume (I-6). Before this the download returned there, three runs out
+  of three of `a_download_the_end_has_stopped_does_not_fail`; that what it
+  returned was an error is read from the code.
 
 This replaces the first fix on the same branch, a count of the starts under
 way (`Starting`) with a wait of 5 s and an alarm: a start that took longer
@@ -1192,10 +1195,11 @@ What stays:
   time limit (I-1).
 - No test covers the 2 s limit in the drop of a place whose child tokio
   could not take (a killed process cannot be kept from dying), a yt-dlp
-  that ends well while the app is ending, or a second signal inside the
-  handler. None at the level of the queue shows that a download the app was
-  closed on comes back as paused: the engine's side is tested, the queue's
-  is read from its code.
+  that ends well while the app is ending, a forked yt-dlp that dies before
+  it has listed itself (its place stays taken until its download frees it,
+  by reading), or a second signal inside the handler. None at the level of
+  the queue shows that a download the app was closed on comes back as
+  paused: the engine's side is tested, the queue's is read from its code.
 
 ### B-DL-012 — A crash or a forced quit of the app leaves its downloads' yt-dlp and ffmpeg running · open · MEDIUM
 `stop_downloads_at_exit` runs at a normal exit and on SIGTERM, SIGINT and
@@ -1204,7 +1208,7 @@ Quit, the system short of memory), crashes (SIGSEGV, SIGABRT, a panic that
 aborts) or gets a signal it has no handler for (SIGQUIT). macOS gives a
 child no signal for its parent's death. Seen in the last round of
 `tools/local-ci/check-quit.sh` (macOS 13.7.8, 2026-12-07): after a SIGKILL
-of the app, the yt-dlp of a running download ended by itself within 3 s,
+of the app, the yt-dlp of a running download ended by itself within 4 s,
 and the other process of its group stayed (there a `sleep` that the check
 puts into the group; in the app, an ffmpeg at a merge is in that place).
 Why yt-dlp ends was not looked into; its output goes to pipes that only the

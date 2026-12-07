@@ -25,7 +25,8 @@ upper bound and a guaranteed kill. Current compliant sites:
   one kill of a group does not reach a process that is being forked just
   then. The signal handler and the forked yt-dlp call, apart from atomics,
   only what sigaction(2) lists as safe in a handler; the forked yt-dlp also
-  makes an `std::io::Error` from an error number, which allocates nothing. A
+  makes an `std::io::Error` from an error number, which allocates nothing,
+  and reads `errno` for it where `setpgid` failed. A
   group stays on the list while the app is ending, and an end that has left
   nobody on the list does not go through it a second time: its ids may be
   other groups' later. In a process that is not the app (a forked copy has
