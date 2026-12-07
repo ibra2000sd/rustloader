@@ -2394,6 +2394,12 @@ static GROUPS: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicI32> =
 #[cfg(unix)]
 const GROUP_PLACES: usize = 1023;
 
+/// How far a forked yt-dlp looks for descriptors that are not its own
+/// (`GroupPlace::in_child`): the most the app asks macOS for
+/// (`torrent::engine`'s `open_file_budget`).
+#[cfg(target_os = "macos")]
+const DESCRIPTORS: libc::c_int = 10_240;
+
 /// In a place: a download has taken it, and its yt-dlp has not written its
 /// group there yet. No group has this id: 1 is the system's first process.
 #[cfg(unix)]
@@ -2505,7 +2511,8 @@ impl GroupPlace {
     /// What the yt-dlp of this place runs once it is forked, before it is
     /// executed: it makes itself the leader of its own group, so that its
     /// pid is the group's id, writes that into its place, and looks at the
-    /// mark. Only async-signal-safe calls.
+    /// mark. On macOS it first marks the descriptors it was left with
+    /// close-on-exec. Only async-signal-safe calls.
     fn in_child(&self) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
         use std::sync::atomic::Ordering::SeqCst;
         let (place, ending) = (self.place, self.ending);
@@ -2514,6 +2521,14 @@ impl GroupPlace {
             / std::mem::size_of_val(place)
             - 1;
         move || {
+            // On macOS std makes a pipe and marks its ends close-on-exec in
+            // a call after that. Forked in between, this yt-dlp has such a
+            // pipe of another start, and that `spawn()` waits for its last
+            // write end to be closed: for as long as this yt-dlp runs.
+            #[cfg(target_os = "macos")]
+            for fd in 3..DESCRIPTORS {
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
             // std does this as well (`process_group(0)`), and nothing says
             // that it has by now. The list must hold no group that does not
             // exist yet: an end would stop nothing by that id.
@@ -6334,6 +6349,55 @@ exit 1\n",
             status.code(),
             Some(HELD),
             "the download ran, or its place stayed taken"
+        );
+    }
+
+    /// On macOS std makes a pipe and marks its ends close-on-exec in a call
+    /// after that. A yt-dlp forked in between has the ends, and would keep
+    /// them for as long as it runs. The start they belong to waits for the
+    /// last write end to be closed: with a `pre_exec`, `spawn()` reads such
+    /// a pipe to learn whether the new process was executed. So a forked
+    /// yt-dlp marks what it was left with. Here the pipe is the helper's
+    /// own, made as std's is between its two calls, and the helper reads it
+    /// as `spawn()` does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ytdlp_keeps_no_pipe_of_another_start() {
+        const HELPER: &str = "RUSTLOADER_TEST_STRAY_PIPE_HELPER";
+
+        // A process of its own: no other test starts a process in it, which
+        // would have the pipe as well.
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            // The helper's exit stops the stub.
+            stop_downloads_at_exit();
+            let runtime = helper_runtime();
+            let mut ends = [0; 2];
+            assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0, "pipe");
+            runtime.spawn(stub_download(dir.clone()));
+            // Forked with the pipe there, and executed.
+            wait_for("a running download", EXIT_HELPER_WAIT, || {
+                pid_in(&dir.join("pid"))
+            });
+            unsafe { libc::close(ends[1]) };
+            let mut read_end = libc::pollfd {
+                fd: ends[0],
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let closed = unsafe { libc::poll(&mut read_end, 1, 5_000) } == 1;
+            std::process::exit(if closed { HELD } else { NOT_HELD });
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), LONG_STUB);
+        let status = helper("a_ytdlp_keeps_no_pipe_of_another_start", HELPER, tmp.path())
+            .status()
+            .expect("helper");
+        assert_eq!(
+            status.code(),
+            Some(HELD),
+            "a running yt-dlp kept the write end of a pipe that was not its own"
         );
     }
 
