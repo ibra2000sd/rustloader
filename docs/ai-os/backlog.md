@@ -1076,11 +1076,14 @@ Fixed (2026-12-07, `src/downloader/engine.rs`). The yt-dlp lists itself.
   pipes afterwards) leaves the child to the place's drop, which stops it
   and waits for it, 2 s at most (I-1). A child that is not gone by then
   keeps its place, for the app's end.
-- Once an end has begun, a queue download whose `spawn()` failed, or whose
-  yt-dlp did not end well, returns nothing: it waits until the app is gone.
-  (One refused for a full list still gets its error.) The
-  app's other threads run on while the end goes through its list, and they
-  see that yt-dlp gone. An error from a download goes into the queue's
+- A queue download that finds the app ending when its `spawn()` has failed,
+  or when its yt-dlp has not ended well, returns nothing: it waits until the
+  app is gone. It reads the mark once, at that point: one that read it
+  before the end began returns its error, also where that error comes back
+  only after the end has begun. (One refused for a full list still gets its
+  error.) The app's other threads run on while the end goes through its
+  list, and they see that yt-dlp gone. An error from a download goes into
+  the queue's
   history as a failure (`TaskFailed` in `queue/manager.rs`; read there, not
   run for this), and a download the app was closed on belongs there as one
   to resume (I-6). Before this the download returned there, three runs out
