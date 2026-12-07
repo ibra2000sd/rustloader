@@ -1088,7 +1088,9 @@ Fixed (2026-12-07, `src/downloader/engine.rs`). The yt-dlp lists itself.
   `true` with a `pre_exec` and timed each `spawn()`, and a seventh started
   a `sleep` of 0.3 s as fast as it could with at most 200 alive. With the
   sleeps started by a `pre_exec` that did nothing, 45 of 24,496 and 64 of
-  23,371 timed starts took 240 ms or longer (the longest 311 and 312 ms).
+  23,371 timed starts took 240 ms or longer (the longest 311 and 312 ms);
+  one more, in the first of these runs, took between 50 and 240 ms, and
+  what held it was not looked into.
   With the sleeps marking their descriptors as the yt-dlp now does, none of
   29,577 and none of 29,621 did, and the longest took 11 ms; such a start
   of a sleep took about 10 ms where the other took about 2 ms, so those
@@ -1188,8 +1190,8 @@ the third of these left nothing (2026-12-07); in the third that is 600 ends
 with the app's own timing, each with four yt-dlps in the middle of their
 forks.
 
-These tests tell that an end left nothing by a lock which a helper takes on
-a descriptor that everything it starts inherits (`hold_alive_lock`,
+Eight of these tests tell that an end left nothing by a lock which a helper
+takes on a descriptor that everything it starts inherits (`hold_alive_lock`,
 `all_gone`). The marking above took that descriptor from every yt-dlp that
 was executed, so on macOS the tests took a running yt-dlp, and what it had
 forked, for gone; one held before its exec was still seen. The independent
@@ -1250,7 +1252,8 @@ What stays:
   that process runs: B-DL-014. The marking costs each start of a queue
   download some 10,000 calls of `fcntl`, and they come before its exec.
   Descriptors from 10 240 on are not marked: the app asks macOS for no more
-  (`open_file_budget`, which only ever raises the limit), and an app
+  (`open_file_budget`, which only ever raises the limit; `DESCRIPTORS`
+  repeats its number, and only a comment ties the two), and an app
   started from a shell that allows more would need that many open to have
   one. In a test build one more is not marked: the tests' own (above).
 - SIGHUP ends the app also when it was started to ignore it (`nohup`), as
@@ -1279,7 +1282,9 @@ What stays:
   could not take (a killed process cannot be kept from dying), a yt-dlp
   that ends well while the app is ending, a forked yt-dlp that dies before
   it has listed itself (its place stays taken until its download frees it,
-  by reading), or a second signal inside the handler. None at the level of
+  by reading), a second signal inside the handler, or the upper end of the
+  marking's range (by reading, a loop that ended at 1 024 would pass every
+  test). None at the level of
   the queue shows that a download the app was closed on comes back as
   paused: the engine's side is tested, the queue's is read from its code.
 
@@ -1323,9 +1328,10 @@ forks it, and `spawn()` returns when the last write end of a pipe of its own
 is closed. On macOS std makes that pipe and marks its ends close-on-exec in
 a call after that. A process that another thread starts in between has the
 write end and keeps it when it is executed. A queue download's yt-dlp marks
-what it was left with, so it has that write end from its fork until it is
-executed, and not after (B-DL-011 has the measurement; the marking itself
-is most of that time, about 10 ms a start there against about 2 ms).
+the descriptors from 3 to 10 239 that it was left with, so it has that
+write end from its fork until it is executed, and not after (B-DL-011 has
+the measurement; the marking itself is most of that time, about 10 ms a
+start there against about 2 ms).
 Whether macOS's first check of a new yt-dlp comes before its descriptors
 are closed was not looked into: if it does, the hold lasts as long as that
 check. Every other process the app starts keeps the write end for as long
@@ -1340,9 +1346,17 @@ since its task is inside `spawn()`; and one thread of the runtime is held.
 The app's end stops it like the others. Not seen in the app. In the program
 of B-DL-011's measurement, with the sleeps started as std starts a command
 with no `pre_exec`: 64 of 23,626 timed starts took 240 ms or longer of the
-sleep's 300.
+sleep's 300, and five more took between 50 and 240 ms; what held those five
+was not looked into.
 
-std makes the pipes for a process's output by the same two calls
+The time limit kills that process alone: one that it has started and that
+has the write end as well would keep it past the limit, and whether any
+does was not looked into. `main.rs` starts two processes more (yt-dlp, for
+its version, when the app starts; the app again, after a database was moved
+aside); both come before the window and its downloads exist.
+
+std makes the pipes for a process's output in the same way, the pipe first
+and the mark on each of its ends after it
 (`library/std/src/sys/process/unix/common.rs`, Rust 1.96.0), and did before
 B-DL-011. Read from the code, not run: a process that has such a write end
 keeps the reading of that output from its end until it ends itself, or
@@ -1355,6 +1369,34 @@ each, so each is forked); or one lock around every start, held until
 through one function. For the cost of the marking: the loop could end at
 the limit of open files, read before the fork; an app started from Finder
 has 256 to begin with (`launchctl limit maxfiles`).
+
+### B-GUI-006 — A download that finishes at once can be announced as finished before it is announced as started · open · SMALL
+`handle_start_download` (`src/backend/actor.rs`) puts a task into the queue,
+writes its history row and only then sends `DownloadStarted`. `monitor_loop`,
+a task of its own, looks at the queue every 100 ms and sends
+`DownloadCompleted` for a task it finds finished. Both send into one channel,
+so a download that is finished and found before the history row is written is
+announced as finished first. The GUI (`src/gui/app.rs`) clears the link from
+the field and adds the Queue's row when `DownloadStarted` comes. By reading,
+not run: a `DownloadCompleted` that comes first finds no row, and the row
+added after it stays at "Queued".
+
+Seen once, in a test: CI run 47748891331 on #119's twelfth commit
+(`e16ade2`), job "Test on macos-15-intel", `gui_scenarios`
+(`tests/gui_headless.rs`): "the link stayed after it was queued". The test
+waits for the `DownloadCompleted` of a small local file and looks for the
+link at once. The run's other eight jobs passed, and so did this job on the
+commit before, whose code outside a test build is the same; #119 changes none
+of `src/backend`, `src/gui` and `tests/`. With a pause of 2 s put before the
+sending of `DownloadStarted` for that link, the test failed three runs of
+three in the same place with the same words, and passed without it
+(2026-12-07, an Intel Mac). That shows that the order is the timing's. It
+does not show that this is what happened on the runner: the job's log does
+not have the order of the events.
+
+To weigh: one place that announces both, in order; or `DownloadStarted` sent
+before the history row is written, which narrows the window and does not
+close it. The test's one look is right as long as the order is promised.
 
 ### F-GUI-001 — Opt-in clipboard monitoring (detect copied URLs) · closed (PR open) · SMALL-MEDIUM
 The cheap, in-app half of "capture what you copy" (the browser extension +
