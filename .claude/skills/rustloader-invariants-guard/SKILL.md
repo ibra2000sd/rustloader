@@ -55,9 +55,12 @@ the app is no end. That end and the `pre_exec` call, apart from atomics, an
 only what `man 2 sigaction`
 lists as safe in a signal handler (no `poll`, no `killpg`, no lock, no
 allocation; the tests' own hooks in them do pause with `poll`). On macOS
-the `pre_exec` first marks every descriptor from 3 up close-on-exec, or a
-yt-dlp forked while another start was making its pipe holds that start
-until it ends (`cargo test a_ytdlp_keeps_no_pipe`; B-DL-014). A
+the `pre_exec` first marks the descriptors from 3 to 10 239 close-on-exec,
+or a yt-dlp forked while another start was making its pipe holds that
+start until it ends, where it now holds it until it is executed (`cargo
+test a_ytdlp_keeps_no_pipe`; B-DL-014). In a test build it leaves the one
+descriptor by which the tests tell what an end has left (`cargo test
+a_ytdlp_that_was_left_running`). A
 download returns no error for a yt-dlp that the end stopped (I-6). Run
 `cargo test ending_the_process`, `cargo test once_the_app_is_ending`, `cargo
 test a_signal_while_downloads_start`, `cargo test what_a_ytdlp_forks`, `cargo

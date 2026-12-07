@@ -2511,8 +2511,8 @@ impl GroupPlace {
     /// What the yt-dlp of this place runs once it is forked, before it is
     /// executed: it makes itself the leader of its own group, so that its
     /// pid is the group's id, writes that into its place, and looks at the
-    /// mark. On macOS it first marks the descriptors it was left with
-    /// close-on-exec. Only async-signal-safe calls.
+    /// mark. On macOS it first marks the descriptors from 3 up to
+    /// `DESCRIPTORS` close-on-exec. Only async-signal-safe calls.
     fn in_child(&self) -> impl FnMut() -> std::io::Result<()> + Send + Sync + 'static {
         use std::sync::atomic::Ordering::SeqCst;
         let (place, ending) = (self.place, self.ending);
@@ -2527,6 +2527,13 @@ impl GroupPlace {
             // write end to be closed: for as long as this yt-dlp runs.
             #[cfg(target_os = "macos")]
             for fd in 3..DESCRIPTORS {
+                // The tests tell by this one what an end has left.
+                #[cfg(test)]
+                {
+                    if fd == tests::ALIVE_LOCK.load(SeqCst) {
+                        continue;
+                    }
+                }
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
             }
             // std does this as well (`process_group(0)`), and nothing says
@@ -5458,6 +5465,12 @@ exit 1\n",
         });
     }
 
+    /// The descriptor of `hold_alive_lock`: the one that a forked yt-dlp
+    /// does not mark close-on-exec (`GroupPlace::in_child`).
+    #[cfg(target_os = "macos")]
+    pub(super) static ALIVE_LOCK: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(-1);
+
     /// In a helper: take a lock on `dir/alive` that everything the helper
     /// starts inherits, so that the test can tell when all of it is gone.
     #[cfg(unix)]
@@ -5469,6 +5482,8 @@ exit 1\n",
         assert_eq!(unsafe { libc::flock(alive, libc::LOCK_EX) }, 0, "lock");
         // Rust opens files close-on-exec; this one is for the children.
         assert_eq!(unsafe { libc::fcntl(alive, libc::F_SETFD, 0) }, 0, "keep");
+        #[cfg(target_os = "macos")]
+        ALIVE_LOCK.store(alive, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// In a test: whether the helper and everything it started are gone.
@@ -5476,9 +5491,15 @@ exit 1\n",
     /// a fork shares and an exec keeps.
     #[cfg(unix)]
     fn all_gone(dir: &Path) -> bool {
+        gone_within(dir, GONE_WAIT)
+    }
+
+    /// `all_gone`, with the time it waits for that.
+    #[cfg(unix)]
+    fn gone_within(dir: &Path, limit: Duration) -> bool {
         use std::os::fd::AsRawFd;
         let alive = std::fs::File::open(dir.join("alive")).expect("alive");
-        let deadline = std::time::Instant::now() + GONE_WAIT;
+        let deadline = std::time::Instant::now() + limit;
         loop {
             if unsafe { libc::flock(alive.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return true;
@@ -6358,8 +6379,8 @@ exit 1\n",
     /// last write end to be closed: with a `pre_exec`, `spawn()` reads such
     /// a pipe to learn whether the new process was executed. So a forked
     /// yt-dlp marks what it was left with. Here the pipe is the helper's
-    /// own, made as std's is between its two calls, and the helper reads it
-    /// as `spawn()` does.
+    /// own, made as std's is between its two calls, and the helper waits
+    /// for its end, for which `spawn()` reads.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_ytdlp_keeps_no_pipe_of_another_start() {
@@ -6399,6 +6420,45 @@ exit 1\n",
             Some(HELD),
             "a running yt-dlp kept the write end of a pipe that was not its own"
         );
+    }
+
+    /// The tests here tell by `all_gone` that an app that ended left
+    /// nothing. It must see a yt-dlp that runs, and what that has started: on
+    /// macOS a forked yt-dlp marks its descriptors close-on-exec, and would
+    /// give up the helper's lock with them. Here a helper leaves with no end
+    /// of the app, and its download stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_ytdlp_that_was_left_running_is_seen() {
+        const HELPER: &str = "RUSTLOADER_TEST_LEFT_RUNNING_HELPER";
+
+        if let Some(dir) = std::env::var_os(HELPER) {
+            let dir = PathBuf::from(dir);
+            hold_alive_lock(&dir);
+            let runtime = helper_runtime();
+            runtime.spawn(stub_download(dir.clone()));
+            // The stub forks nothing more once this is written.
+            wait_for("a running download", EXIT_HELPER_WAIT, || {
+                pid_in(&dir.join("child-pid"))
+            });
+            // Not an exit: nothing stops the download.
+            unsafe { libc::_exit(HELD) };
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_stub(tmp.path(), LONG_STUB);
+        let status = helper("a_ytdlp_that_was_left_running_is_seen", HELPER, tmp.path())
+            .status()
+            .expect("helper");
+        let stub = pid_in(&tmp.path().join("pid"));
+        let seen = stub.is_some() && !gone_within(tmp.path(), Duration::ZERO);
+        // The stub leads its group.
+        if let Some(stub) = stub {
+            unsafe { libc::kill(-stub, libc::SIGKILL) };
+        }
+        assert_eq!(status.code(), Some(HELD), "the helper started no download");
+        assert!(seen, "a yt-dlp that runs was taken for gone");
+        assert!(all_gone(tmp.path()), "the stub was not stopped");
     }
 
     /// tokio starts yt-dlp and then sets up its pipes, and that second step

@@ -1078,18 +1078,24 @@ Fixed (2026-12-07, `src/downloader/engine.rs`). The yt-dlp lists itself.
   (`library/std/src/sys/pipe/unix.rs`, Rust 1.96.0). A process that another
   thread starts in between has the ends, and keeps them for as long as it
   runs. Forked that way, another download's yt-dlp would hold this
-  `spawn()`, its thread and its download until that yt-dlp ended. Not seen
-  in the app. Seen in a program of its own (std alone; an Intel Mac, macOS
-  13.7.8, 20 s a run): six threads started `true` with a `pre_exec` and
-  timed each `spawn()`, and a seventh started a `sleep` of 0.3 s as fast as
-  it could. With the sleeps started by a `pre_exec` that did nothing, 45 of
-  24,496 and 64 of 23,371 timed starts took the sleep's 0.3 s. With the
-  sleeps marking their descriptors as the yt-dlp now does, none of 29,577
-  and none of 29,621 did; such a start of a sleep took about 10 ms where
-  the other took about 2 ms, so those runs had about 1,900 sleeps where the
-  others had about 10,000. With no `pre_exec` in the timed starts (std then
-  uses `posix_spawn`, which has no such pipe), none of 37,306 and none of
-  38,785. What stays of this is B-DL-014.
+  `spawn()`, its thread and its download until that yt-dlp ended. With the
+  marking it holds them until it is itself executed: the flag closes
+  nothing before that. The call is allowed on a descriptor that macOS
+  guards as well: XNU raises its guard exception only where the flag is
+  taken off one (`bsd/kern/kern_descrip.c`, `F_SETFD`, read in
+  xnu-8796.141.3). Not seen in the app. Seen in a program of its own (std
+  alone; an Intel Mac, macOS 13.7.8, 20 s a run): six threads started
+  `true` with a `pre_exec` and timed each `spawn()`, and a seventh started
+  a `sleep` of 0.3 s as fast as it could with at most 200 alive. With the
+  sleeps started by a `pre_exec` that did nothing, 45 of 24,496 and 64 of
+  23,371 timed starts took 240 ms or longer (the longest 311 and 312 ms).
+  With the sleeps marking their descriptors as the yt-dlp now does, none of
+  29,577 and none of 29,621 did, and the longest took 11 ms; such a start
+  of a sleep took about 10 ms where the other took about 2 ms, so those
+  runs had about 1,900 sleeps where the others had about 10,000. With no
+  `pre_exec` in the timed starts (std then uses `posix_spawn`, which has no
+  such pipe), none of 37,306 and none of 38,785. What stays of this is
+  B-DL-014.
 - With every place taken, or no list, a download is refused before a yt-dlp
   exists ("no place left on the list of running downloads").
 - A `spawn()` that fails after the child exists (tokio sets up the child's
@@ -1171,14 +1177,30 @@ the app's own timing, and with a wait after the first pass),
 `a_group_stays_on_the_list_of_an_app_that_is_ending`,
 `an_end_that_left_nobody_goes_through_its_list_once`,
 `the_exit_of_a_forked_copy_is_no_end_of_the_app`,
-`an_end_gives_up_after_its_seconds` and, on macOS only,
+`an_end_gives_up_after_its_seconds`,
+`a_ytdlp_that_was_left_running_is_seen` and, on macOS only,
 `a_ytdlp_keeps_no_pipe_of_another_start` (a helper makes a pipe as std has
 one between its two calls, starts a download, closes its write end and
-reads the pipe as `spawn()` does: without the marking the stub yt-dlp kept
-the write end, and the read had no end in 5 s). Run 150 times each, the second and
+waits with `poll` for the pipe's end, for which `spawn()` reads: without
+the marking the stub yt-dlp kept the write end, and no end came in 5 s).
+Run 150 times each, the second and
 the third of these left nothing (2026-12-07); in the third that is 600 ends
 with the app's own timing, each with four yt-dlps in the middle of their
 forks.
+
+These tests tell that an end left nothing by a lock which a helper takes on
+a descriptor that everything it starts inherits (`hold_alive_lock`,
+`all_gone`). The marking above took that descriptor from every yt-dlp that
+was executed, so on macOS the tests took a running yt-dlp, and what it had
+forked, for gone; one held before its exec was still seen. The independent
+review of that commit found it. In a test build the forked yt-dlp now
+leaves that one descriptor as it is.
+`a_ytdlp_that_was_left_running_is_seen` is the test of it: a helper leaves
+with no end of the app and with its download running, and the lock must not
+be free. Before, it failed three runs of three; and with the end made to go
+through its list once on macOS as well, the third test above passed three
+runs of three while 25, 32 and 25 `sleep` processes of its stub were left.
+After, the third test fails three runs of three with that change.
 
 The app itself: `tools/local-ci/check-quit.sh` starts a download through
 yt-dlp in the app, in a throwaway bundle with a fresh HOME, and ends the
@@ -1223,12 +1245,14 @@ What stays:
 - The queue's yt-dlp is now started by fork and exec: std does not use
   `posix_spawn` for a command with a `pre_exec`. On macOS its `spawn()` can
   then be held by a process that another thread starts in the same instant
-  (above). A queue download's yt-dlp no longer holds it; every other
-  process the app starts still can, for as long as that process runs:
-  B-DL-014. The marking costs each start of a queue download some 10,000
-  calls of `fcntl`. Descriptors from 10 240 on are not marked: the app asks
-  macOS for no more (`open_file_budget`), and an app started from a shell
-  that allows more would need that many open to have one.
+  (above). A queue download's yt-dlp now holds it only until it is itself
+  executed; every other process the app starts still can, for as long as
+  that process runs: B-DL-014. The marking costs each start of a queue
+  download some 10,000 calls of `fcntl`, and they come before its exec.
+  Descriptors from 10 240 on are not marked: the app asks macOS for no more
+  (`open_file_budget`, which only ever raises the limit), and an app
+  started from a shell that allows more would need that many open to have
+  one. In a test build one more is not marked: the tests' own (above).
 - SIGHUP ends the app also when it was started to ignore it (`nohup`), as
   before.
 - If the list could not be mapped when the app started and can be later, an
@@ -1299,20 +1323,38 @@ forks it, and `spawn()` returns when the last write end of a pipe of its own
 is closed. On macOS std makes that pipe and marks its ends close-on-exec in
 a call after that. A process that another thread starts in between has the
 write end and keeps it when it is executed. A queue download's yt-dlp marks
-what it was left with, and keeps nothing (B-DL-011 has the measurement).
-Every other process the app starts keeps it: a yt-dlp that reads a link's
-details, a version check, `open`. That `spawn()` then returns only when that
-process has ended. Until then the download's yt-dlp runs, on the list, with
-nobody reading its output; Cancel, Remove and Pause do not reach it, since
-its task is inside `spawn()`; and one thread of the runtime is held. The
-app's end stops it like the others. Not seen in the app. In the program of
-B-DL-011's measurement, with the sleeps started as std starts a command with
-no `pre_exec`: 64 of 23,626 timed starts were held for the sleep's 0.3 s.
+what it was left with, so it has that write end from its fork until it is
+executed, and not after (B-DL-011 has the measurement; the marking itself
+is most of that time, about 10 ms a start there against about 2 ms).
+Whether macOS's first check of a new yt-dlp comes before its descriptors
+are closed was not looked into: if it does, the hold lasts as long as that
+check. Every other process the app starts keeps the write end for as long
+as it runs. Its time limit bounds that, since each is killed at it: a
+yt-dlp of the extractor (a link's details, a search, a direct address;
+60 s), a version check of the diagnostics (20 s) or of an engine update
+(150 s), an engine update's `zipinfo` and `ditto` (120 s each), and `open`,
+with or without a player (5 minutes). That `spawn()` then returns only when
+that process has ended. Until then the download's yt-dlp runs, on the list,
+with nobody reading its output; Cancel, Remove and Pause do not reach it,
+since its task is inside `spawn()`; and one thread of the runtime is held.
+The app's end stops it like the others. Not seen in the app. In the program
+of B-DL-011's measurement, with the sleeps started as std starts a command
+with no `pre_exec`: 64 of 23,626 timed starts took 240 ms or longer of the
+sleep's 300.
+
+std makes the pipes for a process's output by the same two calls
+(`library/std/src/sys/process/unix/common.rs`, Rust 1.96.0), and did before
+B-DL-011. Read from the code, not run: a process that has such a write end
+keeps the reading of that output from its end until it ends itself, or
+until the reader's time limit. A queue download's yt-dlp has none once it
+is executed.
 
 To weigh: the same marking in every process the app starts (a `pre_exec`
 each, so each is forked); or one lock around every start, held until
 `spawn()` has returned. Either needs every place that starts a process to go
-through one function.
+through one function. For the cost of the marking: the loop could end at
+the limit of open files, read before the fork; an app started from Finder
+has 256 to begin with (`launchctl limit maxfiles`).
 
 ### F-GUI-001 — Opt-in clipboard monitoring (detect copied URLs) · closed (PR open) · SMALL-MEDIUM
 The cheap, in-app half of "capture what you copy" (the browser extension +
