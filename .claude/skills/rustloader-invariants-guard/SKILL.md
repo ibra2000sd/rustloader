@@ -43,11 +43,24 @@ this file **in the same PR** (per `CLAUDE.md`'s operating rules).
 and confirm every match is routed through a bounded helper (e.g.
 `run_bounded`/`tokio::time::timeout`) with `kill_on_drop(true)` or an explicit
 `child.kill()`. A subprocess call with no timeout and no guaranteed kill is a
-violation. A process that leads its own group (`process_group(0)`) is counted
-by `Starting` in `downloader/engine.rs` from before its `spawn()` until its
-group is listed, with no `.await` in between, or an app that ends in between
-leaves it running; run `cargo test ending_the_process`, `cargo test
-once_the_app_is_ending` and `cargo test a_start_that_is_done`.
+violation. A process that leads its own group (`process_group(0)`) takes a
+`GroupPlace` in `downloader/engine.rs` before its `spawn()`, and in `pre_exec`
+writes its group there before it looks at the mark of an ending app, in that
+order, or an app that ends in between leaves it running. The app's end sets
+the mark before it reads the list, goes through the list until no group has a
+process left, and a group stays on the list meanwhile; an end that left
+nobody does not go through the list again, and the exit of a forked copy of
+the app is no end. That end and the `pre_exec` call only what `man 2
+sigaction` lists as safe in a signal handler (no `poll`, no `killpg`, no
+lock, no allocation; the tests' own hooks in them do pause with `poll`). A
+download returns no error for a yt-dlp that the end stopped (I-6). Run
+`cargo test ending_the_process`, `cargo test once_the_app_is_ending`, `cargo
+test a_signal_while_downloads_start`, `cargo test what_a_ytdlp_forks`, `cargo
+test a_full_group_list`, `cargo test a_download_the_end_has_stopped`, `cargo
+test a_group_stays_on_the_list`, `cargo test an_end_that_left_nobody` and
+`cargo test the_exit_of_a_forked_copy`; on the app itself,
+`tools/local-ci/check-quit.sh target/debug/rustloader` (needs a logged-in
+desktop and a yt-dlp on PATH).
 
 ### I-2 — The GUI never drives the engine directly
 **Touches:** any change under `gui/` that calls into `downloader/`, `queue/`,
